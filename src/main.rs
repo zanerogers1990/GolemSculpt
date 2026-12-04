@@ -1,6 +1,7 @@
 // Release builds are a windowed app: no console window behind it.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod app;
 mod backups;
 mod bake;

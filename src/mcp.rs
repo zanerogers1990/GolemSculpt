@@ -56,7 +56,8 @@ pub const START_APP: &str = "--start-app";
 
 const INSTRUCTIONS: &str = "Sees and drives Sculpt, the user's sculpting app, while it is running. \
 Call launch first if a tool says the app is not running. Look with screenshot and get_state before \
-acting. Screen positions are fractions of the window: [0, 0] is the top-left corner and [1, 1] the \
+acting. Beyond the tools here, list_commands lists the app's commands (by area, or by a search word) and \
+run carries one out. Screen positions are fractions of the window: [0, 0] is the top-left corner and [1, 1] the \
 bottom-right. Everything that changes the model is one undo step in the app, and the user may be \
 working in the same window, so do not undo more than you did yourself. quit and open_file do nothing \
 while the scene has unsaved work, or work that is in no file and would be lost (they name it), unless told \
@@ -241,7 +242,13 @@ impl Server {
     fn call(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let args = params.get("arguments").filter(|a| a.is_object()).cloned().unwrap_or_else(|| json!({}));
-        let outcome = if name == "launch" { self.launch(&args) } else { self.forward(name, &args) };
+        let outcome = match name {
+            "launch" => self.launch(&args),
+            // The list is this program's own: no need of the app for it.
+            "list_commands" => crate::agent::listing(&args).map(|list| json!({ "ok": true, "text": list.to_string() })),
+            "run" => crate::agent::prepare(&args).and_then(|call| self.forward("command", &call)),
+            _ => self.forward(name, &args),
+        };
         match outcome {
             Ok(reply) => {
                 let mut content = vec![json!({ "type": "text", "text": reply["text"] })];
@@ -504,6 +511,14 @@ fn with_properties(mut properties: Value, more: Value) -> Value {
     properties
 }
 
+/// The names of the tools this server offers.
+#[cfg(test)]
+pub fn tool_names() -> Vec<&'static str> {
+    let tools = tools();
+    let names: Vec<String> = tools.as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).map(str::to_owned).collect();
+    names.into_iter().map(|n| &*Box::leak(n.into_boxed_str())).collect()
+}
+
 fn tools() -> Value {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -522,46 +537,7 @@ fn tools() -> Value {
     let object = || {
         json!({ "type": ["integer", "string"], "description": "An object's id or name, from get_state. Leave out for the active object." })
     };
-    // The paint commands' arguments (`paint_settings`, `paint_layer`), apart: one `json!` holding every
-    // command's would be more than the macro unfolds.
-    let paint_properties = json!({
-        "do": choice(
-            &[
-                "new", "delete", "select", "rename", "move", "duplicate", "merge_down", "flatten", "show",
-                "hide", "lock", "unlock", "opacity", "blend", "material_blend", "channels", "mask",
-                "recompute_cavity", "fill", "clear",
-            ],
-            "For paint_layer: what to do. new adds a layer above the one painted on (named layer_name) and \
-             paints on it; select paints on the layer; rename takes new_name; move takes to (1 for the top); \
-             merge_down folds the layer into the one under it; flatten folds every layer that shows into \
-             one; opacity takes percent; blend takes blend (Normal, Multiply, Screen, Overlay, Darken, \
-             Lighten, Hard Light, Soft Light, Add, Subtract, Hue, Saturation, Colour); material_blend takes \
-             blend (normal or add); channels takes channels (colour, material, roughness, metallic: which \
-             the layer shows); mask takes mask; fill paints the layer with the brush's colour (fill_colour) \
-             and the material painted with (fill_material) over area; clear empties it.",
-        ),
-        "layer_name": string("For paint_layer new: the new layer's name."),
-        "to": number("For paint_layer move: the place to move the layer to, 1 for the top of the stack."),
-        "blend": string("For paint_layer blend: a colour blend mode's name; for material_blend: normal or add."),
-        "mask": choice(
-            &["none", "paintable", "sculpt_mask", "sculpt_mask_inverted", "cavity", "face_group"],
-            "For paint_layer mask: where the layer shows. face_group takes group.",
-        ),
-        "area": choice(&["all", "masked", "unmasked", "group"], "For paint_layer fill: where. group takes group. Default all."),
-        "fill_colour": boolean("For paint_layer fill: fill with the Paint brush's colour. Default true."),
-        "fill_material": boolean("For paint_layer fill: fill with the material painted with, if one is picked. Default true."),
-        "colour": json!({ "type": ["array", "string"], "description": "For paint_settings: the colour to paint, [red, green, blue] each 0 to 255, or \"#rrggbb\"." }),
-        "mode": choice(&["Paint", "Erase", "Blur", "Smear", "Sample"], "For paint_settings: what the Paint brush does. Sample makes a stroke pick up the paint at its first point instead."),
-        "opacity": number("For paint_settings: 1 to 100, the most one stroke lays. For add_picture and edit_picture: 0 to 100, how solid the picture is."),
-        "channels": json!({ "type": "object", "description": "For paint_settings: which channels the brush writes, { rgb, material, roughness, metallic }, each true or false. For paint_layer channels: which the layer shows, { colour, material, roughness, metallic }." }),
-        "roughness": number("For paint_settings: 0 to 100, the roughness laid where roughness is painted."),
-        "metallic": number("For paint_settings: 0 to 100, the metallic laid where metallic is painted."),
-        "zadd": boolean("For paint_settings: each dab also sculpts with zadd_brush, so the paint stands up."),
-        "zadd_brush": choice(&["Standard", "Clay", "Layer", "Inflate", "Crease"], "For paint_settings: the brush Zadd sculpts with."),
-        "layer_mask": boolean("For paint_settings: paint the layer's own mask (its mask must be paintable) instead of its paint."),
-        "tolerance": number("For paint_settings: 0 to 100, how far from the colour mask_by_colour still takes in."),
-    });
-    json!([
+    let mut list = json!([
         tool(
             "launch",
             "Start the Sculpt app if it is not already running, and wait until it is ready.",
@@ -759,118 +735,17 @@ fn tools() -> Value {
         ),
         tool(
             "command",
-            "Run one of the app's commands on the active object.",
-            with_properties(paint_properties, json!({
-                "name": choice(
-                    &[
-                        "undo", "redo", "remesh", "mask_invert", "mask_clear", "mask_blur", "mask_sharpen",
-                        "mask_grow", "mask_shrink", "mask_recesses", "mask_peaks", "clone", "instance", "make_unique",
-                        "set_origin_to_mesh", "apply_scale",
-                        "subdivide", "level", "level_up", "level_down", "delete_lower_levels", "delete_higher_levels",
-                        "reconstruct_subdiv", "project_detail", "unwrap_uvs", "bake_maps",
-                        "layer_new", "layer_record", "layer_strength", "layer_show", "layer_hide", "layer_rename",
-                        "layer_delete", "layer_bake", "layer_bake_all",
-                        "group_masked", "group_visible", "auto_groups", "groups_by_angle", "clear_groups",
-                        "pick_group", "isolate_group", "hide_group", "show_all_faces", "mask_group",
-                        "mask_all_but_group", "merge_groups", "show_group_colours",
-                        "materials", "paint_material",
-                        "paint_settings", "paint_layer", "pick_paint", "mask_by_colour", "mask_by_material",
-                        "mask_by_layer",
-                        "add_picture", "list_pictures", "edit_picture", "delete_picture",
-                    ],
-                    "remesh rebuilds the mesh from voxels, evening out the triangles. clone adds an independent \
-                     copy; instance adds a linked copy that shares the mesh; make_unique unlinks an instance. \
-                     set_origin_to_mesh moves the object's centre (its pivot, and its own mirror planes) to the \
-                     middle of its mesh without moving the object. \
-                     apply_scale puts an object's uneven scale into its mesh without changing how it looks, so \
-                     brushes and remeshing stop being stretched by it (remesh does this by itself first). \
-                     mask_recesses masks what lies in creases and pits, and mask_peaks what stands proud, in place \
-                     of the mask there is; follow either with mask_invert to sculpt only there. \
-                     Subdivision levels (get_state gives each object's levels): subdivide adds a level with four \
-                     times the triangles above the finest and goes to it; level goes to the level given; level_up \
-                     and level_down step one; delete_lower_levels and delete_higher_levels drop the levels below \
-                     or above the one the object is on. What is sculpted on one level is kept on the others. \
-                     reconstruct_subdiv finds the levels below a quad model that was subdivided elsewhere \
-                     (ZBrush, Blender) and leaves it on the finest of them. \
-                     project_detail puts the detail of another object onto the active one along its normals \
-                     (optional from: that object's name, else the one overlapping it most; reach: how far a point \
-                     may move, as a share of the object's size, default 0.02). \
-                     unwrap_uvs gives the active object UVs (seams_on_groups: cut along face group borders, default \
-                     true). bake_maps bakes maps from another object onto the active one, which needs UVs, into a \
-                     folder (folder: a full path; from: the object's name, else the one overlapping it most; size: \
-                     512 to 8192; reach as for project_detail; maps: any of 'normal', 'displacement', 'ao', \
-                     'colour'); it runs in the background and the status line says where the files went. \
-                     Sculpt layers (get_state gives each object's layers): layer_new adds an empty layer and \
-                     starts recording on it, so strokes go into the layer and leave the model underneath alone; \
-                     layer_record makes the named layer the one that records, or with no layer stops recording, \
-                     so strokes change the model underneath; layer_strength sets how much of a layer is in the \
-                     shape; layer_hide and layer_show take it out and put it back; layer_delete removes it and \
-                     what it added; layer_bake makes it part of the model as it shows; layer_bake_all does that \
-                     for every layer. A stroke is refused while the layer that records is hidden or at 0%. \
-                     remesh and the other commands that rebuild a mesh drop its levels and merge its layers \
-                     into it, and say so. \
-                     Face groups (get_state gives each object's count; pick gives the group under a point): \
-                     group_masked makes a new group of the masked surface and clears the mask; group_visible \
-                     makes one of everything that shows; auto_groups gives each connected part its own; \
-                     groups_by_angle splits at sharp edges; clear_groups removes them all. The commands on one \
-                     group take it as x and y (a window position on the active object, as pick takes) or as \
-                     group (its number), or with neither use the group picked last: pick_group picks it; \
-                     isolate_group hides everything else of the object (again: shows everything); hide_group \
-                     hides it; show_all_faces shows every hidden face; mask_group masks it and unmasks the \
-                     rest; mask_all_but_group the other way about; merge_groups makes it part of the group at \
-                     into_x and into_y, or into_group. show_group_colours tints each face with its group's \
-                     colour. A brush with stay_in_group set (set_brush) changes only the group its stroke \
-                     begins on. Groups follow a remesh and the other rebuilds by the nearest old face. \
-                     Materials: materials lists the material library (each with its finish and where it came \
-                     from, and why a custom one cannot be drawn), the scene's palette by slot, and the material \
-                     painting lays; paint_material picks that by a library material's name (it joins the \
-                     palette) or a palette slot, or \"none\" for colour only. \
-                     Polypaint (set_brush brush \"Paint\", then stroke, paints; get_state gives each object's \
-                     paint_layers, top first, and the brush's paint settings): paint_settings sets the Paint \
-                     brush's colour, mode, opacity, channels, roughness, metallic, zadd, zadd_brush, layer_mask and \
-                     tolerance, and answers with them all; paint_layer does what its do says, as the Paint \
-                     Layers card would (on the layer named by layer, or the one painted on), and answers with the layers; \
-                     pick_paint is the eyedropper at x and y: the paint's colour and material there become the ones \
-                     painted with; mask_by_colour masks where the paint is the brush's colour (within tolerance), \
-                     mask_by_material where the material painted with is, mask_by_layer where the layer painted on \
-                     has paint. \
-                     Reference pictures (photos or drawings standing in the scene to sculpt against; not objects, \
-                     never in renders or exports, saved in the scene): add_picture stands the .png or .jpg at path \
-                     in the scene, facing the axis view the camera is in (or facing), as tall as the scene and just \
-                     behind it; list_pictures lists them with their settings; edit_picture changes the settings of \
-                     picture; delete_picture takes picture out of the scene, for good. add_picture and \
-                     edit_picture take facing, size, across, up, depth, opacity, flip, in_front and show.",
-                ),
-                "resolution": number("For remesh: voxels along the longest side, 4 to 4096 (past about 3000 a compact model makes more than the 80 million triangles allowed). Default: the app's setting."),
-                "smooth": number("For remesh: how much it irons out, 0 (off: the old surface copied exactly, sharpest and quickest) to 10. A little takes out jagged groove edges and the old mesh's facets after a step up in resolution; more softens the finest lines. Default: the app's setting (2 unless changed)."),
-                "amount": number("For mask_recesses and mask_peaks: 0 to 1, how much of the surface is taken. 0 is only the sharpest creases or ridges, 1 anything that lies low or stands up at all. Default 0.7."),
-                "flat": boolean("For subdivide: true cuts each face into four and moves nothing; false rounds the model as it divides. Default: the app's setting."),
-                "level": number("For level: the level to go to, 1 for the coarsest."),
-                "layer": json!({ "type": ["integer", "string"], "description": "For the layer commands: the layer's name or id, from get_state. For layer_new: a name for the new layer. For layer_record: leave out to stop recording." }),
-                "percent": number("For layer_strength: 0 (none of the layer) to 100 (as it was sculpted)."),
-                "new_name": string("For layer_rename: the layer's new name."),
-                "x": number("For the commands on one face group: 0 (left) to 1 (right) of the window, with y, a point on the group."),
-                "y": number("For the commands on one face group: 0 (top) to 1 (bottom) of the window."),
-                "group": number("For the commands on one face group: the group's number, from pick, instead of x and y."),
-                "into_x": number("For merge_groups: with into_y, a window position on the group to merge into."),
-                "into_y": number("For merge_groups: with into_x, a window position on the group to merge into."),
-                "into_group": number("For merge_groups: the number of the group to merge into, instead of into_x and into_y."),
-                "material": string("For paint_material: a library material's name, as materials lists them, or \"none\"."),
-                "slot": number("For paint_material: a palette slot, as materials lists them, instead of a name."),
-                "angle": number("For groups_by_angle: degrees, 1 to 180. Edges where the surface turns by more than this split the groups. Default: the card's setting (35)."),
-                "keep_mask": boolean("For group_masked: true leaves the mask as it is; false (the default) clears it."),
-                "on": boolean("For show_group_colours: true shows them, false hides them. Default true."),
-                "path": string("For add_picture: the full path of a .png or .jpg on this computer's own drives."),
-                "picture": json!({ "type": ["integer", "string"], "description": "For edit_picture and delete_picture: the picture's number in list_pictures (1 for the first) or its name." }),
-                "facing": choice(&["front", "back", "left", "right", "top", "bottom"], "For add_picture and edit_picture: the view that sees the picture straight on. add_picture fits it to the scene from there; edit_picture turns it, keeping across, up and depth."),
-                "size": number("For add_picture and edit_picture: how tall the picture stands, in the scene's units (as get_state gives positions). Its width follows from its image."),
-                "across": number("For add_picture and edit_picture: how far right of the scene's middle the picture's middle is, as its own view sees it, in the scene's units."),
-                "up": number("For add_picture and edit_picture: how far up the picture's middle is, in the scene's units."),
-                "depth": number("For add_picture and edit_picture: how far behind the scene's middle the picture stands, seen from its view, in the scene's units; negative brings it in front."),
-                "flip": boolean("For add_picture and edit_picture: mirror the image left to right."),
-                "in_front": boolean("For add_picture and edit_picture: draw the picture over the model, see-through by its opacity, to trace an outline; false lets the model hide it."),
-                "show": boolean("For add_picture and edit_picture: show the picture, or hide it (it stays in the scene)."),
-            })),
+            "Run one of the app's commands on the active object: the same as run, with the settings beside the \
+             name. list_commands says what each command does and which settings it takes.",
+            with_properties(
+                Value::Object(crate::agent::command_properties()),
+                json!({
+                    "name": choice(
+                        &crate::agent::COMMANDS.iter().map(|c| c.name).collect::<Vec<_>>(),
+                        "The command. list_commands with search set to it says what it does.",
+                    ),
+                }),
+            ),
             &["name"],
         ),
         tool(
@@ -987,7 +862,36 @@ fn tools() -> Value {
             }),
             &[],
         ),
-    ])
+    ]);
+    // The two over the list of commands (src/agent.rs), apart: in the one `json!` above they would take
+    // it past the depth the macro unfolds to.
+    let more = [
+        tool(
+            "list_commands",
+            "List the app's commands, which run carries out. With nothing given: every command by area, each with \
+             one sentence. With search (a word, or a command's name) or area: those commands in full, with the \
+             settings each takes. Answered without the app running.",
+            json!({
+                "search": string("Words every command listed must mention, or a command's exact name."),
+                "area": string("One area's commands, in full: history, mesh, mask, objects, subdivision levels, sculpt layers, face groups, materials, polypaint or reference pictures."),
+            }),
+            &[],
+        ),
+        tool(
+            "run",
+            "Carry out one of the app's commands (list_commands lists them), with its settings. A name or setting \
+             that does not exist is turned down with the ones that do, before the app is asked.",
+            json!({
+                "name": string("The command's name, as list_commands gives it."),
+                "settings": json!({ "type": "object", "description": "The command's settings by name, as list_commands gives them, such as {\"resolution\": 600}. Leave out for none." }),
+            }),
+            &["name"],
+        ),
+    ];
+    if let Some(all) = list.as_array_mut() {
+        all.extend(more);
+    }
+    list
 }
 
 #[cfg(test)]
