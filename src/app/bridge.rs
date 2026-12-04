@@ -51,7 +51,15 @@ use crate::ui::question::listed;
 use crate::ui::theme;
 
 mod brushes;
+mod building;
 mod cut;
+mod look;
+mod materials;
+mod mesh_jobs;
+mod mirror;
+mod objects;
+mod output;
+mod view;
 
 /// How long a connection waits for the main thread. A remesh of a heavy mesh
 /// holds it for a while.
@@ -73,6 +81,12 @@ impl Reply {
     fn from(result: Result<String, String>) -> Reply {
         let ok = result.is_ok();
         Reply { ok, text: result.unwrap_or_else(|e| e), image: None }
+    }
+
+    /// Answers a request that was kept waiting (a render, which is answered
+    /// when its picture is written).
+    pub(in crate::app) fn answer(to: &Sender<Reply>, result: Result<String, String>) {
+        let _ = to.send(Reply::from(result));
     }
 }
 
@@ -175,6 +189,10 @@ impl Bridge {
             match request.tool.as_str() {
                 // Answered by the next frame, once it has been drawn.
                 "screenshot" => app.request_capture(request),
+                // Render Picture answers when the picture is written (bridge/look.rs).
+                "command" if key(text(&request.args, "name").unwrap_or_default()) == "renderpicture" => {
+                    app.render_request(request)
+                }
                 "quit" => {
                     let outcome = app.quit_for_claude(&request.args);
                     let closing = outcome.is_ok();
@@ -524,7 +542,7 @@ impl Running {
 
     /// Runs something that reports through the status line, and returns what
     /// it reported.
-    fn reported(&mut self, run: impl FnOnce(&mut Running)) -> Result<String, String> {
+    pub(in crate::app) fn reported(&mut self, run: impl FnOnce(&mut Running)) -> Result<String, String> {
         let before = std::mem::take(&mut self.ui.status);
         run(self);
         if self.ui.status.0.is_empty() {
@@ -1046,6 +1064,16 @@ impl Running {
                 let own = own.or_else(|| self.materials_command(other, args));
                 let own = own.or_else(|| self.paint_command(other, args));
                 let own = own.or_else(|| self.references_command(other, args));
+                // Mesh jobs, mirror, objects, building, view, look, the material library and output
+                // each answer for their own (app/bridge/*.rs).
+                let own = own.or_else(|| self.jobs_command(other, args));
+                let own = own.or_else(|| self.mirrors_command(other, args));
+                let own = own.or_else(|| self.objects_command(other, args));
+                let own = own.or_else(|| self.building_command(other, args));
+                let own = own.or_else(|| self.view_command(other, args));
+                let own = own.or_else(|| self.look_command(other, args));
+                let own = own.or_else(|| self.library_command(other, args));
+                let own = own.or_else(|| self.outputs_command(other, args));
                 // A scripted run's stroke drawn by hand answers for its two (app/ui_demo/hand.rs).
                 let own = own.or_else(|| self.hand_demo_command(other));
                 return own.unwrap_or_else(|| Err(format!("There is no command \"{name}\".")));

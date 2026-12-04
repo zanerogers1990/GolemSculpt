@@ -8,6 +8,34 @@
 
 use super::{Command, Kind, Setting};
 
+// The commands added in Phase 2 of docs/agent-plan.md, one file to an area, each answered by the
+// handler of the same name in `app/bridge/`.
+mod building;
+pub(super) mod look;
+mod materials;
+mod mesh;
+mod mirror;
+mod objects;
+mod output;
+mod view;
+
+/// Every command, in the order the files above are listed (the first is this file's own).
+pub fn commands() -> impl Iterator<Item = &'static Command> {
+    [
+        BASE,
+        mesh::COMMANDS,
+        mirror::COMMANDS,
+        objects::COMMANDS,
+        building::COMMANDS,
+        view::COMMANDS,
+        look::COMMANDS,
+        materials::COMMANDS,
+        output::COMMANDS,
+    ]
+    .into_iter()
+    .flatten()
+}
+
 const fn number(name: &'static str, about: &'static str) -> Setting {
     Setting { name, kind: Kind::Number, about }
 }
@@ -66,7 +94,7 @@ macro_rules! picture_settings {
     };
 }
 
-pub static COMMANDS: &[Command] = &[
+static BASE: &[Command] = &[
     // History.
     Command {
         name: "undo",

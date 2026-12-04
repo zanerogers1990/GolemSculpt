@@ -29,36 +29,37 @@ pub fn coverage(action: &Action) -> Reach {
     match action {
         Action::Undo => Command(&["undo"]),
         Action::Redo => Command(&["redo"]),
-        Action::UndoSteps(_) => NotYet("undo several steps at once (the History list)"),
-        Action::RedoSteps(_) => NotYet("redo several steps at once (the History list)"),
+        Action::UndoSteps(_) => Command(&["undo_steps"]),
+        Action::RedoSteps(_) => Command(&["redo_steps"]),
 
         Action::New(_) => Tool("add_shape"),
         Action::SelectObject(_) | Action::SelectAlso(_) => Tool("select_object"),
-        Action::ToggleVisible(_) | Action::RenameObject(..) => Tool("edit_object"),
+        Action::ToggleVisible(_) => Command(&["hide_object", "show_object"]),
+        Action::RenameObject(..) => Command(&["rename_object"]),
         Action::DeleteObject(_) => Tool("delete_object"),
-        Action::MoveObject(..) => NotYet("reorder objects in the scene list"),
+        Action::MoveObject(..) => Command(&["reorder_object"]),
         Action::CloneObject => Command(&["clone"]),
         Action::InstanceObject => Command(&["instance"]),
         Action::MakeUnique => Command(&["make_unique"]),
-        Action::Join { .. } => NotYet("Join the selected objects into one"),
-        Action::Boolean { .. } => NotYet("Booleans: add, subtract, intersect objects"),
-        Action::ResetShape => NotYet("Reset Shape back to the primitive"),
-        Action::ResetTransform => NotYet("Reset Transform"),
+        Action::Join { .. } => Command(&["join"]),
+        Action::Boolean { .. } => Command(&["boolean"]),
+        Action::ResetShape => Command(&["reset_shape"]),
+        Action::ResetTransform => Command(&["reset_transform"]),
         Action::SetOriginToMesh => Command(&["set_origin_to_mesh"]),
         Action::ApplyScale => Command(&["apply_scale"]),
-        Action::AlignPivot => NotYet("Align Pivot (Edit Pivot)"),
+        Action::AlignPivot => Command(&["align_pivot", "set_pivot"]),
 
-        Action::NewScene | Action::NewSceneAs { .. } => NotYet("New Scene, with the unsaved-work guard quit has"),
+        Action::NewScene | Action::NewSceneAs { .. } => Command(&["new_scene"]),
         Action::Open | Action::SaveAs => Excused(FILE_BOX),
-        Action::Save => NotYet("Save to the scene's own file without naming the path"),
-        Action::Import => Excused(FILE_BOX),
+        Action::Save => Command(&["save"]),
+        Action::Import => Command(&["import_file"]),
         Action::OpenRecent(_) => Excused("open_file with the file's path does the same"),
         Action::OpenAs(..) | Action::DropFile(_) => Tool("open_file"),
         Action::Exit => Excused("quit closes the app, with its guard for unsaved work"),
         Action::Quit { .. } => Tool("quit"),
         Action::Recover(_) => Excused("asked of the user when the app starts after a crash"),
-        Action::OlderVersions => Excused("opens the Older Versions window for the user"),
-        Action::OpenOlder { .. } => NotYet("open one of a file's older versions"),
+        Action::OlderVersions => Command(&["older_versions"]),
+        Action::OpenOlder { .. } => Command(&["open_older_version"]),
         Action::ShowFolder(_) => Excused("opens a folder in Explorer for the user"),
 
         Action::ExportObj
@@ -67,14 +68,14 @@ pub fn coverage(action: &Action) -> Reach {
         | Action::ExportStep
         | Action::ExportStl
         | Action::ExportStlAnyway => Tool("save_file"),
-        Action::SendToBlender => NotYet("Send to Blender"),
-        Action::CheckForPrinting => NotYet("Check for Printing, answered as findings"),
+        Action::SendToBlender => Command(&["send_to_blender"]),
+        Action::CheckForPrinting => Command(&["check_for_printing"]),
 
         Action::Remesh => Command(&["remesh"]),
-        Action::QuadRemesh => NotYet("Quad Remesh"),
-        Action::Decimate | Action::DecimateAnyway => NotYet("Decimate to a triangle count"),
+        Action::QuadRemesh => Command(&["quad_remesh"]),
+        Action::Decimate | Action::DecimateAnyway => Command(&["decimate"]),
         Action::DecimatePreview | Action::DecimateApply | Action::DecimateCancel => {
-            NotYet("Decimate's live Preview, Apply and Cancel")
+            Command(&["decimate_preview", "decimate_apply", "decimate_cancel"])
         }
 
         Action::Subdivide => Command(&["subdivide"]),
@@ -111,45 +112,59 @@ pub fn coverage(action: &Action) -> Reach {
             "merge_groups",
         ]),
         Action::Paint(_) => Command(&["paint_layer", "pick_paint", "mask_by_colour", "mask_by_material", "mask_by_layer"]),
-        Action::Material(_) => NotYet("edit the material library (new material, finish, colours)"),
+        Action::Material(_) => Command(&[
+            "materials",
+            "paint_material",
+            "material_duplicate",
+            "material_rename",
+            "material_delete",
+            "material_import",
+            "material_export",
+            "material_save_look",
+            "material_save_slot",
+            "material_replace",
+            "material_remeasure",
+            "remove_unused_materials",
+            "reload_shaders",
+        ]),
         Action::References(_) => Command(&["add_picture", "edit_picture", "delete_picture", "list_pictures"]),
 
-        Action::CutAndMirror { .. } => NotYet("Cut and Mirror"),
-        Action::CheckSymmetry { .. } => NotYet("Check Symmetry, answered as numbers"),
-        Action::MakeSymmetric { .. } => NotYet("Make Symmetric"),
-        Action::SymmetryCleanup { .. } => NotYet("Symmetry Cleanup"),
-        Action::Mirror(_) => NotYet("the Mirror commands (mirror an object across an axis)"),
+        Action::CutAndMirror { .. } => Command(&["cut_and_mirror"]),
+        Action::CheckSymmetry { .. } => Command(&["check_symmetry"]),
+        Action::MakeSymmetric { .. } => Command(&["make_symmetric"]),
+        Action::SymmetryCleanup { .. } => Command(&["symmetry_cleanup"]),
+        Action::Mirror(_) => Command(&["mirror_object", "mirror_remove", "mirror_validate", "mirror_side"]),
 
         Action::Mask(_) => {
             Command(&["mask_invert", "mask_clear", "mask_blur", "mask_sharpen", "mask_grow", "mask_shrink"])
         }
         Action::MaskShape(..) => Command(&["mask_recesses", "mask_peaks"]),
-        Action::HideFaces { .. } => NotYet("hide faces by a box or lasso"),
+        Action::HideFaces { .. } => NotYet("hide faces by a box or lasso (Phase 3: the region tool in the hosted crates)"),
         Action::ShowAllFaces => Command(&["show_all_faces"]),
-        Action::InvertVisible => NotYet("swap hidden and shown faces"),
+        Action::InvertVisible => Command(&["invert_visible"]),
 
-        Action::Matcap(_) => NotYet("pick a matcap"),
-        Action::ImportMatcap => NotYet("bring in a matcap from a path"),
-        Action::ImportAlpha => NotYet("bring in a brush alpha from a path"),
+        Action::Matcap(_) | Action::ImportMatcap => Command(&["matcap", "look_info"]),
+        Action::ImportAlpha => Command(&["import_alpha"]),
         Action::RescanMatcaps | Action::RescanAlphas => {
             Excused("only rereads a folder after the user has put files in it by hand")
         }
-        Action::LoadHdri | Action::LoadLut => NotYet("load an HDRI or a colour LUT from a path"),
-        Action::ClearHdri | Action::ClearLut => NotYet("clear the HDRI or the colour LUT"),
+        Action::LoadHdri | Action::ClearHdri => Command(&["environment"]),
+        Action::LoadLut | Action::ClearLut => Command(&["effects"]),
         Action::Brush(_) => Tool("set_brush"),
 
-        Action::Frame
-        | Action::ToggleOrtho
-        | Action::PanView(_)
-        | Action::ZoomView(_)
-        | Action::HomeView
-        | Action::Turn { .. } => Tool("set_camera"),
-        Action::Lens(_) => NotYet("the camera's lens (field of view)"),
-        Action::Snap(..) => NotYet("snap the view to an axis"),
+        Action::PanView(_) | Action::ZoomView(_) | Action::Turn { .. } => Tool("set_camera"),
+        Action::Frame => Command(&["view_frame"]),
+        Action::ToggleOrtho => Command(&["view_ortho"]),
+        Action::HomeView => Command(&["view_home"]),
+        Action::Lens(_) => Command(&["view_lens"]),
+        Action::Snap(..) => Command(&["view_snap"]),
 
-        Action::Tool(_) => NotYet("switch to the Transform, SSpheres or a hosted tool (Phase 3)"),
-        Action::MakeSkin => NotYet("SSpheres Make Skin"),
-        Action::NewRig => NotYet("Pose: New Rig"),
+        Action::Tool(which) => match which {
+            crate::doc::Tool::Plugin => NotYet("switch to a hosted tool (Phase 3)"),
+            _ => Command(&["use_tool"]),
+        },
+        Action::MakeSkin => Command(&["make_skin"]),
+        Action::NewRig => Command(&["spheres_new_rig"]),
         Action::Deform(_) => Tool("deform"),
     }
 }

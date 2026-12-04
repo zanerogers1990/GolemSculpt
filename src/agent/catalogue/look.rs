@@ -1,0 +1,154 @@
+//! Look: how the viewport and Render Picture show the model. The matcap, the
+//! surface finishes, lighting, the HDRI environment, the colour LUT and the
+//! post effects, and Render Picture. Answered by `app/bridge/look.rs`.
+//!
+//! The look is part of the scene file (the matcap and the quality settings
+//! are the app's own). `look_info` says what is set and what can be set.
+
+use super::super::{Command, Kind, Setting};
+use super::{choice, flag, number, text};
+
+pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cinematic", "golden", "moody", "dramatic"];
+pub const FINISHES: &[&str] = &["none", "lure", "metal", "clay", "wood", "resin"];
+pub const TONEMAPS: &[&str] = &["pbr_neutral", "agx", "aces", "neutral", "none"];
+
+pub static COMMANDS: &[Command] = &[
+    Command {
+        name: "look_info",
+        area: "look",
+        about: "What the look is now (finish and its preset, lighting, environment, effects, matcap) and what can \
+                be chosen: the matcaps, the preset names of each finish and of the glow, the lighting presets.",
+        settings: &[],
+    },
+    Command {
+        name: "matcap",
+        area: "look",
+        about: "Choose the matcap (the picture the surface is shaded with) or switch matcap shading off for plain \
+                lit shading. With path, a picture is copied into the matcap folder and used. Only what is given \
+                changes.",
+        settings: &[
+            Setting { name: "matcap", kind: Kind::NameOrNumber, about: "The matcap's name or number, from look_info. It switches matcap shading on." },
+            flag("on", "Matcap shading on or off. Off is plain lit shading, which the finishes and lighting use."),
+            text("path", "The full path of a .png or .jpg on this computer's own drives to import as a matcap and use. Never opens a file box."),
+            number("intensity", "Matcap intensity, 0 to 3. Default 1."),
+            number("tint", "How much the base colour tints it, 0 to 1."),
+        ],
+    },
+    Command {
+        name: "finish",
+        area: "look",
+        about: "The surface finish: None (the matcap or plain lit shading), Lure Plastic, Metal, Clay, Wood or \
+                Resin, with a preset of it, and the Glow layer. Only what is given changes. A finish needs matcap \
+                shading off to show, which picking one does for you. Pattern sizes are measured against the model's size \
+                when a preset is picked. finish_adjust changes the finish's own sliders.",
+        settings: &[
+            choice("finish", FINISHES, "The finish to use."),
+            text("preset", "A preset of that finish by name, as look_info lists them, such as \"patina\" or \"jade_glass\". Picking one resets the finish's sliders to its own."),
+            flag("glow", "The Glow layer on or off (light the surface gives off; Bloom turns it into a halo)."),
+            text("glow_preset", "A glow preset by name, as look_info lists them. It switches the glow on."),
+            number("metallic", "Metallic, 0 to 1 (plain lit shading)."),
+            number("smoothness", "Smoothness, 0 to 1 (plain lit shading)."),
+            number("normal_strength", "Depth of the fine surface bump, 0 to 2."),
+            number("normal_scale", "Scale of the fine surface bump, 1 to 300."),
+            Setting { name: "colour", kind: Kind::Colour, about: "The base colour, [red, green, blue] each 0 to 255, or \"#rrggbb\"." },
+        ],
+    },
+    Command {
+        name: "finish_adjust",
+        area: "look",
+        about: "Adjust the sliders of a finish (or the Glow) on top of its preset, as {\"gloss\": 0.5, ...}. The names \
+                are the card's: lure: flake_size, flake_amount, sparkle, translucency, gloss; metal: exposure, \
+                edge_wear, wash, detail, pattern_size, gloss, seed; clay: gloss, wetness, subsurface, recess, \
+                detail, grain; wood: grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed; resin: \
+                clarity, haze, frost, gloss; glow: intensity, coverage, rim, pattern_size, speed, pulse, dim, \
+                hue_shift. A value outside the card's range is brought into it.",
+        settings: &[
+            choice("finish", &["lure", "metal", "clay", "wood", "resin", "glow"], "The finish whose sliders to set. Default: the one in use."),
+            Setting { name: "values", kind: Kind::Fields, about: "Required. The sliders by name and their new values." },
+        ],
+    },
+    Command {
+        name: "lighting",
+        area: "look",
+        about: "The lights: a preset (key, fill and rim, with kicker and top for five-point), their brightness and \
+                turn, whether they follow the camera, shadows, and Steady Lighting. Only what is given changes. \
+                Renders and recordings are always drawn at full quality.",
+        settings: &[
+            choice("preset", LIGHTING, "The lighting preset."),
+            number("brightness", "0 to 2. Default 1."),
+            number("rotation", "Spin the whole rig about the model, -180 to 180 degrees."),
+            flag("follow_camera", "Lights locked to the camera (the key from the upper left of the view) or fixed in the world."),
+            flag("five_point", "Five lights (kicker and top added) instead of three."),
+            flag("shadows", "The key light casts a soft shadow."),
+            number("light_size", "How big the lights are against the preset's own, 0 (points: crisp shadows) to 4."),
+            flag("softboxes", "Light with softboxes, giving long soft highlights on gloss, instead of plain directions."),
+            flag("ambient_occlusion", "Darken creases and contacts."),
+            flag("contact_shadows", "Crisp shadows in fine creases, drawn when the picture holds still."),
+            flag("steady", "Steady Lighting: draw every frame the same way, moving or still, so the lighting never shifts when moving stops."),
+        ],
+    },
+    Command {
+        name: "environment",
+        area: "look",
+        about: "The backdrop and the world round the model: an HDRI picture that lights and reflects, the gradient \
+                or plain background, and the shadow floor. Only what is given changes.",
+        settings: &[
+            text("hdri", "The full path of an .hdr, .exr, .png or .jpg environment picture to light the scene with. Never opens a file box."),
+            flag("hdri_on", "Light with the HDRI (once one is loaded)."),
+            flag("clear_hdri", "Drop the HDRI."),
+            flag("hdri_background", "Show the HDRI behind the model."),
+            number("hdri_rotation", "Turn the light about the model, 0 to 360 degrees."),
+            number("hdri_exposure", "0 to 4."),
+            number("hdri_ambient", "0 to 3."),
+            number("hdri_reflection", "0 to 1."),
+            flag("gradient", "A gradient background, instead of plain."),
+            Setting { name: "background", kind: Kind::Colour, about: "The plain background colour (the bottom of the gradient), [red, green, blue] each 0 to 255, or \"#rrggbb\"." },
+            Setting { name: "background_top", kind: Kind::Colour, about: "The top of the gradient." },
+            flag("floor", "The shadow-catching floor under the model."),
+            number("floor_shadow", "How dark the model's shadow on the floor gets, 0 to 1."),
+            number("floor_reflection", "How strongly the floor reflects the model, 0 to 1."),
+            number("floor_blur", "How blurred the reflection is, 0 (a mirror) to 1."),
+        ],
+    },
+    Command {
+        name: "effects",
+        area: "look",
+        about: "The picture's post effects: tone curve, exposure, bloom, vignette, depth of field, colour grading, \
+                film grain, sharpening and a colour LUT. Only what is given changes.",
+        settings: &[
+            choice("tonemap", TONEMAPS, "The tone curve that brings the light into what a screen shows."),
+            number("exposure", "Brightness of the whole picture in stops, -4 to 4."),
+            flag("bloom", "A halo round bright and glowing areas."),
+            number("bloom_intensity", "0 to 3."),
+            number("bloom_threshold", "0 to 2."),
+            flag("vignette", "Darken the corners."),
+            number("vignette_intensity", "0 to 1."),
+            flag("depth_of_field", "Blur what is nearer or farther than the focus distance."),
+            number("focus_distance", "0.1 to 10 (the Unity app's scale)."),
+            number("aperture", "The f-number, 1 to 32: lower blurs more."),
+            flag("grading", "Colour adjustment on."),
+            number("saturation", "-100 to 100, with grading on."),
+            number("contrast", "-100 to 100, with grading on."),
+            number("film_grain", "0 to 1."),
+            number("sharpen", "0 to 1."),
+            text("lut", "The full path of a .cube colour table to grade the picture by. Never opens a file box."),
+            flag("clear_lut", "Drop the colour table."),
+            number("lut_strength", "How much of the table's grading shows, 0 to 1."),
+        ],
+    },
+    Command {
+        name: "render_picture",
+        area: "look",
+        about: "Render Picture: draw the view as it is now, refined over many samples, and save it as a PNG; answers \
+                when the file is written, with its path. It uses the camera as it is, the look, and the viewport's \
+                shape. A render takes seconds to minutes (more samples and ray tracing take longer); if the answer \
+                times out the render carries on and finishes, and the file appears in the Pictures folder.",
+        settings: &[
+            number("scale", "Times the viewport's size, 1 to 4. Default: the card's setting (2)."),
+            number("samples", "How many samples to refine over, 1 or more (16, 64, 256 or 1024 are the card's). Default: the card's setting (256)."),
+            flag("transparent", "Leave the backdrop out: the PNG is see-through where the model is not."),
+            flag("ray_traced", "Trace real light, on a graphics card that has ray tracing. Default: the card's setting."),
+            text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
+        ],
+    },
+];

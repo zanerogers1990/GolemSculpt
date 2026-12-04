@@ -24,7 +24,7 @@ mod tests;
 
 use serde_json::{Map, Value, json};
 
-pub use catalogue::COMMANDS;
+pub use catalogue::commands;
 
 /// One command an agent can run.
 pub struct Command {
@@ -61,6 +61,8 @@ pub enum Kind {
     Colour,
     /// An object of named values, as its words describe.
     Fields,
+    /// A list of numbers, such as a position [x, y, z].
+    Numbers,
 }
 
 /// The areas, in the order the short listing gives them.
@@ -75,6 +77,11 @@ pub const AREAS: &[&str] = &[
     "materials",
     "polypaint",
     "reference pictures",
+    "mirror",
+    "building",
+    "view",
+    "look",
+    "output",
 ];
 
 /// Lower case with everything but letters and digits dropped, as the app
@@ -86,7 +93,7 @@ pub fn key(name: &str) -> String {
 
 pub fn find(name: &str) -> Option<&'static Command> {
     let wanted = key(name);
-    COMMANDS.iter().find(|c| key(c.name) == wanted)
+    commands().find(|c| key(c.name) == wanted)
 }
 
 impl Kind {
@@ -101,6 +108,7 @@ impl Kind {
             Kind::NameOrNumber => json!({ "type": ["integer", "string"] }),
             Kind::Colour => json!({ "type": ["array", "string"] }),
             Kind::Fields => json!({ "type": "object" }),
+            Kind::Numbers => json!({ "type": "array", "items": { "type": "number" } }),
         };
         schema["description"] = Value::from(about);
         schema
@@ -156,6 +164,18 @@ impl Kind {
             }
             (Kind::Fields, v @ Value::Object(_)) => Ok(v),
             (Kind::Fields, _) => Err(wrong("an object")),
+            (Kind::Numbers, Value::String(text)) => {
+                // A list sent as text: JSON, or numbers with commas between.
+                let list = serde_json::from_str::<Value>(&text).ok().filter(Value::is_array);
+                let list = list.unwrap_or_else(|| text.split(',').map(|w| Value::from(w.trim())).collect());
+                Kind::Numbers.coerce(name, list)
+            }
+            (Kind::Numbers, Value::Array(items)) => items
+                .into_iter()
+                .map(|item| Kind::Number.coerce(name, item))
+                .collect::<Result<Vec<_>, _>>()
+                .map(Value::from),
+            (Kind::Numbers, _) => Err(wrong("a list of numbers")),
             (Kind::Text, Value::String(text)) => Ok(Value::String(text)),
             (Kind::Text, Value::Number(n)) => Ok(Value::String(n.to_string())),
             (Kind::Text, _) => Err(wrong("text")),
@@ -187,8 +207,7 @@ impl Command {
 pub fn nearest(name: &str) -> Vec<&'static str> {
     let wanted = key(name);
     let words: Vec<String> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| w.len() > 2).map(key).collect();
-    let mut scored: Vec<(usize, &'static str)> = COMMANDS
-        .iter()
+    let mut scored: Vec<(usize, &'static str)> = commands()
         .filter_map(|c| {
             let k = key(c.name);
             let shares = words.iter().any(|w| k.contains(w.as_str())) || (wanted.len() > 2 && k.contains(&wanted));
@@ -227,7 +246,7 @@ pub fn listing(args: &Value) -> Result<Value, String> {
         let found = AREAS.iter().find(|a| key(a) == key(area)).ok_or_else(|| {
             format!("There is no area \"{area}\". The areas are: {}.", AREAS.join(", "))
         })?;
-        let mut commands: Vec<&Command> = COMMANDS.iter().filter(|c| c.area == *found).collect();
+        let mut commands: Vec<&Command> = commands().filter(|c| c.area == *found).collect();
         if let Some(search) = search {
             commands.retain(|c| matches(c, search));
         }
@@ -237,7 +256,7 @@ pub fn listing(args: &Value) -> Result<Value, String> {
         if let Some(command) = find(search) {
             return Ok(json!({ "commands": [command.detail()] }));
         }
-        let found: Vec<Value> = COMMANDS.iter().filter(|c| matches(c, search)).map(Command::detail).collect();
+        let found: Vec<Value> = commands().filter(|c| matches(c, search)).map(Command::detail).collect();
         if found.is_empty() {
             let near = nearest(search);
             let hint = if near.is_empty() { String::new() } else { format!(" Nearest names: {}.", near.join(", ")) };
@@ -250,8 +269,7 @@ pub fn listing(args: &Value) -> Result<Value, String> {
     let areas: Vec<Value> = AREAS
         .iter()
         .map(|area| {
-            let commands: Map<String, Value> = COMMANDS
-                .iter()
+            let commands: Map<String, Value> = commands()
                 .filter(|c| c.area == *area)
                 .map(|c| (c.name.to_owned(), Value::from(c.summary())))
                 .collect();
@@ -326,7 +344,7 @@ pub fn prepare(args: &Value) -> Result<Value, String> {
 /// out.)
 pub fn command_properties() -> Map<String, Value> {
     let mut merged: Vec<(&'static str, Vec<Value>, Vec<String>)> = Vec::new();
-    for command in COMMANDS {
+    for command in commands() {
         for setting in command.settings {
             let schema = setting.kind.schema("");
             let words = format!("For {}: {}", command.name, setting.about);

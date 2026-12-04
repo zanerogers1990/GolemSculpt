@@ -3,12 +3,14 @@
 //! own, and writing the PNG on a worker thread.
 
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use winit::event_loop::ActiveEventLoop;
 
 use super::Running;
+use super::bridge::Reply;
 use crate::capture::{self, Target};
 use crate::still::{Progress, Request};
 use crate::timelapse::rig::Shot;
@@ -36,6 +38,8 @@ pub(super) struct StillRun {
     /// Once every sample is in: the worker writing the PNG puts its result here.
     saved: Option<Arc<Mutex<Option<Result<(), String>>>>>,
     cancelled: bool,
+    /// A render Claude asked for: answered when the picture is written, or it fails or is cancelled.
+    reply: Option<Sender<Reply>>,
 }
 
 /// Where rendered pictures go: the Sculpt folder in the user's Pictures.
@@ -118,8 +122,16 @@ impl Running {
             shown: 0,
             saved: None,
             cancelled: false,
+            reply: None,
         });
         self.redraw = true;
+    }
+
+    /// Has the render under way answer `reply` when it is finished.
+    pub(super) fn answer_render_with(&mut self, reply: Sender<Reply>) {
+        if let Some(run) = &mut self.still {
+            run.reply = Some(reply);
+        }
     }
 
     /// End of a frame, once the window's picture has gone out: draws the
@@ -140,6 +152,9 @@ impl Running {
             self.renderer.release_rays();
             let still = &mut self.doc.still;
             (still.progress, still.status, still.status_ok) = (None, "Render cancelled.".into(), false);
+            if let Some(reply) = &run.reply {
+                Reply::answer(reply, Err("The render was cancelled.".into()));
+            }
             return;
         }
         if let Some(saved) = &run.saved {
@@ -158,6 +173,9 @@ impl Running {
                     let traced = if run.traced { ", ray traced" } else { "" };
                     still.status = format!("Saved {name} ({w} x {h}, {} samples{traced}) in {place}", run.shown);
                     still.status_ok = true;
+                    if let Some(reply) = &run.reply {
+                        Reply::answer(reply, Ok(format!("{} The file is {}.", still.status, run.path.display())));
+                    }
                     if self.args.render_picture.is_some() {
                         println!("render: {w}x{h}, {} samples, in {}", run.shown, run.path.display());
                         event_loop.exit();
@@ -166,6 +184,9 @@ impl Running {
                 Err(e) => {
                     still.status = e;
                     still.status_ok = false;
+                    if let Some(reply) = &run.reply {
+                        Reply::answer(reply, Err(still.status.clone()));
+                    }
                     if self.args.render_picture.is_some() {
                         eprintln!("render failed: {}", still.status);
                         event_loop.exit();

@@ -85,7 +85,7 @@ maps, from and reach; unwrap_uvs' seams_on_groups). The test
 - **Done when:** Claude finds and runs every command that works today through
   `list_commands`/`run`, and the test lists exactly what is still missing.
 
-### Phase 2: the rest of the app's own actions
+### Phase 2: the rest of the app's own actions (built 2026-12-03)
 - Everything in the table above under Mesh jobs, Mirror, Objects, Building
   tools, View, Look and Output.
 - Long jobs (Quad Remesh, Decimate, Booleans, Render Picture) answer when
@@ -95,6 +95,56 @@ maps, from and reach; unwrap_uvs' seams_on_groups). The test
 - **Done when:** the test's "missing" list is empty apart from the excused
   ones. Claude can, for example, block out with SSpheres, Make Skin, Quad
   Remesh, Decimate to a count, boolean a hole, and render a picture.
+
+**What was built.** The catalogue grew from 60 to about 130 commands, each
+area in its own file under `src/agent/catalogue/` (mesh, mirror, objects,
+building, view, look, materials, output) and answered by a matching file under
+`src/app/bridge/`. New areas: mirror, building, view, look, output.
+
+- *Mesh jobs* (`quad_remesh`, `decimate`, `decimate_preview/apply/cancel`,
+  `join`, `boolean`, `dyntopo`, `invert_visible`): each waits for its
+  background job and answers when it is done. `decimate` refuses a mesh whose
+  symmetry it would break unless told `anyway`.
+- *Mirror and symmetry*: `mirror_object` (axes), `mirror_remove/validate/side`,
+  `cut_and_mirror`, `check_symmetry`, `make_symmetric`, `symmetry_cleanup`,
+  `match_tolerance`.
+- *Objects*: `rename_object`, `hide_object`, `show_object`, `reorder_object`,
+  `reset_transform`, `reset_shape`, `align_pivot`, `set_pivot`, `undo_steps`,
+  `redo_steps`.
+- *Building*: `use_tool` (sculpt, transform, spheres), `spheres_new_rig`,
+  `sphere_add/move/delete/clear/list`, `spheres_settings`, `make_skin`. The
+  spheres are placed by world position (`src/ssphere/agent.rs`), as undoable
+  as the mouse's.
+- *View*: `view_lens`, `view_snap`, `view_frame`, `view_home`, `view_ortho`;
+  each answers after the camera's glide, so a screenshot straight after is
+  right.
+- *Look*: `look_info` (what is set, and every choice there is), `matcap`,
+  `finish`, `finish_adjust`, `lighting`, `environment` (HDRI, backdrop, floor),
+  `effects` (tone curve, bloom, depth of field, grading, LUT, grain),
+  `render_picture` (answers when the PNG is written). Every slider has the
+  range its card has. Picking a finish switches matcap shading off so it shows.
+- *Material library*: `material_duplicate/rename/delete/import/export`,
+  `material_save_look/save_slot/replace/remeasure`, `remove_unused_materials`,
+  `reload_shaders`.
+- *Output*: `check_for_printing`, `send_to_blender`, `import_file`,
+  `import_alpha`, `save`, `new_scene` (with the same unsaved-work guard quit
+  has), `older_versions`, `open_older_version`.
+
+Paths always come from the caller (`import_file`, `import_alpha`, `matcap`
+with `path`, `environment` with `hdri`, `effects` with `lut`, `material_import`
+and `material_export`, `render_picture`'s `path`), are held to the same
+off-limits rule as `open_file`, and never open a file box.
+
+**Still out of reach** (the test prints the list):
+- `HideFaces` (hide faces by a box or lasso) and the hosted tools
+  (`Action::Tool` for Tube, Strap and the rest): Phase 3, because the region
+  tool and the hosted tools live in the hosted crates.
+- A user material's own sliders (`Ask::Set`): make one from the Look
+  (`finish`, `finish_adjust`, `material_save_look`) instead.
+
+**Excused:** `open_file`/`save_file` do what Open, Save As, Open Recent and
+the exports do; Exit and Recover are for the user; Show Folder and the two
+Rescan buttons only matter after the user has put files in a folder by hand.
 
 ### Phase 3: the hosted tools speak
 - Add `commands()` / `command()` to the toolkit trait, then give each tool its

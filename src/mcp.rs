@@ -741,7 +741,7 @@ fn tools() -> Value {
                 Value::Object(crate::agent::command_properties()),
                 json!({
                     "name": choice(
-                        &crate::agent::COMMANDS.iter().map(|c| c.name).collect::<Vec<_>>(),
+                        &crate::agent::commands().map(|c| c.name).collect::<Vec<_>>(),
                         "The command. list_commands with search set to it says what it does.",
                     ),
                 }),
@@ -886,7 +886,7 @@ fn tools() -> Value {
              settings each takes. Answered without the app running.",
             json!({
                 "search": string("Words every command listed must mention, or a command's exact name."),
-                "area": string("One area's commands, in full: history, mesh, mask, objects, subdivision levels, sculpt layers, face groups, materials, polypaint or reference pictures."),
+                "area": string("One area's commands, in full: history, mesh, mask, objects, subdivision levels, sculpt layers, face groups, materials, polypaint, reference pictures, mirror, building, view, look or output."),
             }),
             &[],
         ),
