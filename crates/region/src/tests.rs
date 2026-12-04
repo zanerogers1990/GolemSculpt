@@ -15,6 +15,7 @@ use crate::{Action, Extract, Region, Shape, hide};
 mod copies;
 mod mirror;
 mod quick;
+mod remote;
 
 const CENTRE: Vec2 = Vec2::new(400.0, 300.0);
 

@@ -51,6 +51,7 @@ use crate::ui::question::listed;
 use crate::ui::theme;
 
 mod brushes;
+mod cut;
 
 /// How long a connection waits for the main thread. A remesh of a heavy mesh
 /// holds it for a while.
@@ -478,6 +479,7 @@ impl Running {
             "save_file" => self.save_file(args),
             "set_options" => self.set_options(args),
             "deform" => self.deform_call(args),
+            "cut" => self.cut_call(args),
             other => Err(format!("Sculpt has no tool called \"{other}\".")),
         }
     }

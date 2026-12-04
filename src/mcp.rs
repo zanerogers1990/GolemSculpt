@@ -782,6 +782,19 @@ fn tools() -> Value {
             &["kind"],
         ),
         tool(
+            "cut",
+            "Trim or split the active object (or object) with a box, lasso or line, as a drag of the Trim or Split              tool would, with no mouse. The shape cuts straight through the model along the way the camera looks,              so set an orthographic view first (set_camera top, front, right or left) and give the shape either              points, as fractions of the window like stroke's, or world_points, which are projected through the              camera as it is. trim cuts away what the shape covers and closes the hole (keep_covered cuts away              everything else); split keeps both sides, the covered one as a new object \"<name> Part\". A box takes              two opposite corners, a lasso three or more points, a line two (it covers what is above it on the              screen, left to right, and its cut goes level wherever it is drawn). The cut repeats under the              object's own mirror symmetry, so turn it off first (set_brush mirror_x false) unless that is wanted.              Linked instances share one mesh, so cutting one cuts them all. One undo step.",
+            json!({
+                "action": choice(&["trim", "split"], "Default trim."),
+                "shape": choice(&["box", "lasso", "line"], "Default box."),
+                "points": json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "The shape's points in the window, each [x, y] from 0 to 1 ([0, 0] top-left). Give this or world_points." }),
+                "world_points": json!({ "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "The shape's points in the world, each [x, y, z], projected through the current camera. Give this or points." }),
+                "keep_covered": boolean("trim only: keep what the shape covers and cut the rest away. Default false."),
+                "object": object(),
+            }),
+            &[],
+        ),
+        tool(
             "add_shape",
             "Add a new object to the scene and make it the active one.",
             json!({

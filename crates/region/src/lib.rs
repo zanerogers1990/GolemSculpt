@@ -67,6 +67,7 @@ mod hide;
 mod mask;
 mod panel;
 mod quick;
+mod remote;
 mod screen;
 mod tool;
 
@@ -79,6 +80,7 @@ pub use action::Action;
 pub use extract::Extract;
 pub use gesture::Shape;
 pub use quick::QuickBox;
+pub use remote::{Done as CutDone, Kind as CutKind, Outline as CutOutline, cut_from_script};
 pub use tool::Region;
 
 use sculpt_toolkit::Tool;
