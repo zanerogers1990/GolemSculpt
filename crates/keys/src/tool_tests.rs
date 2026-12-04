@@ -19,6 +19,8 @@ use crate::profile::KeyShape;
 use crate::testing::{closed_error, icosphere};
 use crate::tool::Keys;
 
+mod commands;
+
 /// A 20 mm ball about the origin cut across z = -0.1, seen from +z: the far,
 /// thinner half shows its cut face to the camera. Returns (far, near), with
 /// the far half selected.

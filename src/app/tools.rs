@@ -51,6 +51,12 @@ fn registry() -> Vec<Box<dyn kit::Tool>> {
     ]
 }
 
+/// Each hosted tool's `Info` and what it offers an agent (`Tool::commands`): the agent's
+/// list of commands is made from this (`agent/hosted.rs`), without an app running.
+pub(crate) fn offered() -> Vec<(kit::Info, &'static [kit::CommandInfo])> {
+    registry().iter().map(|tool| (tool.info(), tool.commands())).collect()
+}
+
 /// How far (interface points) a press may wander and still be a click.
 const CLICK_SLOP: f32 = 4.0;
 /// How often a frame is drawn while a background job runs, to move its

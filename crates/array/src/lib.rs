@@ -64,6 +64,7 @@ mod types;
 
 mod arrays;
 mod arrows;
+mod commands;
 mod copies;
 mod demo;
 mod edit;
@@ -88,6 +89,8 @@ mod copy_tests;
 mod arrow_tests;
 #[cfg(test)]
 mod file_tests;
+#[cfg(test)]
+mod commands_tests;
 
 pub use bake::{MAX_COMBINED_VERTICES, bake, bake_array, bake_normals, local_matrices};
 pub use copies::{Place, drawn as drawn_copies, places as copy_places};

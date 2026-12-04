@@ -12,6 +12,8 @@ use sculpt_toolkit::testing::{Bench, cube};
 use sculpt_toolkit::{Button, Draw, Key, Loss, ObjectId, Scene, Shape, Symmetry, Tool, theme};
 
 use super::{Drag, Lathe, wants_draft};
+
+mod commands;
 use crate::{LathePreset, curve};
 
 fn bench() -> (Bench, Lathe) {

@@ -74,7 +74,7 @@ impl Lathe {
         self.create(cx);
         if let Some(job) = self.job.take() {
             let result = job.wait();
-            self.land_result(cx, result);
+            let _ = self.land_result(cx, result);
         }
     }
 }

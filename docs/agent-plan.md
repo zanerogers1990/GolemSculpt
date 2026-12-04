@@ -96,7 +96,43 @@ maps, from and reach; unwrap_uvs' seams_on_groups). The test
   ones. Claude can, for example, block out with SSpheres, Make Skin, Quad
   Remesh, Decimate to a count, boolean a hole, and render a picture.
 
-### Phase 3: the hosted tools speak
+### Phase 3: the hosted tools speak (built 2026-12-03)
+
+Built as planned. The toolkit `Tool` trait has two optional methods, `commands()` (a static
+list of `CommandInfo`: name, plain words, settings) and `command()` (do one, answering in words), both
+defaulting to nothing. `src/agent/hosted.rs` asks every hosted tool for its list (the MCP server has no app
+in it, so it makes the tools, which is cheap) and adds the commands to the catalogue under the tool's id:
+`tube.draw`, `hands.accept`, `array.copies`. Each tool is an area of its own in `list_commands` (the Mask and Hide tools
+share `mask` and `hide` with the app's own). `app/bridge/hosted.rs` splits a name at the dot, brings the tool up as a
+person would, and calls it through `Tools::call`; every tool also has `<tool>.leave`. Each tool's sliders are one
+`settings` command that sets any given and answers all values. Places are `world_points` (through the camera as it is now) or
+`points` (window fractions), and where a tool's own data allows it, exact world numbers (`array.path`, `lathe.profile`,
+`measure.ruler from/to`, `keys.add at`).
+
+| Tool | Commands |
+|---|---|
+| tube / muscle / strap | `draw`, `settings`, `merge`, `keep_separate`, `list`, `select`, `delete`, `point_size`, `sharp`, `delete_point`, `undo`; strap also `wrap` |
+| hands | `settings` (hand or foot, side Right/Left/Pair, every slider), `pose`, `build`, `reset`, `finger`, `place`, `accept`, `undo` |
+| array | `make`, `path`, `draw`, `move_point`, `delete_point`, `settings`, `copies`, `copies_back`, `make_real`, `remove`, `list`, `undo` |
+| lathe | `settings`, `profile`, `preset`, `clear`, `add_point`, `move_point`, `delete_point`, `corner`, `place`, `create`, `undo`, `done` |
+| measure | `ruler`, `list`, `select`, `move_end`, `delete`, `clear`, `size` (reads and resizes), `settings`, `done` |
+| keys | `settings`, `pair`, `list`, `add`, `move`, `turn`, `remove`, `auto_place`, `clear`, `swap_sides`, `build`, `undo`, `done` |
+| maskfit | `settings`, `check` (numbers), `refit`, `done` |
+| extract | `settings`, `extract`, `cancel` |
+| mask / hide | `draw` (box or lasso), `clear_all`/`invert_all` (mask), `show_all`/`invert` (hide), `done` |
+| trim / split | none: the `cut` tool does them |
+
+Checked: every tool has tests driven through the toolkit bench, the agent tests check that a hosted tool with no commands
+is either listed in `coverage::HOSTED` or fails the build, and a test build run through the real MCP server did all three
+of "Done when": a strap wrapped round a body (`strap.wrap`, then `keep_separate`), a pair of hands (`hands.accept` twice, Left
+at +3 and Right at -3) and five rivets along a line (`array.path`, `array.make_real`).
+
+Left: per-joint finger bends (this branch's Hand & Foot has one curl per finger; `hands.finger` needs a `joints`
+value when the uncommitted per-joint work in the main tree is merged); the Tube/Muscle/Strap commands draw through
+the camera (an orthographic view makes them exact) and have no "set a point to a world place" command yet; Lathe's
+Ctrl-sketch and collapse-on-drop gestures; Keys' Cancel Build. `Action::Tool` (switch to Transform or SSpheres) is
+still Phase 2's. A tool read-back for the status line would let tools stop keeping their own copy of what they said.
+
 - Add `commands()` / `command()` to the toolkit trait, then give each tool its
   commands, most used first: **Tube / Strap / Muscle** (draw along points,
   settings, merge), **Hand & Foot** (make, finger bends), **Array**, **Region /

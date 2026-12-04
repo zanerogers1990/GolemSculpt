@@ -7,6 +7,9 @@
 //! tessellated surface whatever the sliders say.
 
 pub mod body;
+mod commands;
+#[cfg(test)]
+mod commands_tests;
 pub mod digit;
 pub mod foot;
 pub mod hand;

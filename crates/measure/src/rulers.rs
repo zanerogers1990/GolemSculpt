@@ -195,6 +195,69 @@ impl Rulers {
         self.selected.take().is_some()
     }
 
+    /// Which ruler is selected, by its place in the list.
+    pub fn selected_index(&self) -> Option<usize> {
+        self.selected.filter(|&i| i < self.rulers.len())
+    }
+
+    // ---- by number ---------------------------------------------------------
+    // For an agent's commands, which name a ruler by its place in the list
+    // and its ends by exact world points, with no pointer to hand.
+
+    /// Selects ruler `index`. False if there is none such.
+    pub fn select(&mut self, index: usize) -> bool {
+        let there = index < self.rulers.len();
+        if there {
+            self.selected = Some(index);
+        }
+        there
+    }
+
+    /// Lays a ruler between two exact points and selects it. Returns its
+    /// place in the list.
+    pub fn add(&mut self, ruler: Ruler) -> usize {
+        self.cancel_drag();
+        self.rulers.push(ruler);
+        let index = self.rulers.len() - 1;
+        self.selected = Some(index);
+        index
+    }
+
+    /// Deletes ruler `index`. False if there is none such.
+    pub fn remove(&mut self, index: usize) -> bool {
+        let there = index < self.rulers.len();
+        self.delete(index);
+        there
+    }
+
+    /// Puts one end (0 or 1) of ruler `index` at `p`. False if there is no
+    /// such ruler.
+    pub fn move_end(&mut self, index: usize, end: usize, p: Vec3) -> bool {
+        self.cancel_drag();
+        let Some(ruler) = self.rulers.get_mut(index) else { return false };
+        ruler.set_end(end.min(1), p);
+        self.selected = Some(index);
+        true
+    }
+
+    /// A new ruler from pixel `from` to pixel `to`, the way a drag between
+    /// them lays one (ends on the model unless `off_surface`; `lock_axis` as
+    /// Shift does), but always a new one, even over a ruler already there.
+    /// Its place in the list, or `None` if `from` is not on the model (and
+    /// `off_surface` is false) or both ends came out on one point.
+    pub fn lay(&mut self, cx: &Ctx, from: Vec2, to: Vec2, lock_axis: bool, off_surface: bool) -> Option<usize> {
+        self.cancel_drag();
+        if !self.begin_create(cx, from, off_surface) {
+            return None;
+        }
+        let index = self.drag_ruler;
+        self.drag_moved = true;
+        self.drag_to(cx, to, lock_axis, off_surface);
+        let before = self.rulers.len();
+        self.end_drag();
+        (self.rulers.len() == before).then_some(index)
+    }
+
     // ---- gesture steps -----------------------------------------------------
     // What a press, drag and release do. Public so scripted input (the demo,
     // and tests) drives exactly the path the pointer does.

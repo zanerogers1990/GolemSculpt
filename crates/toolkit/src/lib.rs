@@ -9,6 +9,7 @@
 //!
 //! `README.md` beside this crate is the guide to writing one.
 
+pub mod commands;
 pub mod ctx;
 pub mod draw;
 pub mod example;
@@ -26,6 +27,7 @@ pub mod translate;
 pub mod typed;
 pub mod view;
 
+pub use commands::{Args, CommandInfo};
 pub use ctx::{Ctx, Env, Outbox, RadialChange};
 pub use draw::{Draw, Label, Look, Overlay, Preview, PreviewData, PreviewDraw, Run, Shape, Style};
 pub use jobs::{Baker, Job, JobCtx, Jobs};

@@ -75,6 +75,7 @@
 //! turn points into a centre line, [`field`] is the tube as a distance field
 //! and its mesh, [`merge`] fuses that into a model.
 
+mod commands;
 pub mod curve;
 mod demo;
 pub mod field;
@@ -92,7 +93,7 @@ pub mod types;
 pub mod wrap;
 
 use glam::{Vec2, Vec3};
-use sculpt_toolkit::{Arrival, Button, Ctx, Draw, Event, Info, Key, Loss, ObjectId, RadialChange, Saved, Tool};
+use sculpt_toolkit::{Arrival, Button, CommandInfo, Ctx, Draw, Event, Info, Key, Loss, ObjectId, RadialChange, Saved, Tool};
 
 pub use field::TubeField;
 pub use live::{Symmetry, TubeState};
@@ -200,6 +201,14 @@ impl Tool for TubeTool {
 
     fn can_undo(&self, redo: bool) -> bool {
         if redo { TubeTool::can_redo(self) } else { TubeTool::can_undo(self) }
+    }
+
+    fn commands(&self) -> &'static [CommandInfo] {
+        self.offered()
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
     }
 
     /// Live tubes are in no file. Every one was drawn by hand, so every one

@@ -20,8 +20,8 @@ use wasm_clock::Instant;
 use glam::{Quat, Vec2, Vec3};
 use sculpt_geom::{Aabb, TriMesh};
 use sculpt_toolkit::{
-    Color32, Command, Ctx, Draw, Event, GizmoPhase, GizmoTarget, Info, Job, Key, MeshData, NewObject, Placement, Preview,
-    PreviewData, RadialItem, Style, Tool, View,
+    Color32, Command, CommandInfo, Ctx, Draw, Event, GizmoPhase, GizmoTarget, Info, Job, Key, MeshData, NewObject, Placement, Preview,
+    PreviewData, RadialItem, Saved, Style, Tool, View,
 };
 use sculpt_volume::Surface;
 
@@ -316,7 +316,7 @@ impl HandTool {
         self.changed(before, cx.time, true);
     }
 
-    fn step(&mut self, redo: bool) -> bool {
+    pub(crate) fn step(&mut self, redo: bool) -> bool {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some(setup) = from.pop() else { return false };
         to.push(self.setup);
@@ -326,7 +326,7 @@ impl HandTool {
     }
 
     /// Puts the hand and the foot beside the scene, sized to it, and brings them into view.
-    fn seat(&mut self, cx: &mut Ctx) {
+    pub(crate) fn seat(&mut self, cx: &mut Ctx) {
         let reference = reference_size(cx);
         let scene = scene_bounds(cx);
         let (centre, reach) = if scene.is_empty() { (Vec3::ZERO, 0.0) } else { (scene.center(), scene.size().x * 0.5) };
@@ -447,12 +447,22 @@ impl HandTool {
         }));
     }
 
-    fn land(&mut self, cx: &mut Ctx, result: Result<Made, String>) {
+    /// Starts Accept and waits for it to land, for a caller with no frames to wait through (the
+    /// demo, an agent's command). What the status line then says, good news or not.
+    pub(crate) fn accept_and_wait(&mut self, cx: &mut Ctx) -> Result<String, String> {
+        self.accept(cx);
+        let Some(job) = self.job.take() else { return Err("Accept did not start.".into()) };
+        let result = job.wait();
+        self.land(cx, result)
+    }
+
+    /// Commits what a build made, and says so; the words are also the answer.
+    fn land(&mut self, cx: &mut Ctx, result: Result<Made, String>) -> Result<String, String> {
         let made = match result {
             Ok(made) => made,
             Err(e) => {
-                cx.status(e, false);
-                return;
+                cx.status(e.clone(), false);
+                return Err(e);
             }
         };
         let count = made.objects.len();
@@ -469,12 +479,14 @@ impl HandTool {
         let label = if count == 2 { format!("Make {kind} Pair") } else { format!("Make {kind}") };
         let receipt = cx.commit(&label, commands);
         if receipt.added.is_empty() {
-            cx.status(format!("The {} could not be made into an object.", kind.to_lowercase()), false);
-            return;
+            let text = format!("The {} could not be made into an object.", kind.to_lowercase());
+            cx.status(text.clone(), false);
+            return Err(text);
         }
         let what = if count == 2 { format!("a pair of {}", if kind == "Foot" { "feet" } else { "hands" }) } else { format!("a {}", kind.to_lowercase()) };
         let each = if count == 2 { " each" } else { "" };
-        cx.status(format!("Made {what} ({} triangles{each}). Ctrl+Z takes it away again.", made.triangles), true);
+        let text = format!("Made {what} ({} triangles{each}). Ctrl+Z takes it away again.", made.triangles);
+        cx.status(text.clone(), true);
         // The shape stands where the new object is now: next time, it is put beside the scene again,
         // and Ctrl+Z is the scene's, to take the new object away.
         self.seated = false;
@@ -482,6 +494,7 @@ impl HandTool {
         self.redo.clear();
         self.shown = None;
         cx.finish();
+        Ok(text)
     }
 }
 
@@ -549,7 +562,7 @@ impl Tool for HandTool {
         // A build started here lands even if the tool was put away meanwhile.
         if let Some(result) = self.job.as_mut().and_then(Job::poll) {
             self.job = None;
-            self.land(cx, result);
+            let _ = self.land(cx, result);
         }
         if !cx.active {
             return;
@@ -593,6 +606,14 @@ impl Tool for HandTool {
         Some(GizmoTarget::body(placement, placement.scale.max_element() * 0.3))
     }
 
+    fn commands(&self) -> &'static [CommandInfo] {
+        &crate::commands::COMMANDS
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
+    }
+
     /// A hand (or `foot`), posed (`fist`), styled (`cartoon`, `creature`), as a `pair`, or `made`
     /// into an object; several joined by `+`, as `foot+pair+made`.
     fn demo(&mut self, cx: &mut Ctx, what: &str) {
@@ -622,11 +643,7 @@ impl Tool for HandTool {
         let shape = self.world_bounds();
         cx.frame_view(Aabb::union(shape, scene_bounds(cx)));
         if what.split('+').any(|w| w == "made") {
-            self.accept(cx);
-            if let Some(job) = self.job.take() {
-                let result = job.wait();
-                self.land(cx, result);
-            }
+            let _ = self.accept_and_wait(cx);
         }
     }
 }

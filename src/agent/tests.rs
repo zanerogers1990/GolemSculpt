@@ -117,6 +117,56 @@ fn what_agents_cannot_reach_yet() {
     for what in &not_yet {
         println!("  - {what}");
     }
+    let silent = hosted::silent();
+    println!("{} hosted tools offer no commands:", silent.len());
+    for (id, name) in silent {
+        println!("  - {name} ({id})");
+    }
+}
+
+/// A hosted tool that offers no commands is either named in `coverage::HOSTED`, with how an agent
+/// reaches it (or that it cannot yet), or this fails: add commands to the tool (`Tool::commands`).
+#[test]
+fn every_hosted_tool_is_reachable_or_accounted_for() {
+    let ids: Vec<&str> = crate::app::tools::offered().iter().map(|(info, _)| info.id).collect();
+    for (id, name) in hosted::silent() {
+        assert!(
+            coverage::HOSTED.iter().any(|(tool, _)| tool == id),
+            "the {name} tool ({id}) offers an agent no commands: give it Tool::commands and Tool::command, or sort it in coverage::HOSTED"
+        );
+    }
+    for (id, reach) in coverage::HOSTED {
+        assert!(ids.contains(id), "coverage::HOSTED names the tool {id}, which the app does not host");
+        assert!(hosted::silent().iter().any(|(tool, _)| tool == id), "{id} has commands now: take it out of coverage::HOSTED");
+        if let coverage::Reach::Tool(name) = reach {
+            assert!(crate::mcp::tool_names().contains(name), "coverage::HOSTED sends {id} to the tool {name}, which the server lacks");
+        }
+    }
+}
+
+#[test]
+fn a_hosted_command_is_named_after_its_tool_and_clashes_with_no_other() {
+    let mut seen = std::collections::HashSet::new();
+    let mut loose: Vec<String> = Vec::new();
+    for command in hosted::commands() {
+        let (tool, own) = hosted::split(command.name).expect("tool.command");
+        assert_eq!(tool, command.area, "{}", command.name);
+        assert!(own.chars().all(|c| NAME_CHARS.contains(c)), "{}", command.name);
+        if !command.about.ends_with('.') {
+            loose.push(command.name.to_owned());
+        }
+        assert!(seen.insert(key(command.name)), "{} is listed twice", command.name);
+        assert!(COMMANDS.iter().all(|c| key(c.name) != key(command.name)), "{} clashes with an app command", command.name);
+        let mut settings = std::collections::HashSet::new();
+        for setting in command.settings {
+            assert!(settings.insert(setting.name), "{} has {} twice", command.name, setting.name);
+            assert!(setting.name.chars().all(|c| NAME_CHARS.contains(c)), "{}.{}", command.name, setting.name);
+            if !setting.about.ends_with('.') {
+                loose.push(format!("{}.{}", command.name, setting.name));
+            }
+        }
+    }
+    assert!(loose.is_empty(), "these words should end in a full stop: {loose:?}");
 }
 
 #[test]
@@ -144,6 +194,38 @@ fn run_checks_the_name_and_the_settings() {
 }
 
 #[test]
+fn the_hosted_tools_commands_are_in_the_list_and_run_checks_them() {
+    let one = listing(&json!({ "search": "tube.draw" })).unwrap();
+    let found = one["commands"].as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["area"], "tube");
+    assert_eq!(found[0]["settings"]["world_points"]["type"], "array");
+    assert_eq!(found[0]["settings"]["mid_air"]["type"], "boolean");
+    // Their own area, listed after the app's, and found by a word of their words.
+    let area = listing(&json!({ "area": "Strap" })).unwrap();
+    assert!(area["commands"].as_array().unwrap().iter().any(|c| c["name"] == "strap.wrap"));
+    let short = listing(&json!({})).unwrap();
+    assert!(short["areas"].as_array().unwrap().iter().any(|a| a["area"] == "muscle"));
+    assert!(listing(&json!({ "search": "wrap belt" })).is_ok());
+    // A list sent as text, a number as text, and a choice as the tool spells it.
+    let call = prepare(&json!({
+        "name": "Tube Draw",
+        "settings": { "world_points": "[[0, 0, 0], [1, 0, 0]]", "mid_air": "yes" }
+    }))
+    .unwrap();
+    assert_eq!(call, json!({ "name": "tube.draw", "world_points": [[0, 0, 0], [1, 0, 0]], "mid_air": true }));
+    let call = prepare(&json!({ "name": "strap.settings", "settings": { "tip": "round", "width": "0.05" } })).unwrap();
+    assert_eq!(call, json!({ "name": "strap.settings", "tip": "Round", "width": 0.05 }));
+    // A misspelt tool command is turned down with the right names, and so is a setting the tool lacks.
+    let wrong = prepare(&json!({ "name": "tube.drow" })).unwrap_err();
+    assert!(wrong.contains("tube.draw"), "{wrong}");
+    let wrong = prepare(&json!({ "name": "tube.settings", "settings": { "widht": 1 } })).unwrap_err();
+    assert!(wrong.contains("radius"), "{wrong}");
+    let wrong = prepare(&json!({ "name": "tube.draw", "settings": { "world_points": 3 } })).unwrap_err();
+    assert!(wrong.contains("list"), "{wrong}");
+}
+
+#[test]
 fn a_choice_is_given_to_the_app_as_listed() {
     let call = prepare(&json!({ "name": "paint_settings", "settings": { "mode": "smear", "zadd": "yes" } })).unwrap();
     assert_eq!(call, json!({ "name": "paint_settings", "mode": "Smear", "zadd": true }));
@@ -151,11 +233,11 @@ fn a_choice_is_given_to_the_app_as_listed() {
 
 #[test]
 fn the_listing_goes_from_short_to_full() {
-    let all = listing(&json!({})).unwrap();
-    let areas = all["areas"].as_array().unwrap();
-    assert_eq!(areas.len(), AREAS.len());
+    let everything = listing(&json!({})).unwrap();
+    let areas = everything["areas"].as_array().unwrap();
+    assert_eq!(areas.len(), super::areas().len());
     let listed: usize = areas.iter().map(|a| a["commands"].as_object().unwrap().len()).sum();
-    assert_eq!(listed, COMMANDS.len());
+    assert_eq!(listed, all().count());
 
     let one = listing(&json!({ "search": "remesh" })).unwrap();
     let found = one["commands"].as_array().unwrap();

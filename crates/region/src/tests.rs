@@ -12,6 +12,7 @@ use sculpt_toolkit::{Button, Command, Draw, Event, Key, Look, ObjectId, Placemen
 use crate::testing::{closed_error, sphere, volume};
 use crate::{Action, Extract, Region, Shape, hide};
 
+mod commands;
 mod copies;
 mod mirror;
 mod quick;

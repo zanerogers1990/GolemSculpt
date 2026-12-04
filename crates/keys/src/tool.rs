@@ -15,7 +15,8 @@ use std::time::Duration;
 use glam::{Quat, Vec3};
 use sculpt_geom::{Aabb, LengthUnit, units};
 use sculpt_toolkit::{
-    Button, Command, Ctx, Draw, Event, Info, Job, Key, Loss, MeshData, NewObject, ObjectId, Placement, Preview, Tool,
+    Button, Command, CommandInfo, Ctx, Draw, Event, Info, Job, Key, Loss, MeshData, NewObject, ObjectId, Placement,
+    Preview, Saved, Tool,
 };
 
 use crate::builder::{Built, NEW_VERTEX};
@@ -70,6 +71,9 @@ pub struct Keys {
     /// ticked, in millimetres.
     pub(crate) slider_size: f32,
     pub(crate) slider_height: f32,
+    /// What the tool last put in the status line, and whether it was good
+    /// news: the words an agent's command answers with (`commands.rs`).
+    pub(crate) said: Option<(String, bool)>,
 }
 
 impl Default for Keys {
@@ -92,6 +96,7 @@ impl Default for Keys {
             job_started: 0.0,
             slider_size: 5.0,
             slider_height: 5.0,
+            said: None,
         }
     }
 }
@@ -147,6 +152,8 @@ impl Keys {
 
     /// Says something in the Scene panel's status line.
     pub(crate) fn say(&mut self, cx: &mut Ctx, text: impl Into<String>, ok: bool) {
+        let text = text.into();
+        self.said = Some((text.clone(), ok));
         cx.status(text, ok);
     }
 
@@ -163,7 +170,7 @@ impl Keys {
         self.pegs_stale = true;
     }
 
-    fn take(&mut self, pair: Pair) {
+    pub(crate) fn take(&mut self, pair: Pair) {
         self.drop_pair();
         self.pair = Some(pair);
     }
@@ -171,7 +178,7 @@ impl Keys {
     /// Settles which two pieces the tool works on, as it comes up: the two
     /// selected objects; else the selected object and the one whose cut face
     /// mates with it; else the pair from last time, if it still stands.
-    fn open(&mut self, cx: &mut Ctx) {
+    pub(crate) fn open(&mut self, cx: &mut Ctx) {
         self.end_drag();
         self.hover = None;
         self.pegs_stale = true;
@@ -252,12 +259,13 @@ impl Keys {
             Source::Selected => "the two selected objects",
             Source::Found => "the selected object and the piece touching it",
             Source::Clicked => "the selected object and the piece you clicked",
+            Source::Named => "the two pieces asked for",
         };
         Some(format!("{a} + {b} ({how})"))
     }
 
     /// What was picked and what can be done with it, as the tool comes up.
-    fn greet(&mut self, cx: &mut Ctx) {
+    pub(crate) fn greet(&mut self, cx: &mut Ctx) {
         let Some(line) = self.pair_line(cx) else { return };
         let Some(pair) = &self.pair else { return };
         if pair.showing == Showing::Keyed {
@@ -393,7 +401,7 @@ impl Keys {
 
     /// Ctrl+Z or Ctrl+Shift+Z on the joints. False when there is nothing to step, so
     /// the press goes on to the scene's history.
-    fn step(&mut self, redo: bool) -> bool {
+    pub(crate) fn step(&mut self, redo: bool) -> bool {
         if self.drag.is_some() {
             return true;
         }
@@ -513,7 +521,7 @@ impl Keys {
     }
 
     /// A finished build becomes the two pieces' geometry: one undo step.
-    fn land(&mut self, cx: &mut Ctx, result: Result<Applied, String>) {
+    pub(crate) fn land(&mut self, cx: &mut Ctx, result: Result<Applied, String>) {
         let applied = match result {
             Ok(applied) => applied,
             Err(why) => return self.say(cx, why, false),
@@ -628,6 +636,14 @@ impl Tool for Keys {
 
     fn can_undo(&self, redo: bool) -> bool {
         self.editable().is_some() && !(if redo { &self.redo } else { &self.undo }).is_empty()
+    }
+
+    fn commands(&self) -> &'static [CommandInfo] {
+        Keys::offered()
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
     }
 
     /// Joints placed or changed by hand and not yet built are in no file. A

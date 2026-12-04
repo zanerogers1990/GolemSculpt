@@ -124,9 +124,9 @@ pub fn coverage(action: &Action) -> Reach {
             Command(&["mask_invert", "mask_clear", "mask_blur", "mask_sharpen", "mask_grow", "mask_shrink"])
         }
         Action::MaskShape(..) => Command(&["mask_recesses", "mask_peaks"]),
-        Action::HideFaces { .. } => NotYet("hide faces by a box or lasso"),
+        Action::HideFaces { .. } => Command(&["hide.draw"]),
         Action::ShowAllFaces => Command(&["show_all_faces"]),
-        Action::InvertVisible => NotYet("swap hidden and shown faces"),
+        Action::InvertVisible => Command(&["hide.invert"]),
 
         Action::Matcap(_) => NotYet("pick a matcap"),
         Action::ImportMatcap => NotYet("bring in a matcap from a path"),
@@ -147,9 +147,17 @@ pub fn coverage(action: &Action) -> Reach {
         Action::Lens(_) => NotYet("the camera's lens (field of view)"),
         Action::Snap(..) => NotYet("snap the view to an axis"),
 
-        Action::Tool(_) => NotYet("switch to the Transform, SSpheres or a hosted tool (Phase 3)"),
+        Action::Tool(_) => NotYet("switch to the Transform or SSpheres tool (a hosted tool is brought up by its own commands, and put away by tool.leave)"),
         Action::MakeSkin => NotYet("SSpheres Make Skin"),
         Action::NewRig => NotYet("Pose: New Rig"),
         Action::Deform(_) => Tool("deform"),
     }
 }
+
+/// How an agent reaches each hosted tool (`Info::id`) that offers no commands of its own (a tool that does
+/// is reached by them, and needs no line here). A hosted tool with no commands and no line here fails
+/// `every_hosted_tool_is_reachable_or_accounted_for`, so a new tool is never left out by accident.
+pub const HOSTED: &[(&str, Reach)] = &[
+    ("trim", Tool("cut")),
+    ("split", Tool("cut")),
+];

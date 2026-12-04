@@ -13,7 +13,7 @@ use crate::size;
 
 const ACCENT_MEASURE: Color32 = Color32::from_rgb(255, 209, 64);
 const CARD_TITLE: &str = "Measure & Size";
-const AXIS_NAMES: [&str; 3] = ["Width (X)", "Height (Y)", "Depth (Z)"];
+pub(crate) const AXIS_NAMES: [&str; 3] = ["Width (X)", "Height (Y)", "Depth (Z)"];
 /// The exact size of a turned object is a pass over every vertex, and
 /// nothing says when a brush has moved them, so it is taken again this often
 /// rather than every frame.
@@ -156,6 +156,16 @@ impl SizeCard {
     /// Opens the card the next time it is drawn.
     pub fn reveal(&mut self) {
         self.reveal = true;
+    }
+
+    /// Whether a typed size scales the whole object evenly (the Keep
+    /// Proportions box).
+    pub fn keep_proportions(&self) -> bool {
+        self.keep_proportions
+    }
+
+    pub fn set_keep_proportions(&mut self, on: bool) {
+        self.keep_proportions = on;
     }
 
     /// The selected object's exact world box, re-measured when it is out of

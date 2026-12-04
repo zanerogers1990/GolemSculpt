@@ -146,6 +146,17 @@ fn look(c: &Copied) -> Looked {
     Looked { face, survey, local: l, thin, close }
 }
 
+/// A finished look as an agent's `check` reads it (see [`MaskFit::seen`]).
+pub(crate) struct Seen<'a> {
+    pub shell: ObjectId,
+    pub head: ObjectId,
+    pub shell_place: Mat4,
+    pub survey: &'a Survey,
+    /// Gap and Min Wall in the shell's own space.
+    pub gap: f32,
+    pub min_wall: f32,
+}
+
 #[derive(Default)]
 pub struct MaskFit {
     settings: Settings,
@@ -162,7 +173,7 @@ pub struct MaskFit {
 }
 
 /// The objects that could be the head: any other with a mesh of its own.
-fn candidates(scene: &dyn Scene) -> Vec<(ObjectId, String)> {
+pub(crate) fn candidates(scene: &dyn Scene) -> Vec<(ObjectId, String)> {
     let active = scene.active();
     let Some(mine) = scene.info(active).map(|i| i.mesh) else { return Vec::new() };
     scene
@@ -280,30 +291,88 @@ impl MaskFit {
 
     /// Moves the inside to the head plus the Gap: one undo step.
     pub(crate) fn refit(&mut self, cx: &mut Ctx) {
+        let _ = self.refit_said(cx);
+    }
+
+    /// [`MaskFit::refit`], answering the words it put on the status line
+    /// (`Err` when nothing moved), so an agent's command hears what a person
+    /// reads.
+    pub(crate) fn refit_said(&mut self, cx: &mut Ctx) -> Result<String, String> {
+        let result = self.refit_inner(cx);
+        match &result {
+            Ok(text) => cx.status(text.clone(), true),
+            Err(text) => cx.status(text.clone(), false),
+        }
+        result
+    }
+
+    fn refit_inner(&mut self, cx: &mut Ctx) -> Result<String, String> {
         let current = self.source(cx.scene());
         let looked = match (&self.shown, current) {
             (Some((s, l)), Ok(now)) if *s == now => l.clone(),
-            (_, Err(why)) => return cx.status(why, false),
-            _ => return cx.status("Still checking the mask; Refit again in a moment.", false),
+            (_, Err(why)) => return Err(why.to_owned()),
+            _ => return Err("Still checking the mask; Refit again in a moment.".to_owned()),
         };
         if looked.survey.inside_count() == 0 {
-            return cx.status(self.error.clone().unwrap_or_default(), false);
+            return Err(self.error.clone().unwrap_or_default());
         }
-        let Some((source, _)) = &self.shown else { return };
+        let failed = || "The inside could not be refitted.".to_owned();
+        let Some((source, _)) = &self.shown else { return Err(failed()) };
         let source = *source;
-        let Some(mesh) = cx.scene().mesh(source.shell) else { return };
+        let Some(mesh) = cx.scene().mesh(source.shell) else { return Err(failed()) };
         let l = looked.local;
         let moved = fit::refit(mesh.positions, mesh.mask, mesh.hidden_vertices, &looked.survey, &looked.face, l.gap, l.reach);
         let count = moved.iter().zip(mesh.positions).filter(|(a, b)| a != b).count();
         let data = MeshData::masked(TriMesh::new(moved, mesh.indices.to_vec()), mesh.mask.to_vec());
         let receipt = cx.commit("Refit Inside", vec![Command::Replace { object: source.shell, mesh: data }]);
+        self.next_look = 0.0;
         if receipt.changed {
             let gap = units::format(units::from_millimetres(source.settings.gap_mm), cx.unit, true);
-            cx.status(format!("Refitted the inside: {count} points now sit {gap} off the head. Undo (Ctrl+Z) puts them back."), true);
+            Ok(format!("Refitted the inside: {count} points now sit {gap} off the head. Undo (Ctrl+Z) puts them back."))
         } else {
-            cx.status("The inside could not be refitted.", false);
+            Err(failed())
         }
+    }
+
+    /// Makes `head` the head the shell is checked against, as the card's
+    /// Head list does.
+    pub(crate) fn pick_head(&mut self, head: ObjectId) {
+        self.picked = Some(head);
         self.next_look = 0.0;
+    }
+
+    /// Looks at the scene as it is now and waits for the answer, for an
+    /// agent's command: there is no later frame for it to come in. A look
+    /// already in flight may be of the scene as it was, so it is waited out
+    /// and the look taken again.
+    pub(crate) fn settle_current(&mut self, cx: &mut Ctx) -> Result<(), String> {
+        for _ in 0..3 {
+            self.settle(cx);
+            let now = self.source(cx.scene()).map_err(str::to_owned)?;
+            if self.shown.as_ref().is_some_and(|(s, _)| *s == now) {
+                return Ok(());
+            }
+        }
+        Err("The mask kept changing while it was being checked: check again.".to_owned())
+    }
+
+    /// The last finished look and what it was of, with the two lengths in
+    /// the shell's own space as the survey measures them.
+    pub(crate) fn seen(&self) -> Option<Seen<'_>> {
+        let (source, looked) = self.shown.as_ref()?;
+        Some(Seen {
+            shell: source.shell,
+            head: source.head,
+            shell_place: source.shell_place,
+            survey: &looked.survey,
+            gap: looked.local.gap,
+            min_wall: looked.local.min_wall,
+        })
+    }
+
+    /// Why there is nothing to check, when there is nothing.
+    pub(crate) fn problem(&self) -> Option<&str> {
+        self.error.as_deref()
     }
 
     /// Waits for a look in flight: for tests.
@@ -399,6 +468,14 @@ fn ball(radius: f32, inward: bool, front: f32) -> TriMesh {
 }
 
 impl Tool for MaskFit {
+    fn commands(&self) -> &'static [sculpt_toolkit::CommandInfo] {
+        &crate::commands::COMMANDS
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &sculpt_toolkit::Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
+    }
+
     fn info(&self) -> Info {
         Info {
             id: "maskfit",

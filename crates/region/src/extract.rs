@@ -232,40 +232,80 @@ impl Extract {
     /// exactly where the preview showed it, and becomes the selected object,
     /// since it is nearly always what is worked on next.
     pub(crate) fn accept(&mut self, cx: &mut Ctx) {
+        let _ = self.accept_said(cx);
+    }
+
+    /// [`Extract::accept`], answering the words it put on the status line,
+    /// for an agent's command: `Ok(None)` while a large shell is still being
+    /// built (see [`Extract::wait_adding`]).
+    pub(crate) fn accept_said(&mut self, cx: &mut Ctx) -> Result<Option<String>, String> {
         if self.adding.is_some() {
-            return;
+            return Err("The last extract is still being built: wait for it.".to_owned());
         }
         let info = self.shown.and_then(|source| cx.scene().info(source.object));
         let Some(info) = info.filter(|_| !self.preview.is_empty()) else {
             let why = self.error.clone().unwrap_or_else(|| "Nothing to extract yet.".to_owned());
-            return cx.status(why, false);
+            cx.status(why.clone(), false);
+            return Err(why);
         };
         let (name, placement) = (format!("{} Extract", info.name), info.placement);
         let data = self.preview.data();
         let mesh = TriMesh::new(data.positions.clone(), data.indices.clone());
         let triangles = mesh.triangle_count();
-        if triangles <= self.job_above {
-            self.add(cx, Made { name, placement, mesh: mesh.into(), triangles });
+        let said = if triangles <= self.job_above {
+            self.add(cx, Made { name, placement, mesh: mesh.into(), triangles }).map(Some)
         } else {
             self.adding = Some(cx.spawn("Extract", move |job| {
                 job.progress("Building");
                 Ok(Made { name, placement, mesh: job.bake(mesh, None), triangles })
             }));
-        }
+            Ok(None)
+        };
         cx.finish();
+        said
     }
 
-    fn add(&mut self, cx: &mut Ctx, made: Made) {
+    /// Waits for an accepted shell still being built and lands it, answering
+    /// what it said; `None` if none was being built.
+    pub(crate) fn wait_adding(&mut self, cx: &mut Ctx) -> Option<Result<String, String>> {
+        let job = self.adding.take()?;
+        Some(match job.wait() {
+            Ok(made) => self.add(cx, made),
+            Err(why) => {
+                cx.status(why.clone(), false);
+                Err(why)
+            }
+        })
+    }
+
+    /// Looks at the selected object, its mask and the settings now and waits
+    /// for the shell, for an agent's command: there is no later frame for it
+    /// to come in. A shell already being worked out may be of the mask as it
+    /// was, so it is waited out and the look taken again.
+    pub(crate) fn settle_current(&mut self, cx: &mut Ctx) {
+        for _ in 0..2 {
+            self.next_look = 0.0;
+            self.refresh(cx);
+            if let Some((source, job)) = self.building.take() {
+                let result = job.wait();
+                self.show(source, result);
+            }
+        }
+    }
+
+    fn add(&mut self, cx: &mut Ctx, made: Made) -> Result<String, String> {
         let Made { name, placement, mesh, triangles } = made;
         let receipt = cx.commit("Extract", vec![Command::Add(NewObject::new(name, mesh).placed(placement))]);
         let added = receipt.added.first().and_then(|id| cx.scene().info(*id)).map(|info| info.name.to_owned());
-        match added {
-            Some(name) => {
-                let text = format!("Extracted \"{name}\": {} triangles. Undo (Ctrl+Z) removes it.", theme::count(triangles));
-                cx.status(text, true);
-            }
-            None => cx.status("The extract could not be added to the scene.", false),
+        let result = match added {
+            Some(name) => Ok(format!("Extracted \"{name}\": {} triangles. Undo (Ctrl+Z) removes it.", theme::count(triangles))),
+            None => Err("The extract could not be added to the scene.".to_owned()),
+        };
+        match &result {
+            Ok(text) => cx.status(text.clone(), true),
+            Err(text) => cx.status(text.clone(), false),
         }
+        result
     }
 
     /// Waits for whatever is in flight: for `demo` and tests.
@@ -274,12 +314,7 @@ impl Extract {
             let result = job.wait();
             self.show(source, result);
         }
-        if let Some(job) = self.adding.take() {
-            match job.wait() {
-                Ok(made) => self.add(cx, made),
-                Err(why) => cx.status(why, false),
-            }
-        }
+        let _ = self.wait_adding(cx);
     }
 
     fn status_line(&self, ui: &mut egui::Ui) {
@@ -345,7 +380,7 @@ impl Extract {
 /// How long, in the scene, a share of 1 of the selected object's size is for
 /// Thickness and Offset: half its longest side (as `sculpt_cut::extract`
 /// measures it) times the object's own scale. `None` with nothing to measure.
-fn length_per_share(cx: &Ctx) -> Option<f32> {
+pub(crate) fn length_per_share(cx: &Ctx) -> Option<f32> {
     let scene = cx.scene();
     let (info, mesh) = (scene.active_info()?, scene.active_mesh()?);
     let (lo, hi) = mesh
@@ -366,6 +401,14 @@ pub fn tool() -> Box<dyn Tool> {
 }
 
 impl Tool for Extract {
+    fn commands(&self) -> &'static [sculpt_toolkit::CommandInfo] {
+        &crate::commands::EXTRACT
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &sculpt_toolkit::Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
+    }
+
     fn info(&self) -> Info {
         Info {
             id: "extract",
@@ -408,7 +451,9 @@ impl Tool for Extract {
         if let Some(result) = self.adding.as_mut().and_then(Job::poll) {
             self.adding = None;
             match result {
-                Ok(made) => self.add(cx, made),
+                Ok(made) => {
+                    let _ = self.add(cx, made);
+                }
                 Err(why) => cx.status(why, false),
             }
         }
