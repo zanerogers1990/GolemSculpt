@@ -426,7 +426,11 @@ impl GolemApp {
                 let drag = gizmo::Drag::on(handle, frame, &targets, &self.view, px);
                 let mirror = self.masked_mirror();
                 let alone = ids == [self.active];
-                let what = match (!self.pivot_on() && alone).then(|| Deform::begin(&mut self.mesh, mirror)).flatten() {
+                // With no mask, an object that is two halves across its mirror plane (a pair of fangs in
+                // one mesh) sends each half the mirrored way; Alt as the handle is pressed moves it whole.
+                let surface = (!self.pivot_on() && alone).then(|| Deform::begin(&mut self.mesh, mirror)).flatten();
+                let surface = surface.or_else(|| (!self.pivot_on() && alone && !mods.alt).then(|| Deform::begin_halves(&mut self.mesh, mirror)).flatten());
+                let what = match surface {
                     Some(deform) => Dragged::Surface { deform, stale: false },
                     None if self.pivot_on() => Dragged::Pivot,
                     None => {
