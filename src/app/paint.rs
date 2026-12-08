@@ -663,7 +663,7 @@ pub(super) fn settings_of(s: &PaintSettings, slot: Option<u8>) -> Value {
 }
 
 /// A colour from the bridge: `[r, g, b]` (0 to 255) or `"#rrggbb"`.
-fn colour_arg(value: &Value) -> Result<[u8; 3], String> {
+pub(in crate::app) fn colour_arg(value: &Value) -> Result<[u8; 3], String> {
     const SHAPE: &str = "colour is [red, green, blue], each 0 to 255, or \"#rrggbb\".";
     if let Some(text) = value.as_str() {
         let hex = text.trim().trim_start_matches('#');

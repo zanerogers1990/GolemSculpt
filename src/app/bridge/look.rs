@@ -1,0 +1,679 @@
+//! The Claude bridge's look commands: the matcap, the surface finishes,
+//! lighting, the environment, the post effects, and Render Picture. The
+//! catalogue entries are in `agent/catalogue/look.rs`.
+//!
+//! Every setting here is one the Look panel has a slider, switch or button
+//! for, with the same range: a number outside it is brought into it. Where
+//! a button would open a file box (a matcap, an HDRI, a colour table), the
+//! command takes a path and never opens one.
+
+use serde_json::{Value, json};
+
+use super::{Reply, Request, flag, key, num, text};
+use crate::app::paint::colour_arg;
+use crate::app::{Action, Running};
+use crate::look::{self, Finish, Look, Tonemap};
+
+/// `name` as a number brought into `low..=high`, if it was given.
+fn between(args: &Value, name: &str, low: f32, high: f32) -> Option<f32> {
+    num(args, name).filter(|v| v.is_finite()).map(|v| v.clamp(low, high))
+}
+
+/// `name` as a colour, each channel 0 to 1.
+fn colour(args: &Value, name: &str) -> Result<Option<[f32; 3]>, String> {
+    let Some(value) = args.get(name).filter(|v| !v.is_null()) else { return Ok(None) };
+    let [r, g, b] = colour_arg(value).map_err(|why| why.replace("colour is", &format!("{name} is")))?;
+    Ok(Some([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]))
+}
+
+fn rgb255(c: [f32; 3]) -> Value {
+    json!([(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()])
+}
+
+fn finish_named(word: &str) -> Option<Finish> {
+    Some(match key(word).as_str() {
+        "none" | "plain" => Finish::None,
+        "lure" | "lureplastic" | "plastic" => Finish::LurePlastic,
+        "metal" => Finish::Metal,
+        "clay" => Finish::Clay,
+        "wood" => Finish::Wood,
+        "resin" => Finish::Resin,
+        _ => return None,
+    })
+}
+
+/// The word look_info and the commands use for a finish.
+fn finish_word(finish: Finish) -> &'static str {
+    match finish {
+        Finish::None => "none",
+        Finish::LurePlastic => "lure",
+        Finish::Metal => "metal",
+        Finish::Clay => "clay",
+        Finish::Wood => "wood",
+        Finish::Resin => "resin",
+    }
+}
+
+/// A finish's presets as (id, name).
+fn presets(finish: Finish) -> Vec<(&'static str, &'static str)> {
+    match finish {
+        Finish::None => Vec::new(),
+        Finish::LurePlastic => look::LURES.iter().map(|p| (p.id, p.name)).collect(),
+        Finish::Metal => look::METALS.iter().map(|p| (p.id, p.name)).collect(),
+        Finish::Clay => look::CLAYS.iter().map(|p| (p.id, p.name)).collect(),
+        Finish::Wood => look::WOODS.iter().map(|p| (p.id, p.name)).collect(),
+        Finish::Resin => look::RESINS.iter().map(|p| (p.id, p.name)).collect(),
+    }
+}
+
+/// The place of the preset `wanted` (an id or a name) in `list`.
+fn preset_place(list: &[(&str, &str)], wanted: &str) -> Option<usize> {
+    let wanted = key(wanted);
+    list.iter().position(|(id, name)| key(id) == wanted || key(name) == wanted)
+}
+
+fn preset_now(look: &Look, finish: Finish) -> Option<&'static str> {
+    let list = presets(finish);
+    let at = match finish {
+        Finish::None => return None,
+        Finish::LurePlastic => look.lure.preset,
+        Finish::Metal => look.metal.preset,
+        Finish::Clay => look.clay.preset,
+        Finish::Wood => look.wood.preset,
+        Finish::Resin => look.resin.preset,
+    };
+    list.get(at).map(|(id, _)| *id)
+}
+
+/// A finish's slider called `name` (as the card writes it, any case, with or
+/// without the underscore): the number, and the range the card gives it.
+fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f32, f32, f32)> {
+    let n = key(name);
+    Some(match (finish, n.as_str()) {
+        ("lure", "flakesize") => (&mut look.lure.flake_size, 0.25, 3.0),
+        ("lure", "flakeamount") => (&mut look.lure.flake_amount, 0.0, 2.0),
+        ("lure", "sparkle") => (&mut look.lure.sparkle, 0.0, 3.0),
+        ("lure", "translucency") => (&mut look.lure.translucency, 0.25, 3.0),
+        ("lure", "gloss") => (&mut look.lure.gloss, 0.0, 1.0),
+        ("metal", "exposure") => (&mut look.metal.exposure, 0.0, 2.0),
+        ("metal", "edgewear") => (&mut look.metal.edge_wear, 0.0, 2.0),
+        ("metal", "wash") => (&mut look.metal.wash, 0.0, 1.5),
+        ("metal", "detail") => (&mut look.metal.detail, 0.25, 3.0),
+        ("metal", "patternsize") => (&mut look.metal.pattern_size, 0.25, 3.0),
+        ("metal", "gloss") => (&mut look.metal.gloss, 0.0, 2.0),
+        ("metal", "seed") => (&mut look.metal.seed, 0.0, 1.0),
+        ("clay", "gloss") => (&mut look.clay.gloss, 0.0, 2.0),
+        ("clay", "wetness") => (&mut look.clay.wetness, 0.0, 2.0),
+        ("clay", "subsurface") => (&mut look.clay.subsurface, 0.0, 2.0),
+        ("clay", "recess") => (&mut look.clay.recess, 0.0, 2.0),
+        ("clay", "detail") => (&mut look.clay.detail, 0.25, 3.0),
+        ("clay", "grain") => (&mut look.clay.grain, 0.0, 3.0),
+        ("wood", "grain") => (&mut look.wood.grain, 0.0, 2.0),
+        ("wood", "grainscale") => (&mut look.wood.grain_scale, 0.25, 3.0),
+        ("wood", "edgewear") => (&mut look.wood.edge_wear, 0.0, 2.0),
+        ("wood", "patina") => (&mut look.wood.patina, 0.0, 2.0),
+        ("wood", "detail") => (&mut look.wood.detail, 0.25, 3.0),
+        ("wood", "sheen") => (&mut look.wood.sheen, 0.0, 2.0),
+        ("wood", "cracks") => (&mut look.wood.cracks, 0.0, 2.0),
+        ("wood", "seed") => (&mut look.wood.seed, 0.0, 1.0),
+        ("resin", "clarity") => (&mut look.resin.clarity, 0.1, 4.0),
+        ("resin", "haze") => (&mut look.resin.haze, 0.0, 3.0),
+        ("resin", "frost") => (&mut look.resin.frost, 0.0, 2.0),
+        ("resin", "gloss") => (&mut look.resin.gloss, 0.0, 1.0),
+        ("glow", "intensity") => (&mut look.glow.intensity, 0.0, 3.0),
+        ("glow", "coverage") => (&mut look.glow.coverage, 0.0, 2.0),
+        ("glow", "rim") => (&mut look.glow.rim, 0.0, 2.0),
+        ("glow", "patternsize") => (&mut look.glow.pattern_size, 0.25, 3.0),
+        ("glow", "speed") => (&mut look.glow.speed, 0.0, 3.0),
+        ("glow", "pulse") => (&mut look.glow.pulse, 0.0, 2.0),
+        ("glow", "dim") => (&mut look.glow.dim, 0.0, 2.0),
+        ("glow", "hueshift") => (&mut look.glow.hue_shift, 0.0, 1.0),
+        _ => return None,
+    })
+}
+
+/// The slider names of a finish, for a refusal that says what there is.
+fn slider_names(finish: &str) -> &'static str {
+    match finish {
+        "lure" => "flake_size, flake_amount, sparkle, translucency, gloss",
+        "metal" => "exposure, edge_wear, wash, detail, pattern_size, gloss, seed",
+        "clay" => "gloss, wetness, subsurface, recess, detail, grain",
+        "wood" => "grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed",
+        "resin" => "clarity, haze, frost, gloss",
+        _ => "intensity, coverage, rim, pattern_size, speed, pulse, dim, hue_shift",
+    }
+}
+
+fn tonemap_named(word: &str) -> Option<Tonemap> {
+    Tonemap::ALL.into_iter().find(|t| key(t.label()) == key(word))
+}
+
+impl Running {
+    pub(super) fn look_command(&mut self, name: &str, args: &Value) -> Option<Result<String, String>> {
+        Some(match name {
+            "lookinfo" => Ok(self.look_info().to_string()),
+            "matcap" => self.matcap_call(args),
+            "finish" => self.finish_call(args),
+            "finishadjust" => self.finish_adjust_call(args),
+            "lighting" => self.lighting_call(args),
+            "environment" => self.environment_call(args),
+            "effects" => self.effects_call(args),
+            // Answered when the picture is written, from the request loop (`render_request`).
+            "renderpicture" => Err("Render Picture is answered when the picture is written, which needs a live request.".into()),
+            _ => return None,
+        })
+    }
+
+    fn size_of_model(&self) -> f32 {
+        look::model_size(&self.doc.scene, &self.doc.mesh)
+    }
+
+    // ---- what is set ----
+
+    fn matcap_state(&self) -> Value {
+        let o = &self.doc.opts;
+        let name = self.ui.assets.matcaps.get(o.matcap).map(|m| m.name.clone());
+        json!({ "on": o.matcap_on, "matcap": o.matcap, "name": name, "intensity": o.look.matcap_intensity, "tint": o.look.matcap_tint })
+    }
+
+    fn finish_state(&self) -> Value {
+        let o = &self.doc.opts;
+        let look = &o.look;
+        let glow = presets_glow(look.glow.preset);
+        json!({
+            "finish": finish_word(look.finish), "preset": preset_now(look, look.finish),
+            "matcap_on": o.matcap_on,
+            "glow": { "on": look.glow.on, "preset": glow },
+            "metallic": look.metallic, "smoothness": o.smoothness,
+            "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
+            "colour": rgb255(o.base_color),
+        })
+    }
+
+    fn lighting_state(&self) -> Value {
+        let look = &self.doc.opts.look;
+        json!({
+            "preset": look::LIGHTING.get(look.lighting).map(|p| p.id), "brightness": look.brightness, "rotation": look.rotation,
+            "follow_camera": look.follow_camera, "five_point": look.five_point, "shadows": look.shadows,
+            "light_size": look.shadow_softness, "softboxes": look.softboxes, "ambient_occlusion": look.ambient_occlusion,
+            "contact_shadows": look.contact_shadows, "steady": self.doc.opts.quality.steady,
+            "matcap_on": self.doc.opts.matcap_on,
+        })
+    }
+
+    fn environment_state(&self) -> Value {
+        let o = &self.doc.opts;
+        let look = &o.look;
+        let hdri = &look.hdri;
+        json!({
+            "hdri": { "loaded": hdri.loaded, "on": hdri.enabled, "status": hdri.status, "path": hdri.path,
+                      "background": look.hdri_background, "rotation": hdri.rotation, "exposure": hdri.exposure,
+                      "ambient": hdri.ambient, "reflection": hdri.reflection },
+            "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
+            "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
+        })
+    }
+
+    fn effects_state(&self) -> Value {
+        let look = &self.doc.opts.look;
+        json!({
+            "tonemap": look.tonemap.label(), "exposure": look.exposure,
+            "bloom": { "on": look.bloom, "intensity": look.bloom_intensity, "threshold": look.bloom_threshold },
+            "vignette": { "on": look.vignette, "intensity": look.vignette_intensity },
+            "depth_of_field": { "on": look.depth_of_field, "focus_distance": look.focus_distance, "aperture": look.aperture },
+            "grading": { "on": look.grading, "saturation": look.saturation, "contrast": look.contrast },
+            "film_grain": look.film_grain, "sharpen": look.sharpen,
+            "lut": { "loaded": look.lut.loaded, "status": look.lut.status, "strength": look.lut.strength },
+        })
+    }
+
+    fn look_info(&self) -> Value {
+        let matcaps: Vec<Value> = self
+            .ui
+            .assets
+            .matcaps
+            .iter()
+            .enumerate()
+            .map(|(i, m)| json!({ "number": i, "name": m.name, "group": m.category }))
+            .collect();
+        let finishes: Vec<Value> = Finish::ALL
+            .iter()
+            .map(|&f| {
+                let list: Vec<Value> = presets(f).into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect();
+                json!({ "finish": finish_word(f), "presets": list })
+            })
+            .collect();
+        let glows: Vec<Value> = look::GLOWS.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        let lights: Vec<Value> = look::LIGHTING.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        json!({
+            "matcap": self.matcap_state(), "finish": self.finish_state(), "lighting": self.lighting_state(),
+            "environment": self.environment_state(), "effects": self.effects_state(),
+            "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights },
+        })
+    }
+
+    // ---- matcap ----
+
+    fn matcap_call(&mut self, args: &Value) -> Result<String, String> {
+        let mut said = Vec::new();
+        if args.get("path").is_some_and(|v| !v.is_null()) {
+            let (path, extension) = Self::path_named(args, "path")?;
+            if !matches!(extension.as_str(), "png" | "jpg" | "jpeg") {
+                return Err("A matcap is a .png or .jpg picture.".into());
+            }
+            if !path.is_file() {
+                return Err(format!("There is no file at {}.", path.display()));
+            }
+            said.push(self.reported(|app| app.import_matcap(&path))?);
+        }
+        if let Some(wanted) = args.get("matcap").filter(|v| !v.is_null()) {
+            let matcaps = &self.ui.assets.matcaps;
+            let found = match wanted.as_u64() {
+                Some(n) => (n as usize).lt(&matcaps.len()).then_some(n as usize),
+                None => {
+                    let wanted = key(wanted.as_str().unwrap_or_default());
+                    let exact = matcaps.iter().position(|m| key(&m.name) == wanted);
+                    exact.or_else(|| {
+                        let close: Vec<usize> =
+                            matcaps.iter().enumerate().filter(|(_, m)| key(&m.name).contains(&wanted)).map(|(i, _)| i).collect();
+                        (close.len() == 1 && !wanted.is_empty()).then(|| close[0])
+                    })
+                }
+            };
+            let Some(index) = found else {
+                return Err(format!("There is no matcap {wanted}. look_info lists them with their numbers."));
+            };
+            self.act(Action::Matcap(index));
+        }
+        let o = &mut self.doc.opts;
+        if let Some(on) = flag(args, "on") {
+            o.matcap_on = on;
+        }
+        if let Some(v) = between(args, "intensity", 0.0, 3.0) {
+            o.look.matcap_intensity = v;
+        }
+        if let Some(v) = between(args, "tint", 0.0, 1.0) {
+            o.look.matcap_tint = v;
+        }
+        self.redraw = true;
+        Ok(json!({ "notes": said, "matcap": self.matcap_state() }).to_string())
+    }
+
+    // ---- finish ----
+
+    fn finish_call(&mut self, args: &Value) -> Result<String, String> {
+        let size = self.size_of_model();
+        let wanted = match text(args, "finish") {
+            Some(word) => Some(finish_named(word).ok_or_else(|| format!("There is no finish \"{word}\": none, lure, metal, clay, wood or resin."))?),
+            None => None,
+        };
+        let target = wanted.unwrap_or(self.doc.opts.look.finish);
+        let preset = match text(args, "preset") {
+            Some(word) if target == Finish::None => {
+                return Err(format!("preset \"{word}\" needs a finish: give finish too."));
+            }
+            Some(word) => {
+                let list = presets(target);
+                let at = preset_place(&list, word).ok_or_else(|| {
+                    let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
+                    format!("There is no {} preset \"{word}\". They are: {}.", finish_word(target), ids.join(", "))
+                })?;
+                Some(at)
+            }
+            None => None,
+        };
+        let glow_preset = match text(args, "glow_preset") {
+            Some(word) => {
+                let list: Vec<(&str, &str)> = look::GLOWS.iter().map(|p| (p.id, p.name)).collect();
+                let at = preset_place(&list, word).ok_or_else(|| {
+                    let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
+                    format!("There is no glow preset \"{word}\". They are: {}.", ids.join(", "))
+                })?;
+                Some(at)
+            }
+            None => None,
+        };
+        let base = colour(args, "colour")?;
+        let mut said = Vec::new();
+        let o = &mut self.doc.opts;
+        match (preset, wanted) {
+            (Some(at), _) => o.look.pick_preset(target, at, size),
+            (None, Some(finish)) => o.look.set_finish(finish, size),
+            (None, None) => {}
+        }
+        if (preset.is_some() || wanted.is_some()) && o.look.finish != Finish::None && o.matcap_on {
+            o.matcap_on = false;
+            said.push("Matcap shading is off now, so the finish shows.".to_owned());
+        }
+        if let Some(at) = glow_preset {
+            o.look.pick_glow(at, size);
+        }
+        if let Some(on) = flag(args, "glow") {
+            o.look.set_glow(on, size);
+        }
+        if let Some(v) = between(args, "metallic", 0.0, 1.0) {
+            o.look.metallic = v;
+        }
+        if let Some(v) = between(args, "smoothness", 0.0, 1.0) {
+            o.smoothness = v;
+        }
+        if let Some(v) = between(args, "normal_strength", 0.0, 2.0) {
+            o.look.normal_strength = v;
+        }
+        if let Some(v) = between(args, "normal_scale", 1.0, 300.0) {
+            o.look.normal_scale = v;
+        }
+        if let Some(base) = base {
+            o.base_color = base;
+        }
+        self.redraw = true;
+        Ok(json!({ "notes": said, "finish": self.finish_state() }).to_string())
+    }
+
+    fn finish_adjust_call(&mut self, args: &Value) -> Result<String, String> {
+        let which = match text(args, "finish") {
+            Some(word) if key(word) == "glow" => "glow",
+            Some(word) => finish_word(finish_named(word).ok_or_else(|| format!("There is no finish \"{word}\"."))?),
+            None => finish_word(self.doc.opts.look.finish),
+        };
+        if which == "none" {
+            return Err("No finish is in use, so there are no sliders. Pick one with finish, or name it here.".into());
+        }
+        let Some(values) = args.get("values").and_then(Value::as_object).filter(|v| !v.is_empty()) else {
+            return Err(format!("values is required, as {{\"gloss\": 0.5}}. The {which} sliders are: {}.", slider_names(which)));
+        };
+        // Everything is checked before anything is set.
+        let mut scratch = Look::default();
+        let mut wanted = Vec::new();
+        for (name, value) in values {
+            if slider(&mut scratch, which, name).is_none() {
+                return Err(format!("The {which} has no slider \"{name}\". Its sliders are: {}.", slider_names(which)));
+            }
+            let number = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()).filter(|v| v.is_finite());
+            let Some(number) = number else { return Err(format!("{name} is a number.")) };
+            wanted.push((name.as_str(), number as f32));
+        }
+        let look = &mut self.doc.opts.look;
+        let mut now = serde_json::Map::new();
+        for (name, number) in wanted {
+            if let Some((slot, low, high)) = slider(look, which, name) {
+                *slot = number.clamp(low, high);
+                now.insert(key(name), json!(*slot));
+            }
+        }
+        self.redraw = true;
+        Ok(json!({ "finish": which, "now": now }).to_string())
+    }
+
+    // ---- lighting ----
+
+    fn lighting_call(&mut self, args: &Value) -> Result<String, String> {
+        let at = match text(args, "preset") {
+            Some(word) => {
+                let list: Vec<(&str, &str)> = look::LIGHTING.iter().map(|p| (p.id, p.name)).collect();
+                Some(preset_place(&list, word).ok_or_else(|| {
+                    let ids: Vec<&str> = list.iter().map(|(id, _)| *id).collect();
+                    format!("There is no lighting preset \"{word}\". They are: {}.", ids.join(", "))
+                })?)
+            }
+            None => None,
+        };
+        let o = &mut self.doc.opts;
+        if let Some(at) = at {
+            o.look.lighting = at;
+        }
+        if let Some(v) = between(args, "brightness", 0.0, look::MAX_BRIGHTNESS) {
+            o.look.brightness = v;
+        }
+        if let Some(v) = between(args, "rotation", -180.0, 180.0) {
+            o.look.rotation = v;
+        }
+        if let Some(v) = flag(args, "follow_camera") {
+            o.look.follow_camera = v;
+        }
+        if let Some(v) = flag(args, "five_point") {
+            o.look.five_point = v;
+        }
+        if let Some(v) = flag(args, "shadows") {
+            o.look.shadows = v;
+        }
+        if let Some(v) = between(args, "light_size", 0.0, 4.0) {
+            o.look.shadow_softness = v;
+        }
+        if let Some(v) = flag(args, "softboxes") {
+            o.look.softboxes = v;
+        }
+        if let Some(v) = flag(args, "ambient_occlusion") {
+            o.look.ambient_occlusion = v;
+        }
+        if let Some(v) = flag(args, "contact_shadows") {
+            o.look.contact_shadows = v;
+        }
+        if let Some(v) = flag(args, "steady") {
+            o.quality.steady = v;
+        }
+        self.redraw = true;
+        let note = self
+            .doc
+            .opts
+            .matcap_on
+            .then_some("A matcap carries its own lighting: matcap with on false shows these lights.");
+        Ok(json!({ "notes": note, "lighting": self.lighting_state() }).to_string())
+    }
+
+    // ---- environment ----
+
+    fn environment_call(&mut self, args: &Value) -> Result<String, String> {
+        let background = colour(args, "background")?;
+        let top = colour(args, "background_top")?;
+        let mut said = Vec::new();
+        if flag(args, "clear_hdri") == Some(true) {
+            self.act(Action::ClearHdri);
+            said.push("The HDRI is dropped.".to_owned());
+        }
+        if args.get("hdri").is_some_and(|v| !v.is_null()) {
+            let (path, extension) = Self::path_named(args, "hdri")?;
+            if !matches!(extension.as_str(), "hdr" | "exr" | "png" | "jpg" | "jpeg") {
+                return Err("An HDRI is an .hdr, .exr, .png or .jpg picture.".into());
+            }
+            if !path.is_file() {
+                return Err(format!("There is no file at {}.", path.display()));
+            }
+            self.load_hdri(path);
+            let hdri = &self.doc.opts.look.hdri;
+            if hdri.failed {
+                return Err(hdri.status.clone());
+            }
+            said.push(format!("Lighting with {}.", hdri.status));
+        }
+        let o = &mut self.doc.opts;
+        if let Some(on) = flag(args, "hdri_on") {
+            if on && !o.look.hdri.loaded {
+                return Err("No HDRI is loaded. Give hdri with a path.".into());
+            }
+            o.look.hdri.enabled = on;
+        }
+        if let Some(v) = flag(args, "hdri_background") {
+            o.look.hdri_background = v;
+        }
+        if let Some(v) = between(args, "hdri_rotation", 0.0, 360.0) {
+            o.look.hdri.rotation = v;
+        }
+        if let Some(v) = between(args, "hdri_exposure", 0.0, 4.0) {
+            o.look.hdri.exposure = v;
+        }
+        if let Some(v) = between(args, "hdri_ambient", 0.0, 3.0) {
+            o.look.hdri.ambient = v;
+        }
+        if let Some(v) = between(args, "hdri_reflection", 0.0, 1.0) {
+            o.look.hdri.reflection = v;
+        }
+        if let Some(v) = flag(args, "gradient") {
+            o.gradient_background = v;
+        }
+        if let Some(c) = background {
+            o.background = c;
+        }
+        if let Some(c) = top {
+            o.background_top = c;
+        }
+        if let Some(v) = flag(args, "floor") {
+            o.look.floor.on = v;
+        }
+        if let Some(v) = between(args, "floor_shadow", 0.0, 1.0) {
+            o.look.floor.shadow = v;
+        }
+        if let Some(v) = between(args, "floor_reflection", 0.0, 1.0) {
+            o.look.floor.reflection = v;
+        }
+        if let Some(v) = between(args, "floor_blur", 0.0, 1.0) {
+            o.look.floor.roughness = v;
+        }
+        self.redraw = true;
+        Ok(json!({ "notes": said, "environment": self.environment_state() }).to_string())
+    }
+
+    // ---- effects ----
+
+    fn effects_call(&mut self, args: &Value) -> Result<String, String> {
+        let tonemap = match text(args, "tonemap") {
+            Some(word) => Some(tonemap_named(word).ok_or_else(|| format!("There is no tone curve \"{word}\": pbr_neutral, agx, aces, neutral or none."))?),
+            None => None,
+        };
+        let mut said = Vec::new();
+        if flag(args, "clear_lut") == Some(true) {
+            self.act(Action::ClearLut);
+            said.push("The colour table is dropped.".to_owned());
+        }
+        if args.get("lut").is_some_and(|v| !v.is_null()) {
+            let (path, extension) = Self::path_named(args, "lut")?;
+            if extension != "cube" {
+                return Err("A colour table is a .cube file.".into());
+            }
+            if !path.is_file() {
+                return Err(format!("There is no file at {}.", path.display()));
+            }
+            self.load_lut(path);
+            let lut = &self.doc.opts.look.lut;
+            if lut.failed {
+                return Err(lut.status.clone());
+            }
+            said.push(format!("Grading by {}.", lut.status));
+        }
+        let look = &mut self.doc.opts.look;
+        if let Some(t) = tonemap {
+            look.tonemap = t;
+        }
+        if let Some(v) = between(args, "exposure", -4.0, 4.0) {
+            look.exposure = v;
+        }
+        if let Some(v) = flag(args, "bloom") {
+            look.bloom = v;
+        }
+        if let Some(v) = between(args, "bloom_intensity", 0.0, 3.0) {
+            look.bloom_intensity = v;
+        }
+        if let Some(v) = between(args, "bloom_threshold", 0.0, 2.0) {
+            look.bloom_threshold = v;
+        }
+        if let Some(v) = flag(args, "vignette") {
+            look.vignette = v;
+        }
+        if let Some(v) = between(args, "vignette_intensity", 0.0, 1.0) {
+            look.vignette_intensity = v;
+        }
+        if let Some(v) = flag(args, "depth_of_field") {
+            look.depth_of_field = v;
+        }
+        if let Some(v) = between(args, "focus_distance", 0.1, 10.0) {
+            look.focus_distance = v;
+        }
+        if let Some(v) = between(args, "aperture", 1.0, 32.0) {
+            look.aperture = v;
+        }
+        if let Some(v) = flag(args, "grading") {
+            look.grading = v;
+        }
+        if let Some(v) = between(args, "saturation", -100.0, 100.0) {
+            look.saturation = v;
+        }
+        if let Some(v) = between(args, "contrast", -100.0, 100.0) {
+            look.contrast = v;
+        }
+        if let Some(v) = between(args, "film_grain", 0.0, 1.0) {
+            look.film_grain = v;
+        }
+        if let Some(v) = between(args, "sharpen", 0.0, 1.0) {
+            look.sharpen = v;
+        }
+        if let Some(v) = between(args, "lut_strength", 0.0, 1.0) {
+            look.lut.strength = v;
+        }
+        self.redraw = true;
+        Ok(json!({ "notes": said, "effects": self.effects_state() }).to_string())
+    }
+
+    // ---- Render Picture ----
+
+    /// `render_picture`, from the request loop: starts the render with the
+    /// settings asked for, and answers when the picture is written (or the
+    /// render fails or is cancelled), as `screenshot` answers after a frame.
+    pub(super) fn render_request(&mut self, request: Request) {
+        let Request { args, reply, .. } = request;
+        match self.start_render_for_claude(&args) {
+            Ok(()) => self.answer_render_with(reply),
+            Err(why) => Reply::answer(&reply, Err(why)),
+        }
+    }
+
+    fn start_render_for_claude(&mut self, args: &Value) -> Result<(), String> {
+        if self.mid_stroke() {
+            return Err("Someone is in the middle of a stroke or drag in the app. Try again in a moment.".into());
+        }
+        self.deform_commit();
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+            return Err("The Sculpt window is minimised, so there is nothing to render. Restore it first.".into());
+        }
+        if self.still.is_some() {
+            return Err("A render is already under way. Wait for it (the Render Picture card shows how far it is), or cancel it there.".into());
+        }
+        let path = match args.get("path").filter(|v| !v.is_null()) {
+            Some(_) => {
+                let (path, extension) = Self::path_named(args, "path")?;
+                if extension != "png" {
+                    return Err("A render is written as a .png.".into());
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        // The card's settings stay as they were; this render takes its own.
+        let kept = self.doc.still.settings;
+        let settings = &mut self.doc.still.settings;
+        if let Some(scale) = between(args, "scale", 1.0, 4.0) {
+            settings.scale = scale.round() as u32;
+        }
+        if let Some(samples) = num(args, "samples").filter(|s| s.is_finite() && *s >= 1.0) {
+            settings.samples = samples.round().min(100_000.0) as u32;
+        }
+        if let Some(transparent) = flag(args, "transparent") {
+            settings.transparent = transparent;
+        }
+        if let Some(traced) = flag(args, "ray_traced") {
+            settings.ray_traced = traced;
+        }
+        self.start_still(path);
+        self.doc.still.settings = kept;
+        if self.still.is_none() {
+            let still = &self.doc.still;
+            return Err(if still.status.is_empty() { "The render could not start.".into() } else { still.status.clone() });
+        }
+        Ok(())
+    }
+}
+
+/// The id of the glow preset at `at`.
+fn presets_glow(at: usize) -> Option<&'static str> {
+    look::GLOWS.get(at).map(|p| p.id)
+}

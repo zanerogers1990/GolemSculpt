@@ -63,6 +63,7 @@ use crate::prefs::{self, Home};
 use crate::render::flash;
 use crate::scene::{Object, Scene};
 
+mod agent;
 mod paint;
 
 /// The folder both programs know, in the settings folder.

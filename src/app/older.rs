@@ -32,6 +32,8 @@ use crate::recovery;
 use crate::ui::older::{Group, Listing, Row};
 use crate::ui::question::listed;
 
+mod agent;
+
 /// An object deleted since the scene was last saved.
 struct Deleted {
     id: u64,

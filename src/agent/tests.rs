@@ -11,6 +11,14 @@ const HANDLERS: &[&str] = &[
     include_str!("../app/materials.rs"),
     include_str!("../app/paint.rs"),
     include_str!("../app/references.rs"),
+    include_str!("../app/bridge/building.rs"),
+    include_str!("../app/bridge/look.rs"),
+    include_str!("../app/bridge/materials.rs"),
+    include_str!("../app/bridge/mesh_jobs.rs"),
+    include_str!("../app/bridge/mirror.rs"),
+    include_str!("../app/bridge/objects.rs"),
+    include_str!("../app/bridge/output.rs"),
+    include_str!("../app/bridge/view.rs"),
 ];
 
 /// What command and setting names are made of.
@@ -39,7 +47,7 @@ fn quoted_after(source: &str, marker: &str) -> Vec<String> {
 #[test]
 fn every_command_is_written_as_the_listing_needs() {
     let mut seen = std::collections::HashSet::new();
-    for command in COMMANDS {
+    for command in commands() {
         assert!(command.name.chars().all(|c| NAME_CHARS.contains(c)), "{} is not lower case with underscores", command.name);
         assert!(seen.insert(key(command.name)), "{} is listed twice", command.name);
         assert!(AREAS.contains(&command.area), "{}'s area {} is not one of AREAS", command.name, command.area);
@@ -53,7 +61,7 @@ fn every_command_is_written_as_the_listing_needs() {
         }
     }
     for area in AREAS {
-        assert!(COMMANDS.iter().any(|c| c.area == *area), "area {area} has no commands");
+        assert!(commands().any(|c| c.area == *area), "area {area} has no commands");
     }
 }
 
@@ -61,7 +69,7 @@ fn every_command_is_written_as_the_listing_needs() {
 /// a quoted word in a `match`: each listed name must be one of those.
 #[test]
 fn every_listed_command_is_answered_by_the_app() {
-    for command in COMMANDS {
+    for command in commands() {
         let quoted = format!("\"{}\"", key(command.name));
         assert!(
             HANDLERS.iter().any(|source| source.contains(&quoted)),
@@ -119,6 +127,35 @@ fn what_agents_cannot_reach_yet() {
     }
 }
 
+/// The choices the look commands list are the app's own presets.
+#[test]
+fn the_look_choices_are_the_presets_the_app_has() {
+    use crate::agent::catalogue::look::{FINISHES, LIGHTING, TONEMAPS};
+    let ids: Vec<&str> = crate::look::LIGHTING.iter().map(|p| p.id).collect();
+    assert_eq!(LIGHTING, ids.as_slice());
+    assert_eq!(FINISHES.len(), crate::look::Finish::ALL.len());
+    for (word, finish) in FINISHES.iter().zip(crate::look::Finish::ALL) {
+        assert!(key(finish.name()).starts_with(&key(word)), "{word} is not {}", finish.name());
+    }
+    assert_eq!(TONEMAPS.len(), crate::look::Tonemap::ALL.len());
+    for (word, tonemap) in TONEMAPS.iter().zip(crate::look::Tonemap::ALL) {
+        assert_eq!(key(word), key(tonemap.label()));
+    }
+}
+
+/// A list of numbers, such as a position, arrives as one however the client sends it.
+#[test]
+fn a_list_of_numbers_is_taken_as_text_or_as_a_list() {
+    let position = |given: Value| -> Vec<f64> {
+        let call = prepare(&json!({ "name": "sphere_add", "settings": { "position": given } })).unwrap();
+        call["position"].as_array().unwrap().iter().filter_map(Value::as_f64).collect()
+    };
+    assert_eq!(position(json!("[0, 1.5, 2]")), [0.0, 1.5, 2.0]);
+    assert_eq!(position(json!("0, 1.5, 2")), [0.0, 1.5, 2.0]);
+    assert_eq!(position(json!([0, 1.5, 2])), [0.0, 1.5, 2.0]);
+    assert!(prepare(&json!({ "name": "sphere_add", "settings": { "position": "up" } })).is_err());
+}
+
 #[test]
 fn run_checks_the_name_and_the_settings() {
     let call = prepare(&json!({ "name": "Mask Recesses", "settings": { "amount": "0.4" } })).unwrap();
@@ -155,7 +192,7 @@ fn the_listing_goes_from_short_to_full() {
     let areas = all["areas"].as_array().unwrap();
     assert_eq!(areas.len(), AREAS.len());
     let listed: usize = areas.iter().map(|a| a["commands"].as_object().unwrap().len()).sum();
-    assert_eq!(listed, COMMANDS.len());
+    assert_eq!(listed, commands().count());
 
     let one = listing(&json!({ "search": "remesh" })).unwrap();
     let found = one["commands"].as_array().unwrap();
@@ -173,7 +210,7 @@ fn the_listing_goes_from_short_to_full() {
 #[test]
 fn the_command_tool_spells_out_every_setting() {
     let properties = command_properties();
-    for command in COMMANDS {
+    for command in commands() {
         for setting in command.settings {
             let property = &properties[setting.name];
             let words = property["description"].as_str().unwrap();

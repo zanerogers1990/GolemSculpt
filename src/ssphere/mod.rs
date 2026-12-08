@@ -15,6 +15,7 @@
 //! and is not written to save files. Make Skin is where the work becomes
 //! real geometry.
 
+mod agent;
 pub mod frame;
 mod gizmo;
 mod input;
