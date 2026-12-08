@@ -9,7 +9,7 @@ use crate::MaskFit;
 use crate::fit::Settings;
 
 /// A ball of `radius` (in the app's units), facing out or in.
-fn ball(radius: f32, inward: bool) -> TriMesh {
+pub(crate) fn ball(radius: f32, inward: bool) -> TriMesh {
     let (rings, segs) = (32usize, 48usize);
     let mut p = vec![Vec3::Y * radius];
     for i in 1..rings {
@@ -40,7 +40,7 @@ fn ball(radius: f32, inward: bool) -> TriMesh {
 }
 
 /// A head 100 mm across and a shell round it: inside 1 mm off, wall 1.5 mm.
-fn bench() -> (Bench, MaskFit) {
+pub(crate) fn bench() -> (Bench, MaskFit) {
     let mut bench = Bench::new();
     bench.add("Head", ball(10.0, false));
     let mut shell = ball(10.1, true);

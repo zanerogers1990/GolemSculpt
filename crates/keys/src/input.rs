@@ -239,7 +239,7 @@ impl Keys {
 
     // ------------------------------------------------------------- operations
 
-    fn joint(&self, joint: usize) -> Option<&JointPlan> {
+    pub(crate) fn joint(&self, joint: usize) -> Option<&JointPlan> {
         self.editable()?.plan.joints.get(joint)
     }
 
@@ -247,7 +247,7 @@ impl Keys {
         self.editable_mut()?.plan.joints.get_mut(joint)
     }
 
-    fn add_key(&mut self, joint: usize, plane: Vec2) {
+    pub(crate) fn add_key(&mut self, joint: usize, plane: Vec2) {
         let settings = self.settings;
         if self.joint_mut(joint).is_none_or(|jp| jp.profile.is_none()) {
             return;
@@ -277,7 +277,7 @@ impl Keys {
         self.say(cx, format!("Joint removed. {} left.", self.key_count()), true);
     }
 
-    fn rotate_key(&mut self, cx: &mut Ctx, joint: usize, index: usize, degrees: f32) {
+    pub(crate) fn rotate_key(&mut self, cx: &mut Ctx, joint: usize, index: usize, degrees: f32) {
         let settings = self.settings;
         // A round key looks the same however it is turned.
         let turns = |jp: &mut JointPlan| {
@@ -294,7 +294,7 @@ impl Keys {
         self.report_keys(cx);
     }
 
-    fn start_drag(&mut self, joint: usize, index: usize, grabbed_at: Vec2) {
+    pub(crate) fn start_drag(&mut self, joint: usize, index: usize, grabbed_at: Vec2) {
         let Some(position) = self.joint(joint).and_then(|jp| Some(jp.keys.get(index)?.position)) else { return };
         // Kept aside rather than pushed: a click on a key that does not move
         // it is not an edit worth an undo step.
@@ -302,7 +302,7 @@ impl Keys {
         self.drag = Some(Dragging { joint, key: index, offset: position - grabbed_at, stepped: false });
     }
 
-    fn move_dragged_key(&mut self, position: Vec2) {
+    pub(crate) fn move_dragged_key(&mut self, position: Vec2) {
         let settings = self.settings;
         let Some(drag) = self.drag else { return };
         let here = self.joint(drag.joint).and_then(|jp| Some(jp.keys.get(drag.key)?.position));

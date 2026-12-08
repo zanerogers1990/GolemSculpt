@@ -59,6 +59,7 @@
 //! there a drag orbits as usual.
 
 mod action;
+mod commands;
 mod cut;
 mod demo;
 mod extract;

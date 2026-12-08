@@ -44,6 +44,7 @@
 //! - `cutting`: a mesh cut in two along a plane, for the demo and the tests.
 
 pub mod builder;
+mod commands;
 pub mod cutting;
 mod input;
 pub mod joint;

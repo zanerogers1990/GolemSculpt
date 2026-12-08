@@ -8,6 +8,8 @@ use sculpt_toolkit::{Arrival, Button, Draw, Key, Loss, ObjectId, Placement, Scen
 use crate::Measure;
 use crate::panel::resize;
 
+mod commands;
+
 /// A unit cube in front of the camera and the tool brought up on it. The
 /// cube's front face is the square z = 0.5; one unit is ten millimetres.
 fn bench() -> (Bench, Measure, ObjectId) {

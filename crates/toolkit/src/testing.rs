@@ -703,6 +703,12 @@ impl Bench {
         result
     }
 
+    /// An agent's command to the tool (`Tool::command`), with the settings
+    /// written as JSON-like fields: `bench.command(&mut tool, "draw", &Saved::fields([...]))`.
+    pub fn command(&mut self, tool: &mut dyn Tool, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.call(|cx| tool.command(cx, name, args))
+    }
+
     pub fn enter(&mut self, tool: &mut dyn Tool) {
         self.finished = false;
         self.call(|cx| tool.enter(cx));

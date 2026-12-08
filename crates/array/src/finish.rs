@@ -182,6 +182,15 @@ impl ArrayTool {
         }
     }
 
+    /// Waits for a background build to finish and commits it, for a caller that has no frames to
+    /// wait through (an agent's command, which answers when the copies are real).
+    pub(crate) fn wait_for_build(&mut self, cx: &mut Ctx) {
+        if let Some(building) = self.building.take() {
+            let result = building.job.wait();
+            self.land(cx, building.start, result);
+        }
+    }
+
     /// Collects a finished background build and commits it.
     pub(crate) fn land_finished(&mut self, cx: &mut Ctx) {
         let Some(result) = self.building.as_mut().and_then(|b| b.job.poll()) else { return };

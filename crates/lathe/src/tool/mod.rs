@@ -32,6 +32,7 @@
 //! tool, where a press beside the curve added a point and went on dragging it. Here the point is added by
 //! the click, and a drag that starts on nothing is the camera's.
 
+mod commands;
 mod demo;
 mod input;
 mod overlay;
@@ -47,8 +48,8 @@ use wasm_clock::Instant;
 use glam::{Vec2, Vec3};
 use sculpt_geom::Aabb;
 use sculpt_toolkit::{
-    Button, Color32, Command, Ctx, Draw, Event, Info, Job, Key, Loss, MeshData, NewObject, ObjectId, Placement,
-    PointDrop, Preview, PreviewData, RadialChange, Style, Tool, View,
+    Button, Color32, Command, CommandInfo, Ctx, Draw, Event, Info, Job, Key, Loss, MeshData, NewObject, ObjectId,
+    Placement, PointDrop, Preview, PreviewData, RadialChange, Saved, Style, Tool, View,
 };
 
 use crate::history::{COALESCE_SECONDS, History};
@@ -713,19 +714,25 @@ impl Lathe {
     fn land(&mut self, cx: &mut Ctx) {
         let Some(result) = self.job.as_mut().and_then(Job::poll) else { return };
         self.job = None;
-        self.land_result(cx, result);
+        let _ = self.land_result(cx, result);
     }
 
-    /// The finished mesh becomes an object: one undo step, and straight into sculpting it.
-    fn land_result(&mut self, cx: &mut Ctx, result: Result<Made, String>) {
+    /// The finished mesh becomes an object: one undo step, and straight into sculpting it. Answers
+    /// what it said, for an agent's command that waited for it.
+    fn land_result(&mut self, cx: &mut Ctx, result: Result<Made, String>) -> Result<String, String> {
         let made = match result {
             Ok(made) => made,
-            Err(error) => return cx.status(error, false),
+            Err(error) => {
+                cx.status(error.clone(), false);
+                return Err(error);
+            }
         };
         let object = NewObject::new("Lathe", made.data).placed(Placement::at(made.position));
         let receipt = cx.commit("Create Lathe", vec![Command::Add(object)]);
         let Some(&id) = receipt.added.first() else {
-            return cx.status("The lathe could not be added to the scene.", false);
+            let text = "The lathe could not be added to the scene.";
+            cx.status(text, false);
+            return Err(text.to_owned());
         };
         // The outline is an object of the scene now: the profile kept for the next one is a copy.
         self.made = Some(self.outline());
@@ -738,14 +745,11 @@ impl Lathe {
         let name = cx.scene().info(id).map_or_else(|| "Lathe".to_owned(), |info| info.name.to_owned());
         let closure = if made.watertight { "closed solid" } else { "open surface" };
         let radial = if self.radial_on_create { " Radial symmetry is on round its axis." } else { "" };
-        cx.status(
-            format!(
-                "Created {name} ({} tris, {closure}).{radial} The profile is kept for another.",
-                panel::grouped(made.triangles)
-            ),
-            true,
-        );
+        let text =
+            format!("Created {name} ({} tris, {closure}).{radial} The profile is kept for another.", panel::grouped(made.triangles));
+        cx.status(text.clone(), true);
         cx.finish();
+        Ok(text)
     }
 
     /// Notices that Z took the created object away again, and hands the scaffold back: the profile is
@@ -864,6 +868,14 @@ impl Tool for Lathe {
 
     fn can_undo(&self, redo: bool) -> bool {
         if redo { self.history.can_redo() } else { self.history.can_undo(&self.profile, &self.plane) }
+    }
+
+    fn commands(&self) -> &'static [CommandInfo] {
+        Lathe::offered()
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
     }
 
     /// The lathe in states worth a look. With nothing after the colon: the starting vase. `edit`: a

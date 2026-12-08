@@ -59,7 +59,8 @@ fn lean_degrees(v: f32) -> String {
     format!("{:.0}°", v * crate::hand::LEAN.to_degrees())
 }
 
-fn finger_name(i: usize, n: usize) -> String {
+/// What the panel calls finger `i` of `n` (an agent's commands use the same names).
+pub(crate) fn finger_name(i: usize, n: usize) -> String {
     match (n, i) {
         (4, _) => ["Index", "Middle", "Ring", "Little"][i].to_owned(),
         (3, _) => ["Index", "Middle", "Little"][i].to_owned(),
@@ -67,7 +68,8 @@ fn finger_name(i: usize, n: usize) -> String {
     }
 }
 
-fn toe_name(i: usize, n: usize) -> String {
+/// What the panel calls toe `i` of `n`.
+pub(crate) fn toe_name(i: usize, n: usize) -> String {
     match (n, i) {
         (5, _) => ["Big Toe", "Second Toe", "Third Toe", "Fourth Toe", "Little Toe"][i].to_owned(),
         (_, 0) if n > 1 => "Big Toe".to_owned(),

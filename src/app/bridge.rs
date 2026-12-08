@@ -60,6 +60,7 @@ mod mirror;
 mod objects;
 mod output;
 mod view;
+mod hosted;
 
 /// How long a connection waits for the main thread. A remesh of a heavy mesh
 /// holds it for a while.
@@ -1074,6 +1075,8 @@ impl Running {
                 let own = own.or_else(|| self.look_command(other, args));
                 let own = own.or_else(|| self.library_command(other, args));
                 let own = own.or_else(|| self.outputs_command(other, args));
+                // The hosted tools' own, named `tool.command` (app/bridge/hosted.rs).
+                let own = own.or_else(|| self.hosted_command(name, args));
                 // A scripted run's stroke drawn by hand answers for its two (app/ui_demo/hand.rs).
                 let own = own.or_else(|| self.hand_demo_command(other));
                 return own.unwrap_or_else(|| Err(format!("There is no command \"{name}\".")));

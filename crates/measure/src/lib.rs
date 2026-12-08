@@ -31,11 +31,12 @@
 //! only be in the way. They stand in the world, not on an object, so a scene
 //! opened in place of this one leaves them where they are.
 
+mod commands;
 mod panel;
 pub mod rulers;
 pub mod size;
 
-use sculpt_toolkit::{Button, Ctx, Draw, Event, Info, Key, Tool};
+use sculpt_toolkit::{Button, CommandInfo, Ctx, Draw, Event, Info, Key, Saved, Tool};
 
 pub use rulers::{Ruler, Rulers};
 
@@ -117,6 +118,14 @@ impl Tool for Measure {
 
     fn card(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
         self.size.show(ui, cx);
+    }
+
+    fn commands(&self) -> &'static [CommandInfo] {
+        Measure::offered()
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
     }
 
     /// Two rulers across the selected object: one locked to an axis, then a

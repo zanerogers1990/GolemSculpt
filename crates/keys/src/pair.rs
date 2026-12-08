@@ -25,6 +25,8 @@ pub enum Source {
     Found,
     /// The selected object, and one the user clicked.
     Clicked,
+    /// Two objects an agent named (`commands.rs`).
+    Named,
 }
 
 /// What the scene shows of a pair right now.

@@ -22,8 +22,11 @@
 //!
 //! The geometry is [`fit`]; the tool is [`tool`].
 
+mod commands;
 pub mod fit;
 mod tool;
+#[cfg(test)]
+mod command_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

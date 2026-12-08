@@ -41,7 +41,9 @@
 //! the tool's own history knows of, in order (`pose.rs`).
 
 use glam::Vec3;
-use sculpt_toolkit::{Arrival, Button, Ctx, Draw, Event, GizmoTarget, Info, Key, ObjectId, Placement, PointDrop, Saved, Tool};
+use sculpt_toolkit::{
+    Arrival, Button, CommandInfo, Ctx, Draw, Event, GizmoTarget, Info, Key, ObjectId, Placement, PointDrop, Saved, Tool,
+};
 
 use crate::arrays::{Arrays, History};
 use crate::arrows::Pointing;
@@ -332,6 +334,14 @@ impl Tool for ArrayTool {
 
     fn gizmo(&self) -> Option<GizmoTarget> {
         self.pose_gizmo
+    }
+
+    fn commands(&self) -> &'static [CommandInfo] {
+        &crate::commands::COMMANDS
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
     }
 
     fn frame(&mut self, cx: &mut Ctx, draw: &mut Draw) {

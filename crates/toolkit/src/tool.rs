@@ -1,5 +1,6 @@
 //! The trait a tool implements, and the input it is sent.
 
+use crate::commands::CommandInfo;
 use crate::ctx::Ctx;
 use crate::draw::Draw;
 use crate::saved::{Arrival, Saved};
@@ -273,6 +274,25 @@ pub trait Tool {
     /// scene's Undo gives the object back exactly `from`: a tool that changed
     /// something of its own must change it back when it sees that.
     fn origin_moved(&mut self, _object: ObjectId, _from: Placement, _to: Placement) {}
+
+    /// What the tool offers an agent (Claude, through the MCP server): named
+    /// commands that do what its panel and pointer do, each with settings, in
+    /// plain words. The app lists them under the tool's id (`tube.draw`).
+    /// Nothing, the default, is a tool an agent cannot use yet: the app's
+    /// coverage test lists such tools. See the `commands` module.
+    fn commands(&self) -> &'static [CommandInfo] {
+        &[]
+    }
+
+    /// An agent runs command `name` (one of those in [`Tool::commands`], without the
+    /// tool's id) with `args`, a set of named values. Do it through the same
+    /// code a gesture or a button runs, so it is the same undo step and says
+    /// the same words. The app has brought the tool up first, as a person
+    /// would have. `None` if there is no such command. Otherwise the
+    /// words to send back, or what stopped it, written for the agent.
+    fn command(&mut self, _cx: &mut Ctx, _name: &str, _args: &Saved) -> Option<Result<String, String>> {
+        None
+    }
 
     /// Puts the tool in a state worth a screenshot: `--demo-tool <id>` brings
     /// the tool up and calls this with whatever followed `<id>:` (empty if

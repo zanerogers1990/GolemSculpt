@@ -493,6 +493,14 @@ impl Tool for Region {
         self.info
     }
 
+    fn commands(&self) -> &'static [sculpt_toolkit::CommandInfo] {
+        self.offered()
+    }
+
+    fn command(&mut self, cx: &mut Ctx, name: &str, args: &sculpt_toolkit::Saved) -> Option<Result<String, String>> {
+        self.run_command(cx, name, args)
+    }
+
     fn enter(&mut self, cx: &mut Ctx) {
         self.drag = None;
         // The shape is part of what is armed, so the toast names it too.
