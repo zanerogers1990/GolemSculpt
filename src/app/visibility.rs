@@ -1,8 +1,9 @@
 //! The app's side of showing and hiding objects: the eye buttons, the hide
 //! keys and Local View. The keys are the Unity app's, which are Blender's: H
 //! hides the selection, Shift + H everything else, Alt + H shows everything
-//! again, and / toggles Local View, the selection soloed and framed with the
-//! view put back on the way out.
+//! again, and / toggles Local View, the selection soloed. Unlike the Unity
+//! app's it leaves the camera alone, going in and coming out: the sculptor may
+//! be close in on a spot and means to stay there (F frames).
 //!
 //! One rule for all of them: **hiding or showing an object is an undo step**,
 //! whether by an eye button or by H, Shift + H or Alt + H, so Ctrl+Z brings back
@@ -16,8 +17,6 @@
 //! as it was (app/unsaved.rs).
 
 use super::Running;
-use crate::camera::Camera;
-use crate::mesh::Mesh;
 use crate::render::flash;
 use crate::scene::Scene;
 
@@ -30,19 +29,15 @@ pub(super) enum LocalView {
     Nothing,
 }
 
-/// Toggles Local View. Going in hides everything that is not selected and
-/// glides the camera onto the selection; coming out shows what that hid and
-/// glides back to where the view was, at the angle it has now: the model is
-/// wherever you turned it while it was soloed.
-pub(super) fn toggle_local_view(scene: &mut Scene, slot: &Mesh, camera: &mut Camera, aspect: f32) -> LocalView {
-    if let Some((pivot, distance)) = scene.exit_local_view() {
-        camera.glide_to(pivot, distance);
+/// Toggles Local View. Going in hides everything that is not selected;
+/// coming out shows what that hid. The camera does not move either way.
+pub(super) fn toggle_local_view(scene: &mut Scene) -> LocalView {
+    if scene.exit_local_view() {
         return LocalView::Off;
     }
-    if !scene.enter_local_view((camera.pivot, camera.distance)) {
+    if !scene.enter_local_view() {
         return LocalView::Nothing;
     }
-    camera.frame(scene.selection_bounds(slot), aspect, true);
     LocalView::On
 }
 
@@ -167,9 +162,8 @@ impl Running {
 
     /// The / key: Local View on or off.
     pub(super) fn local_view_key(&mut self) {
-        let aspect = self.view.size.x / self.view.size.y.max(1.0);
         let doc = &mut self.doc;
-        match toggle_local_view(&mut doc.scene, &doc.mesh, &mut doc.camera, aspect) {
+        match toggle_local_view(&mut doc.scene) {
             LocalView::On => {
                 let scene = &doc.scene;
                 let names: Vec<String> =
@@ -189,7 +183,7 @@ impl Running {
             }
             LocalView::Off => {
                 self.toast("Local View Off");
-                self.status("Local View off: what it hid is back, and so is the view.", true);
+                self.status("Local View off: what it hid is back.", true);
             }
             LocalView::Nothing => {
                 self.toast("Nothing Selected");
@@ -203,6 +197,7 @@ impl Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::Mesh;
     use crate::mesh::primitives::{self, Primitive};
     use glam::Vec3;
 
@@ -210,19 +205,8 @@ mod tests {
         primitives::build(Primitive::Cube, 600, 0.5)
     }
 
-    /// Runs the camera's glide to its end.
-    fn settle(camera: &mut Camera) {
-        for _ in 0..200 {
-            if !camera.update(1.0 / 60.0) {
-                return;
-            }
-        }
-        panic!("the camera never came to rest");
-    }
-
     #[test]
-    fn local_view_restores_visibility_and_the_camera() {
-        const ASPECT: f32 = 16.0 / 9.0;
+    fn local_view_restores_visibility() {
         let mut mesh = cube();
         let mut scene = Scene::new("Cube");
         let b = scene.add("Cube", cube(), &mut mesh);
@@ -234,38 +218,20 @@ mod tests {
         scene.hide_selected(&mut mesh);
         scene.select(b, &mut mesh);
 
-        let mut camera = Camera::default();
-        camera.frame(scene.bounds(&mesh), ASPECT, false);
-        (camera.yaw, camera.pitch) = (30.0, 10.0);
-        let (pivot, distance) = (camera.pivot, camera.distance);
-
-        // In: everything else goes, and the view glides onto the selection.
-        assert_eq!(toggle_local_view(&mut scene, &mesh, &mut camera, ASPECT), LocalView::On);
+        // In: everything else goes.
+        assert_eq!(toggle_local_view(&mut scene), LocalView::On);
         assert!(scene.in_local_view());
         assert_eq!(shown(&scene), [false, true, false]);
-        assert!(camera.is_animating());
-        settle(&mut camera);
-        assert!(camera.pivot.distance(Vec3::new(4.0, 1.0, 0.0)) < 1e-4, "pivot {}", camera.pivot);
-        assert!(camera.distance < distance, "one cube is framed closer than the pair");
 
-        // The view is turned and zoomed while soloed.
-        (camera.yaw, camera.pitch) = (-70.0, 25.0);
-        camera.distance *= 0.5;
-
-        // Out: what it hid is back, what was hidden before is not, and the
-        // camera glides to where it was, keeping the new angle.
-        assert_eq!(toggle_local_view(&mut scene, &mesh, &mut camera, ASPECT), LocalView::Off);
+        // Out: what it hid is back, and what was hidden before is not.
+        assert_eq!(toggle_local_view(&mut scene), LocalView::Off);
         assert!(!scene.in_local_view());
         assert_eq!(shown(&scene), [true, true, false]);
-        settle(&mut camera);
-        assert!(camera.pivot.distance(pivot) < 1e-5 && (camera.distance - distance).abs() < 1e-5);
-        assert_eq!((camera.yaw, camera.pitch), (-70.0, 25.0));
         assert_eq!((scene.active_id(), scene.selected()), (b, &[b][..]));
 
         // With nothing shown selected there is nothing to solo.
         scene.select(c, &mut mesh);
-        assert_eq!(toggle_local_view(&mut scene, &mesh, &mut camera, ASPECT), LocalView::Nothing);
+        assert_eq!(toggle_local_view(&mut scene), LocalView::Nothing);
         assert_eq!(shown(&scene), [true, true, false]);
-        assert!(!camera.is_animating());
     }
 }

@@ -1502,8 +1502,8 @@ fr: Réaffiché : {what}. Ce que Local View avait mis de côté revient quand v
 en: Local View: only {0} shown. Press / again to bring the rest back.
 fr: Local View : affichage de {0} seulement. Appuyez de nouveau sur / pour ramener le reste.
 
-en: Local View off: what it hid is back, and so is the view.
-fr: Local View désactivé : ce qu’il cachait est de retour, ainsi que la vue.
+en: Local View off: what it hid is back.
+fr: Local View désactivé : ce qu’il cachait est de retour.
 
 en: Local View needs a selected object that is shown.
 fr: Local View demande un objet sélectionné qui soit affiché.

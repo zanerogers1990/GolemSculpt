@@ -7,6 +7,11 @@
 //! which is what stops the twenty minutes of real sculpting making twenty
 //! minutes of video. [`Schedule`] is both rules in one place.
 //!
+//! A tool at work counts as sculpting, though the model only changes when it
+//! is accepted: the preview a tool shows (a tube being drawn, a hand being
+//! posed, a lathe profile turning) opens the gate and is drawn into the video
+//! (tool_use.rs).
+//!
 //! The camera is in rig.rs, the writing of the file in recorder.rs and
 //! mp4.rs, the card in panel.rs. The app's side (drawing each frame and
 //! handing it over) is in app/recording.rs.
@@ -16,10 +21,12 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub mod activity;
+pub mod join;
 pub mod mp4;
 mod panel;
 pub mod recorder;
 pub mod rig;
+pub mod tool_use;
 
 pub use panel::card;
 
@@ -197,9 +204,46 @@ pub enum Phase {
 /// What the card's buttons ask the app to do; it picks these up each frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
+    /// A new video.
     Start,
+    /// Carry on this model's video (`Timelapse::video`).
+    Continue,
     Stop,
     OpenFolder,
+}
+
+/// What a `.sclp` file keeps of its timelapse, so that opening the model
+/// again carries the same video on.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    /// The model's timelapse video.
+    pub video: Option<PathBuf>,
+    /// It was being recorded when the file was saved: opening the file
+    /// carries on recording it straight away.
+    pub recording: bool,
+}
+
+/// A finished video, as read from its file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoInfo {
+    pub seconds: f32,
+    pub size: (u32, u32),
+    pub frame_rate: u32,
+}
+
+impl VideoInfo {
+    /// What the video at `path` is, if it is a finished video this app can
+    /// carry on.
+    pub fn read(path: &std::path::Path) -> Option<VideoInfo> {
+        let file = mp4::summary(path).ok()?;
+        let usable = file.ftyp && file.frames > 0 && file.width > 0 && file.height > 0 && file.frame_rate > 0.5;
+        usable.then(|| VideoInfo {
+            seconds: file.frames_seconds as f32,
+            size: (file.width, file.height),
+            frame_rate: file.frame_rate.round() as u32,
+        })
+    }
 }
 
 /// The timelapse as the interface sees it.
@@ -215,6 +259,15 @@ pub struct Timelapse {
     pub last_output: Option<PathBuf>,
     /// For visual checks: keep the card open and scrolled into view.
     pub pinned: bool,
+    /// This model's timelapse video, kept in its file: the one being
+    /// recorded, or the one Continue carries on.
+    pub video: Option<PathBuf>,
+    /// What `video` is, read from the file when it was last finished or the
+    /// model opened; `None` when there is no video there to carry on.
+    pub video_info: Option<VideoInfo>,
+    /// Carry `video` on as soon as nothing else is recording: the model was
+    /// saved while it was being recorded.
+    pub resume: bool,
 }
 
 #[cfg(test)]

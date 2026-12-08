@@ -1504,8 +1504,8 @@ zh: 重新显示 {what}。Local View 搁置的内容会在退出时（/）恢复
 en: Local View: only {0} shown. Press / again to bring the rest back.
 zh: Local View：只显示 {0}。再次按 / 可恢复其余部分。
 
-en: Local View off: what it hid is back, and so is the view.
-zh: Local View 已关闭：被它隐藏的内容和原来的视图都恢复了。
+en: Local View off: what it hid is back.
+zh: Local View 已关闭：被它隐藏的内容恢复了。
 
 en: Local View needs a selected object that is shown.
 zh: Local View 需要一个可见的选中物体。

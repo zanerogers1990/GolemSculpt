@@ -102,8 +102,6 @@ pub enum Others {
 struct LocalView {
     /// What it hid on the way in, so leaving shows exactly those again.
     hidden: Vec<u64>,
-    /// Camera pivot and distance on the way in, for the glide back.
-    back: (Vec3, f32),
 }
 
 /// The shape a mesh had before it was sculpted, for Reset Shape.
@@ -834,30 +832,29 @@ impl Scene {
     }
 
     /// Local View: solos the selection by hiding everything else, and
-    /// remembers what it hid and where the camera was (`back`: its pivot and
-    /// distance). False, and nothing changes, when it is already on or when
-    /// nothing selected can be seen: there would be nothing to solo.
-    pub fn enter_local_view(&mut self, back: (Vec3, f32)) -> bool {
+    /// remembers what it hid. False, and nothing changes, when it is already
+    /// on or when nothing selected can be seen: there would be nothing to solo.
+    pub fn enter_local_view(&mut self) -> bool {
         let any_shown = self.selected.iter().any(|&id| self.get(id).is_some_and(|o| o.visible));
         if self.local_view.is_some() || !any_shown {
             return false;
         }
         let hidden = self.hide_others();
-        self.local_view = Some(LocalView { hidden, back });
+        self.local_view = Some(LocalView { hidden });
         true
     }
 
     /// Leaves Local View: shows again what it hid that still exists and is
-    /// still hidden, and returns where the camera was on the way in.
-    /// Anything hidden before it, or inside it, stays hidden.
-    pub fn exit_local_view(&mut self) -> Option<(Vec3, f32)> {
-        let local = self.local_view.take()?;
+    /// still hidden. Anything hidden before it, or inside it, stays hidden.
+    /// False when it was not on.
+    pub fn exit_local_view(&mut self) -> bool {
+        let Some(local) = self.local_view.take() else { return false };
         for id in local.hidden {
             if self.get(id).is_some_and(|o| !o.visible) {
                 self.show(id, true);
             }
         }
-        Some(local.back)
+        true
     }
 
     // ---- reset shape -------------------------------------------------------
@@ -1298,12 +1295,11 @@ mod tests {
         scene.select(c, &mut mesh);
         scene.hide_selected(&mut mesh);
         scene.select(a, &mut mesh);
-        let back = (Vec3::new(1.0, 2.0, 3.0), 7.0);
-        assert!(scene.enter_local_view(back));
+        assert!(scene.enter_local_view());
         assert!(scene.in_local_view());
         assert_eq!(shown(&scene), [true, false, false]);
-        // Entering again does nothing, and keeps the first way back.
-        assert!(!scene.enter_local_view((Vec3::ZERO, 1.0)));
+        // Entering again does nothing.
+        assert!(!scene.enter_local_view());
 
         // Alt + H inside it shows what was hidden before, not what it set aside.
         assert_eq!(scene.unhide_all(), 1);
@@ -1311,14 +1307,14 @@ mod tests {
         scene.select(c, &mut mesh);
         scene.hide_selected(&mut mesh);
 
-        assert_eq!(scene.exit_local_view(), Some(back));
+        assert!(scene.exit_local_view());
         assert!(!scene.in_local_view());
         assert_eq!(shown(&scene), [true, true, false]);
-        assert_eq!(scene.exit_local_view(), None);
+        assert!(!scene.exit_local_view());
 
         // Nothing shown is selected: nothing to solo.
         scene.select(c, &mut mesh);
-        assert!(!scene.enter_local_view(back));
+        assert!(!scene.enter_local_view());
         assert_eq!(shown(&scene), [true, true, false]);
     }
 

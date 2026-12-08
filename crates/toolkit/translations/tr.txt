@@ -1504,8 +1504,8 @@ tr: {what} yeniden gösteriliyor. Local View'ın bir kenara ayırdıkları, onda
 en: Local View: only {0} shown. Press / again to bring the rest back.
 tr: Local View: yalnızca {0} gösteriliyor. Geri kalanı geri getirmek için / tuşuna yeniden bas.
 
-en: Local View off: what it hid is back, and so is the view.
-tr: Local View kapalı: gizlediği her şey geri geldi, görünüm de.
+en: Local View off: what it hid is back.
+tr: Local View kapalı: gizlediği her şey geri geldi.
 
 en: Local View needs a selected object that is shown.
 tr: Local View için görünen, seçili bir nesne gerekir.

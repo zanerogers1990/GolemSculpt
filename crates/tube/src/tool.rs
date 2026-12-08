@@ -908,7 +908,22 @@ impl TubeTool {
     /// when strokes float free of the surface.
     fn draw_cursor(&self, cx: &Ctx, draw: &mut Draw) {
         let pointer = &self.pointer;
-        let busy = !matches!(pointer.drag, Drag::None) || pointer.hover_handle.is_some() || pointer.hover_curve.is_some();
+        // S held: the ring stays where S went down and grows or shrinks, with its size beside it.
+        if let Drag::Resize { tube, point, anchor, depth, .. } = pointer.drag {
+            let shown = match tube.zip(point) {
+                Some((t, p)) => format!("Point Size {:.0}%", self.tubes[t].state.points[p].size * 100.0),
+                None => {
+                    if let Some(world) = depth {
+                        let dash = (!self.on_surface()).then_some((4.0, 3.0));
+                        circle(draw, anchor, pixels_for(&cx.view, world, self.defaults.radius), 1.5, SIZE_RING, dash);
+                    }
+                    format!("Radius {}", sculpt_geom::units::format(self.defaults.radius, cx.unit, true))
+                }
+            };
+            draw.overlay.text(anchor + Vec2::new(0.0, -18.0 * cx.view.pixels_per_point), shown);
+            return;
+        }
+        let busy =!matches!(pointer.drag, Drag::None) || pointer.hover_handle.is_some() || pointer.hover_curve.is_some();
         let wrapping = self.kind() == Kind::Strap && self.wrap_mode;
         if busy || wrapping || pointer.hover_ring.is_some() || self.finish.is_busy() {
             return;

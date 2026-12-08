@@ -285,8 +285,15 @@ impl Running {
                 part.target.apply(mesh, deformer.as_ref(), params.axis);
             }
         }
+        // The shape is changing live, though no step is on the history yet:
+        // that is the work the timelapse is there to film. Opening the card
+        // changes nothing, so it does not count.
+        let working = !params.is_identity() || session.shown.as_ref().is_some_and(|p| !p.is_identity());
         session.shown = Some(params.clone());
         self.doc.sculptor.last_hit = None;
+        if working {
+            crate::timelapse::activity::edited();
+        }
         self.redraw = true;
         // Repeated by the symmetry's own copies, the Lattice is as symmetric
         // as that symmetry can be: there is no cage to be uneven.

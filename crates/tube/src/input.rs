@@ -136,7 +136,9 @@ pub(crate) enum Drag {
     /// A new stroke.
     Draw,
     /// S held: sideways travel sizes a point, or the tube's radius.
-    Resize { tube: Option<usize>, point: Option<usize>, start_value: f32, start_x: f32 },
+    /// `anchor` is where S went down and `depth` the world point under it: the ring stays there
+    /// while the pointer travels.
+    Resize { tube: Option<usize>, point: Option<usize>, start_value: f32, start_x: f32, anchor: Vec2, depth: Option<Vec3> },
     /// A radius handle of a point, dragged away from or toward the point: evenly, or one edge of a
     /// muscle (`edge`).
     Ring { tube: usize, point: usize, start_size: f32, centre: Vec2, start_distance: f32, side: i8, edge: Option<EdgeDrag> },
@@ -853,13 +855,14 @@ impl TubeTool {
             }
             None => self.settings().radius,
         };
-        self.pointer.drag = Drag::Resize { tube, point, start_value, start_x: px.x };
+        let depth = self.pointer.cursor.map(|(_, world)| world);
+        self.pointer.drag = Drag::Resize { tube, point, start_value, start_x: px.x, anchor: px, depth };
     }
 
     /// While S is held: the pointer wherever it has got to. Doubles every
     /// `RESIZE_PER_DOUBLING` points of travel to the right.
     pub(crate) fn follow_resize(&mut self, px: Vec2) {
-        let Drag::Resize { tube, point, start_value, start_x } = self.pointer.drag else { return };
+        let Drag::Resize { tube, point, start_value, start_x, .. } = self.pointer.drag else { return };
         let factor = 2f32.powf((px.x - start_x) / RESIZE_PER_DOUBLING);
         match tube.zip(point) {
             Some((t, p)) => self.set_point_size(t, p, start_value * factor),

@@ -35,6 +35,8 @@ mod references;
 mod scene_graph;
 mod settings;
 mod shortcuts;
+mod pair;
+mod snap;
 mod spheres;
 pub mod status;
 mod stroke;
@@ -50,7 +52,7 @@ mod view_handles;
 
 use egui::{Align2, Color32, Id, Order, Pos2, Sense, Vec2, pos2, vec2};
 
-use crate::doc::{Action, Doc, MaskOp, Tool};
+use crate::doc::{Action, Doc, Tool};
 use crate::sculpt::Brush;
 use assets::Assets;
 pub use overlay::{Cursor, brush_wheel_ring, brush_wheel_tile};
@@ -264,6 +266,7 @@ fn sculpt_panel(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: 
                  Click another object to select it; Shift or Ctrl + click adds it to the selection or takes it out. Several \
                  selected objects go together, about their shared centre. Drag anywhere else to orbit.\n\n\
                  If part of the object is masked, the gizmo reshapes the rest and leaves the masked part where it is.\n\n\
+                 Snap makes drags go in even steps (1 mm, 15°, 10 % and so on); hold Ctrl while dragging to switch it for that drag.\n\n\
                  Edit Pivot moves and turns the gizmo itself (the object's pivot) and leaves the object where it is.",
             );
             // Which way the arrows and rings point.
@@ -278,6 +281,8 @@ fn sculpt_panel(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: 
                     }
                 }
             });
+            pair::row(ui, doc);
+            snap::rows(ui, doc);
             pivot_rows(ui, doc, actions);
             let badge = doc.opts.keys.badge("transform");
             let style = ButtonStyle { badge: &badge, ..Default::default() };
@@ -406,8 +411,7 @@ fn sculpt_head(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &
             let plate = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(330.0);
             if ui.available_height() - plate >= ROOM_FOR_CARDS {
                 let top = ui.cursor().top();
-                let mask_key = doc.opts.keys.badge("mask_mode");
-                brush_plate(ui, &mut doc.sculptor.settings, &mask_key, &icon, tips);
+                brush_plate(ui, &mut doc.sculptor.settings, &mut doc.scene, &doc.opts.keys, &icon, tips);
                 let height = ui.cursor().top() - top;
                 ui.data_mut(|d| d.insert_temp(id, height));
                 pinned = true;
@@ -424,12 +428,22 @@ fn tools_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState) {
     theme::hint(ui, "A tool takes the panel while it is up; Esc, its key again or picking a brush puts it away.");
 }
 
-/// What every brush has: which way it works, its size, strength and focal
-/// shift. Pinned at the top of the Sculpt panel on the Brush tab when the
-/// panel has room for it (`sculpt_head`), else at the top of the tab.
-/// `mask_key` is Mask painting's key, as the Keyboard Shortcuts card has it.
-fn brush_plate(ui: &mut egui::Ui, s: &mut crate::sculpt::Settings, mask_key: &str, icon: &dyn Fn(&str) -> Option<egui::TextureId>, tips: bool) {
+/// What every brush has: which way it works, the mirror, its size, strength
+/// and focal shift. Pinned at the top of the Sculpt panel on the Brush tab
+/// when the panel has room for it (`sculpt_head`), else at the top of the
+/// tab. The badges are the keys the Keyboard Shortcuts card has; the mirror
+/// switches are the selected object's own, in `scene`.
+fn brush_plate(
+    ui: &mut egui::Ui,
+    s: &mut crate::sculpt::Settings,
+    scene: &mut crate::scene::Scene,
+    keys: &crate::keymap::Keymap,
+    icon: &dyn Fn(&str) -> Option<egui::TextureId>,
+    tips: bool,
+) {
     let brush = s.brush;
+    let mask_key = keys.badge("mask_mode");
+    let mask_key = mask_key.as_str();
     theme::plate(ui, |ui| {
         ui.horizontal(|ui| {
             let w = theme::row_width(ui, 3, 4.0);
@@ -463,6 +477,8 @@ fn brush_plate(ui: &mut egui::Ui, s: &mut crate::sculpt::Settings, mask_key: &st
                 s.mask_mode = !s.mask_mode;
             }
         });
+        // The same switches as the Symmetry card's on the Mesh tab.
+        symmetry::mirror_row(ui, scene, keys, tips);
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         brush_size::slider(ui, s, tips);
         let strength = if brush == Brush::Move && !s.mask_mode {
@@ -512,7 +528,7 @@ fn brush_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &m
     // Size, strength and focal shift: pinned at the top of the panel when it
     // has room (`sculpt_head`), else here at the top of the tab.
     if !state.plate_pinned {
-        brush_plate(ui, s, &doc.opts.keys.badge("mask_mode"), &icon, tips);
+        brush_plate(ui, s, &mut doc.scene, &doc.opts.keys, &icon, tips);
     }
 
     // Lazy Mouse and the pen's curve, right under Size and Strength: they change how every stroke feels.
@@ -535,6 +551,9 @@ fn brush_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &m
             );
             stroke::pressure_strength(ui, s.current_mut(), tips);
             theme::hint(ui, "Paint to protect. Ctrl or the right button erases.");
+            // What the Mesh tab's Masking card does to the whole mask, at hand while painting it.
+            masking::actions(ui, tips, actions);
+            masking::gestures_note(ui);
             return;
         }
         let bs = s.current_mut();
@@ -717,20 +736,9 @@ fn mesh_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mu
 
     theme::category(ui, "Masking", theme::MASK, "", false, |ui| {
         theme::hint(ui, "Masked areas are protected from every brush.");
-        let ops = [
-            [
-                ("Invert", MaskOp::Invert, "What is masked becomes free and what is free becomes masked. One undo step."),
-                ("Clear", MaskOp::Clear, "Takes the whole mask away. One undo step."),
-            ],
-            [
-                ("Blur", MaskOp::Blur, "Softens the mask's edge; press again for softer. One undo step."),
-                ("Sharpen", MaskOp::Sharpen, "Makes a soft mask edge crisper; press again for crisper. One undo step."),
-            ],
-            [
-                ("Grow", MaskOp::Grow, "Spreads the mask out by one ring of points. One undo step."),
-                ("Shrink", MaskOp::Shrink, "Draws the mask in by one ring of points. One undo step."),
-            ],
-        ];
+        // Invert and Clear, Blur and Sharpen, Grow and Shrink (the Mask Settings card has them too).
+        let [invert, clear, grow, shrink, blur, sharpen] = masking::OPS;
+        let ops = [[invert, clear], [blur, sharpen], [grow, shrink]];
         for row in ops {
             ui.horizontal(|ui| {
                 let w = theme::row_width(ui, 2, 6.0);

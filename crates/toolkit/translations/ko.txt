@@ -1502,8 +1502,8 @@ ko: 다시 표시: {what}. Local View가 따로 치워 둔 것은 Local View를 
 en: Local View: only {0} shown. Press / again to bring the rest back.
 ko: Local View: {0}만 표시 중입니다. /를 다시 누르면 나머지가 돌아옵니다.
 
-en: Local View off: what it hid is back, and so is the view.
-ko: Local View 꺼짐: 숨겼던 것과 뷰가 원래대로 돌아왔습니다.
+en: Local View off: what it hid is back.
+ko: Local View 꺼짐: 숨겼던 것이 돌아왔습니다.
 
 en: Local View needs a selected object that is shown.
 ko: Local View를 쓰려면 표시 중인 오브젝트를 선택해야 합니다.

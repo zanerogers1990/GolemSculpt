@@ -11,7 +11,9 @@
 //! The settings file keeps only what differs from how the app ships: for each
 //! command changed, the keys it now has (none, to take its key away). So a
 //! shortcut the app later adds or moves reaches a person who never touched
-//! it, and one they did change stays theirs.
+//! it, and one they did change stays theirs. A key they put on a command
+//! stays that command's even if the app later ships another on it: the new
+//! shortcut simply has no key for them (see [`Keymap::keys`]).
 //!
 //! Not everything is a shortcut here. What the pen and mouse do with a key
 //! held (Alt to orbit, Ctrl to invert the brush, Shift to smooth) is how
@@ -268,10 +270,13 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "level_down", name: "Coarser level", group: "Mesh", keys: &["Page Down"] },
     Command { id: "reconstruct_subdiv", name: "Reconstruct Subdiv", group: "Mesh", keys: &[] },
     Command { id: "project_detail", name: "Project Detail", group: "Mesh", keys: &[] },
-    Command { id: "mask_invert", name: "Invert the mask", group: "Masking", keys: &[] },
-    Command { id: "mask_clear", name: "Clear the mask", group: "Masking", keys: &[] },
-    Command { id: "mask_grow", name: "Grow the mask", group: "Masking", keys: &[] },
-    Command { id: "mask_shrink", name: "Shrink the mask", group: "Masking", keys: &[] },
+    // Ctrl + I and Ctrl + Shift + A are ZBrush's; Ctrl + [ and ] would be
+    // the natural pair for grow and shrink, but [ and ] are the brush's size
+    // with any key held (reserved), so up and down it is.
+    Command { id: "mask_invert", name: "Invert the mask", group: "Masking", keys: &["Ctrl + I"] },
+    Command { id: "mask_clear", name: "Clear the mask", group: "Masking", keys: &["Ctrl + Shift + A"] },
+    Command { id: "mask_grow", name: "Grow the mask", group: "Masking", keys: &["Ctrl + Up"] },
+    Command { id: "mask_shrink", name: "Shrink the mask", group: "Masking", keys: &["Ctrl + Down"] },
     Command { id: "mask_blur", name: "Blur the mask", group: "Masking", keys: &[] },
     Command { id: "mask_sharpen", name: "Sharpen the mask", group: "Masking", keys: &[] },
     Command { id: "frame", name: "Frame the selection", group: "View", keys: &[] },
@@ -307,7 +312,8 @@ pub const COMMANDS: &[Command] = &[
 /// and down the levels, F to frame, Shift + F for the wireframe (Polyframe),
 /// P for perspective, C to pick up a colour, U and O held for strength and
 /// focal shift, Ctrl + I to invert the mask and Ctrl + Shift + A to clear
-/// it. What ZBrush puts on a key this app uses for something else loses the
+/// it (which the app now ships with too; named here so the preset keeps them
+/// whatever the app's own keys become). What ZBrush puts on a key this app uses for something else loses the
 /// app's: Remesh (R, ZBrush's rotate), the turntable (O) and the Paint brush
 /// (P). Everything not named keeps the key it ships with.
 pub const ZBRUSH: &[(&str, Option<&str>)] = &[
@@ -395,12 +401,24 @@ impl Keymap {
         &self.commands
     }
 
-    /// The keys command `id` has now.
+    /// The keys command `id` has now. A key it ships with that a person gave
+    /// to another command is that command's, not this one's: a shortcut the
+    /// app adds later never takes a key someone already chose for something
+    /// else.
     pub fn keys(&self, id: &str) -> Vec<Chord> {
         if let Some(keys) = self.changed.get(id) {
             return keys.clone();
         }
-        self.commands.iter().find(|c| c.id == id).map_or(Vec::new(), |c| c.shipped.clone())
+        let Some(c) = self.commands.iter().find(|c| c.id == id) else { return Vec::new() };
+        c.shipped.iter().copied().filter(|k| !self.chosen_elsewhere(id, k)).collect()
+    }
+
+    /// Whether a person put `chord` on a command other than `id` that the
+    /// app has now (a deleted brush's key holds nothing).
+    fn chosen_elsewhere(&self, id: &str, chord: &Chord) -> bool {
+        self.changed
+            .iter()
+            .any(|(other, keys)| other != id && keys.contains(chord) && self.commands.iter().any(|c| c.id == *other))
     }
 
     /// The command `chord` runs now, if any.
@@ -444,7 +462,8 @@ impl Keymap {
     /// those keys now loses it.
     pub fn reset(&mut self, id: &str) {
         self.changed.remove(id);
-        for chord in self.keys(id) {
+        let shipped = self.commands.iter().find(|c| c.id == id).map_or(Vec::new(), |c| c.shipped.clone());
+        for chord in shipped {
             let others: Vec<String> =
                 self.commands.iter().map(|c| c.id.clone()).filter(|other| other != id).collect();
             for other in others {

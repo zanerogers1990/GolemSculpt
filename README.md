@@ -53,7 +53,7 @@ strength and full size).
 | Double-click another object | Select it |
 | Ctrl + click a row of the object list | Add that object to the selection |
 | H / Shift + H / Alt + H | Hide the selection / hide everything else / show everything (each an undo step, as the eye buttons are) |
-| / or Numpad / | Local View: only the selection, framed; again to bring the rest and the view back |
+| / or Numpad / | Local View: only the selection, the view left where it is; again to bring the rest back |
 | Delete | Delete the selected object (asks first) |
 | 1 2 3 4 5 6 7 8 9 0 | The base brushes Move, Clay, Smooth, Crease, Inflate, Flatten, Pose, Standard, Layer, Snake Hook (Pinch, Nudge and Erase Layer have no key, nor has any other brush of the library until you give it one on the Keyboard Shortcuts card) |
 | P | The Paint brush; again, the brush you had before it (see Polypaint) |
@@ -62,6 +62,15 @@ strength and full size).
 | S / F / D + drag | Brush size / strength / focal shift; the number shows above the ring while the key is held |
 | Space (hold) | Brush wheel: the brushes pinned to it, with the Strength of the brush in hand on a bar under it |
 | M | Mask painting |
+| Ctrl + I / Ctrl + Shift + A | Invert / clear the mask |
+| Ctrl + Up / Ctrl + Down | Grow / shrink the mask |
+| Shift + drag while mask painting | A box: masks what it covers, front and back |
+| Shift + right drag while mask painting | A box: unmasks what it covers |
+| Shift + drag or tap on empty space while mask painting | Clear the mask |
+| Double-tap empty space while mask painting | Invert the mask (when something is masked; otherwise it frames the selection) |
+| Tap the model / Alt + tap the model while mask painting | Soften / harden the mask's edge (when something is masked) |
+| Double-tap a slider | Type a number into it |
+| Shift + drag a slider | Fine control: the slider moves a tenth as far |
 | X | Mirror X |
 | R | Voxel remesh |
 | Ctrl + D | Subdivide: add a finer level of the selected object and go to it |
@@ -3105,8 +3114,8 @@ card's used to) a model that sits on
 - The eye shows or hides an object, the bin deletes it. Hiding the object
   you are working on moves the brushes to one you can still see.
 - **H** hides the selection, **Shift + H** everything else, **Alt + H** shows
-  everything. **/** is Local View: only the selection, framed; press it
-  again and the rest comes back and the camera glides to where it was.
+  everything. **/** is Local View: only the selection; press it again and
+  the rest comes back. The view does not move either way (**F** frames).
 - The **Delete** key deletes the selected object after asking.
 - Double-click a name to rename it (or use the field under the list).
 - Press and hold a row and it lifts out of the list; drag it up or down and

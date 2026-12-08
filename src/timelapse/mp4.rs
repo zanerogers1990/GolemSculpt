@@ -261,6 +261,9 @@ mod imp {
     }
 
     impl Mp4Writer {
+        /// With the encoder's own choices (B-frames and all). The timelapse
+        /// no longer uses it, to be joinable (timelapse/join.rs).
+        #[allow(dead_code)]
         pub fn create(path: &Path, width: u32, height: u32, frame_rate: f32, bit_rate: u32) -> Result<Mp4Writer, String> {
             Self::open(path, width, height, frame_rate, bit_rate, None)
         }

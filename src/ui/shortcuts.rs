@@ -24,11 +24,23 @@ pub const FIXED: &[(&str, &[(&str, &str)])] = &[
         ("Shift + drag", "Smooth"),
         ("Ctrl + Shift + click", "Isolate the face group"),
     ]),
+    // app/mask_gestures.rs and the region crate's quick.rs, as they behave.
+    ("Mask painting (M on)", &[
+        ("Shift + drag", "Box: mask what it covers, front and back"),
+        ("Shift + right drag", "Box: unmask what it covers"),
+        ("Shift + drag or tap on empty space", "Clear the mask"),
+        ("Double-tap empty space", "Invert the mask (when something is masked)"),
+        ("Tap the model", "Soften the mask's edge (when something is masked)"),
+        ("Alt + tap the model", "Harden the mask's edge"),
+    ]),
     ("Brush", &[
         ("[ / ]", "Brush smaller / bigger"),
         ("Shift + [ / ]", "Strength down / up"),
         ("Scroll over the model", "Brush size"),
         ("Space (hold)", "Brush wheel"),
+        // The toolkit's slider (crates/toolkit/src/theme.rs, `slider`).
+        ("Double-tap a slider", "Type a number into it"),
+        ("Shift + drag a slider", "Fine control: it moves a tenth as far"),
     ]),
     ("Tools", &[("Enter", "Finish: fuse, accept, build"), ("Esc", "Cancel, or put the tool away")]),
     ("View", &[
@@ -116,11 +128,37 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc, capture: &mut Option<String>) {
             ui.add_space(6.0);
             reset_all(ui, &mut doc.opts.keys, tips);
         }
-        ui.add_space(8.0);
-        theme::heading(ui, "Not for changing");
-        theme::hint(ui, "What the pen and mouse do, and the keys kept for the app.");
-        fixed(ui);
+        // The typed words find these too ("mask" finds the mask gestures).
+        let fixed_rows = fixed_found(&find);
+        if !fixed_rows.is_empty() {
+            ui.add_space(8.0);
+            theme::heading(ui, "Not for changing");
+            theme::hint(ui, "What the pen and mouse do, and the keys kept for the app.");
+            fixed(ui, &fixed_rows);
+        }
     });
+}
+
+/// The groups of [`FIXED`] and their rows that `find` finds: a row whose key
+/// or words have it, or every row of a group whose heading has it. With
+/// nothing typed, all of them.
+fn fixed_found(find: &str) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let find = find.trim().to_lowercase();
+    FIXED
+        .iter()
+        .map(|(heading, rows)| {
+            let whole = heading.to_lowercase().contains(&find);
+            let rows = rows
+                .iter()
+                .copied()
+                .filter(|(key, what)| {
+                    whole || key.to_lowercase().contains(&find) || what.to_lowercase().contains(&find)
+                })
+                .collect::<Vec<_>>();
+            (*heading, rows)
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect()
 }
 
 /// One command: its name, its keys (click to change), and a way back to how
@@ -226,17 +264,18 @@ fn reset_all(ui: &mut egui::Ui, keys: &mut Keymap, tips: bool) {
 /// The fixed shortcuts. The keys are the README's words, and some are long
 /// ("Left drag on the background"), so each column wraps rather than run into
 /// the other.
-fn fixed(ui: &mut egui::Ui) {
+fn fixed(ui: &mut egui::Ui, groups: &[(&str, Vec<(&str, &str)>)]) {
     let width = ui.available_width();
     // The keys' column as wide as the widest key needs, but never more than
-    // about half the card: a longer key wraps onto a second line.
+    // about half the card: a longer key wraps onto a second line. Measured
+    // over the whole list, so the column does not jump as words are typed.
     let widest = FIXED
         .iter()
         .flat_map(|(_, rows)| rows.iter())
         .map(|(key, _)| ui.painter().layout_no_wrap((*key).to_owned(), theme::font(11.0), theme::KEY).size().x)
         .fold(0.0f32, f32::max);
     let keys = (widest + 10.0).min(width * 0.46);
-    for (heading, rows) in FIXED {
+    for (heading, rows) in groups {
         theme::heading(ui, heading);
         for (key, what) in rows.iter() {
             let p = ui.painter();
@@ -288,6 +327,17 @@ mod tests {
             .filter(|key| !table.contains(key.as_str()))
             .collect();
         assert!(missing.is_empty(), "not in the README's Controls table: {missing:?}");
+    }
+
+    #[test]
+    fn the_find_box_finds_the_fixed_rows_too() {
+        let all: usize = FIXED.iter().map(|(_, rows)| rows.len()).sum();
+        let count = |find: &str| super::fixed_found(find).iter().map(|(_, rows)| rows.len()).sum::<usize>();
+        assert_eq!(count(""), all, "with nothing typed, every row");
+        let mask = super::fixed_found("MASK");
+        assert!(mask.iter().any(|(h, rows)| h.starts_with("Mask painting") && rows.len() >= 6), "{mask:?}");
+        assert_eq!(count("slider"), 2, "the two slider tricks");
+        assert_eq!(count("zzz"), 0);
     }
 
     #[test]

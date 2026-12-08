@@ -35,7 +35,7 @@ use crate::sculpt::{Brush, PointerSample};
 use crate::ssphere::view::Armature;
 use crate::timelapse::recorder::{Outcome, Recorder};
 use crate::timelapse::rig::{Rig, Shot, Subject};
-use crate::timelapse::{self, Phase, Schedule, activity};
+use crate::timelapse::{self, Phase, Schedule, activity, tool_use};
 use crate::turntable::{self, POINTER_REST_SECONDS, Progress};
 
 /// How long a loop that was cancelled waits for its writers before the app
@@ -60,6 +60,15 @@ pub(super) struct State {
     /// Where this run's recordings go instead of the user's Videos folder
     /// (the self-check keeps its own in the folder it was given).
     folder: Option<PathBuf>,
+    /// What the tools are showing, watched for the timelapse: a preview made,
+    /// reshaped or moved is a tool being used (timelapse/tool_use.rs).
+    tools: tool_use::Watch,
+    /// The working camera as of the last frame, to tell a preview the camera
+    /// moved from one the artist did.
+    camera_was: Option<(f32, f32, f32, Vec3)>,
+    /// The SSphere skin's number as of the last frame: it changes while the
+    /// spheres are being moved.
+    skin_was: Option<u64>,
 }
 
 /// A view to put the camera back to.
@@ -109,6 +118,16 @@ struct TimelapseRun {
     rig: Rig,
     schedule: Schedule,
     target: Target,
+    /// Seconds already in the video this run carries on (0 for a new one).
+    earlier: f32,
+    /// The video's: the card's, or the one carried on's own.
+    frame_rate: u32,
+    /// Another scene was put in place while this ran: the video is the
+    /// scene before's, and must not become the new scene's when it is done.
+    detached: bool,
+    /// The scene's video before a new one was started, to go back to if the
+    /// new one comes to nothing.
+    previous: Option<PathBuf>,
 }
 
 /// `--record-loop` and `--demo-timelapse`: recordings made without a person
@@ -258,6 +277,16 @@ fn report_leftovers(path: &Path, before: Option<&[String]>) {
     println!("loop check: nothing of the cancelled loop is left in {} ({left:?}) ... {ok}", folder.display());
 }
 
+/// A video's length for the card: "12.5 s" under a minute, "3:07" after.
+fn clock(seconds: f32) -> String {
+    let seconds = seconds.max(0.0);
+    if seconds < 60.0 {
+        return format!("{seconds:.1} s");
+    }
+    let whole = seconds.round() as u32;
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
 /// The scripted timelapse's strokes: brush, radius, from and to (pixels from
 /// the middle of a 900 px high view), and how long to rest afterwards, in
 /// frames. The long rests are longer than the idle grace, so the recording
@@ -284,7 +313,10 @@ impl Running {
         let demo = std::env::var("SCULPT_DEMO_CAMERA").unwrap_or_default();
         match demo.as_str() {
             "turntable" => self.doc.turntable.pinned = true,
-            "timelapse" => self.doc.timelapse.pinned = true,
+            "timelapse" => {
+                self.doc.timelapse.pinned = true;
+                self.doc.opts.tabs.scene = crate::ui::tabs::Scene::File;
+            }
             // What a loop looks like part of the way through recording.
             "recording" => {
                 self.doc.opts.clean_view = true;
@@ -410,6 +442,7 @@ impl Running {
         } else if self.input.drag == Drag::Gizmo {
             activity::edited();
         }
+        self.recording_tool_use();
 
         // The clean view's resting pointer.
         if self.doc.opts.clean_view {
@@ -427,6 +460,27 @@ impl Running {
         } else {
             self.recording.pointer_moved = None;
         }
+    }
+
+    /// A tool at work counts as editing, though the model only changes when
+    /// it is accepted: the preview it shows is the work (see
+    /// timelapse/tool_use.rs, which says what counts). The SSpheres are the
+    /// tool that is not one of the hosted ones; the skin they grow is what
+    /// shows, and its number changes as they are moved.
+    fn recording_tool_use(&mut self) {
+        let c = &self.doc.camera;
+        let camera = (c.yaw, c.pitch, c.distance, c.pivot);
+        let moving = matches!(self.input.drag, Drag::Orbit | Drag::Pan | Drag::Zoom);
+        let moved = moving || self.recording.camera_was.is_some_and(|was| was != camera);
+        self.recording.camera_was = Some(camera);
+        if let Some(change) = self.recording.tools.step(self.doc.tools.draw.previews(), moved) {
+            activity::tool_used(change.at);
+        }
+        let skin = if self.spheres_active() { self.doc.spheres.skin().map(|(_, generation)| generation) } else { None };
+        if skin.is_some() && skin != self.recording.skin_was {
+            activity::edited();
+        }
+        self.recording.skin_was = skin;
     }
 
     /// Just before the window's frame is drawn: in the clean view the
@@ -471,11 +525,18 @@ impl Running {
         }
         if let Some(request) = self.doc.timelapse.request.take() {
             match request {
-                timelapse::Request::Start => self.start_timelapse(None),
+                timelapse::Request::Start => self.start_timelapse(None, false),
+                timelapse::Request::Continue => self.start_timelapse(None, true),
                 timelapse::Request::Stop => self.stop_timelapse(),
                 // The last video's own folder, when there is one.
                 timelapse::Request::OpenFolder => self.open_recordings(self.doc.timelapse.last_output.clone()),
             }
+        }
+        // A model saved mid-recording carries on once the last scene's
+        // recording, if there was one, is done.
+        if self.doc.timelapse.resume && self.recording.timelapse.is_none() {
+            self.doc.timelapse.resume = false;
+            self.start_timelapse(None, true);
         }
     }
 
@@ -572,6 +633,11 @@ impl Running {
         globals.symmetry[..3].fill(0.0);
 
         self.show_skin_only(&view);
+        // A timelapse films the tool at work: its previews are the model so
+        // far, drawn for this camera (the window's frame sends its own again).
+        if self.renderer.picture_previews {
+            self.renderer.previews.show(&self.gpu, &view, self.doc.tools.draw.previews());
+        }
         self.renderer.overlays = false;
         self.renderer.picture = true;
         self.renderer.transparent = transparent;
@@ -770,13 +836,22 @@ impl Running {
 
     // ---- timelapse ---------------------------------------------------------
 
-    /// Starts recording. `script` names the file for a run from the command line.
-    fn start_timelapse(&mut self, script: Option<PathBuf>) {
+    /// Starts recording. `script` names the file for a run from the command
+    /// line. `carry_on` adds onto the model's own video (`Timelapse::video`)
+    /// at that video's size and frame rate; with no video there to add onto,
+    /// a new one is started instead.
+    fn start_timelapse(&mut self, script: Option<PathBuf>, carry_on: bool) {
         if self.recording.timelapse.is_some() {
             return;
         }
         let options = self.doc.timelapse.options;
-        let size = capture::even_size(options.width.max(320), options.height.max(240));
+        let previous = self.doc.timelapse.video.clone();
+        // Read again now: the video may have been moved or deleted since.
+        let onto = previous.clone().filter(|_| carry_on).and_then(|path| Some((timelapse::VideoInfo::read(&path)?, path)));
+        let (size, frame_rate) = match &onto {
+            Some((info, _)) => (info.size, info.frame_rate),
+            None => (capture::even_size(options.width.max(320), options.height.max(240)), options.frame_rate),
+        };
         let fail = |app: &mut Running, why: String| {
             app.doc.timelapse.status = format!("Could not start recording. {why}");
             app.doc.timelapse.status_ok = false;
@@ -784,23 +859,82 @@ impl Running {
         if !self.fits(size) {
             return fail(self, format!("This graphics card cannot draw a {} x {} picture.", size.0, size.1));
         }
-        let path = script.unwrap_or_else(|| {
-            capture::unused(self.recordings_folder().join(crate::io::export_file_name("Timelapse", "mp4")))
-        });
-        let recorder = match Recorder::start(&self.gpu, path, size, options.frame_rate) {
+        let (path, onto_path) = match &onto {
+            // The new part is written beside the video and joined onto it at Stop.
+            Some((_, video)) => {
+                let stem = video.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                (capture::unused(video.with_file_name(format!("{stem} (adding).mp4"))), Some(video.clone()))
+            }
+            None => (
+                script.unwrap_or_else(|| {
+                    capture::unused(self.recordings_folder().join(crate::io::export_file_name("Timelapse", "mp4")))
+                }),
+                None,
+            ),
+        };
+        let video = onto_path.clone().unwrap_or_else(|| path.clone());
+        let recorder = match Recorder::start(&self.gpu, path, size, frame_rate, onto_path) {
             Ok(recorder) => recorder,
             Err(e) => return fail(self, e),
         };
+        let earlier = onto.as_ref().map_or(0.0, |(info, _)| info.seconds);
         self.recording.timelapse = Some(TimelapseRun {
             recorder,
             rig: Rig::default(),
             schedule: Schedule::default(),
             target: Target::new(&self.gpu, size),
+            earlier,
+            frame_rate,
+            detached: false,
+            previous,
         });
         let t = &mut self.doc.timelapse;
         t.phase = Phase::Recording;
-        t.status = "Recording. Sculpt, and the video follows.".into();
+        t.status = match &onto {
+            Some(_) => format!("Carrying on this model's timelapse ({}). Sculpt, and the video follows.", clock(earlier)),
+            None if carry_on && t.video.is_some() => {
+                "This model's timelapse video is gone, so a new one is being recorded.".into()
+            }
+            None => "Recording. Sculpt, and the video follows.".into(),
+        };
         t.status_ok = true;
+        // Kept in the model's file from now on, so a save made mid-recording
+        // carries it on when the model is opened again.
+        t.video = Some(video);
+        t.video_info = None;
+        self.redraw = true;
+    }
+
+    /// What a `.sclp` keeps of the timelapse: the model's video, and whether
+    /// it is being recorded.
+    pub(super) fn keep_timelapse(&self, details: &mut crate::io::Details) {
+        let t = &self.doc.timelapse;
+        let Some(video) = t.video.clone() else { return };
+        let recording = self.recording.timelapse.as_ref().is_some_and(|run| !run.detached && !run.recorder.stopping());
+        details.set(crate::io::slot::TIMELAPSE, &timelapse::Saved { video: Some(video), recording });
+    }
+
+    /// Another scene is in place: its own timelapse, if its file kept one,
+    /// becomes the one Continue carries on, and if it was being recorded when
+    /// it was saved it carries on straight away. A recording still going is
+    /// the scene before's, and is finished now.
+    pub(super) fn restore_timelapse(&mut self, details: &crate::io::Details) {
+        if let Some(run) = &mut self.recording.timelapse {
+            run.detached = true;
+            let going = !run.recorder.stopping();
+            if going {
+                self.stop_timelapse();
+            }
+        }
+        let saved = details.get::<timelapse::Saved>(crate::io::slot::TIMELAPSE).unwrap_or_default();
+        let t = &mut self.doc.timelapse;
+        t.video_info = saved.video.as_deref().and_then(timelapse::VideoInfo::read);
+        // Only whether it is there: the same model opened again while its
+        // video is still being recorded finds it unfinished, and it is read
+        // again once that recording is done (`start_timelapse`).
+        let there = saved.video.as_deref().is_some_and(Path::is_file);
+        t.resume = saved.recording && there && timelapse::mp4::SUPPORTED;
+        t.video = saved.video;
         self.redraw = true;
     }
 
@@ -824,7 +958,7 @@ impl Running {
         }
         if run.recorder.stopping() {
             match run.recorder.finished() {
-                Some(outcome) => self.timelapse_concluded(outcome),
+                Some(outcome) => self.timelapse_concluded(outcome, run.detached, run.previous.take()),
                 None => {
                     // Still writing: keep the frames coming so this is asked again.
                     self.redraw = true;
@@ -845,29 +979,41 @@ impl Running {
             // at a time (see timelapse/rig.rs).
             let scene = &self.doc.scene;
             let subject = signal.point.and_then(|(id, _)| scene.get(id)).unwrap_or(scene.active());
-            let bounds = scene.bounds_of(subject, &self.doc.mesh);
+            let mut bounds = scene.bounds_of(subject, &self.doc.mesh);
+            // A tool's work that is not in the scene yet (the first hand, a
+            // lathe turned from nothing) is what the shot is of.
+            if let Some(shown) = self.recording.tools.bounds() {
+                bounds = if bounds.is_empty() { shown } else { crate::mesh::bvh::Aabb::union(bounds, shown) };
+            }
             let size = run.target.size;
             let shot = run.rig.step(
                 &options,
                 &Subject {
                     artist: self.artist_shot(),
-                    edit_point: signal.point.and_then(|(id, p)| Some(scene.get(id)?.matrix().transform_point3(p))),
+                    edit_point: signal
+                        .world
+                        .or_else(|| signal.point.and_then(|(id, p)| Some(scene.get(id)?.matrix().transform_point3(p)))),
                     bounds: (!bounds.is_empty()).then_some(bounds),
                     fov_y: self.doc.camera.fov_y,
                     aspect: size.0 as f32 / size.1 as f32,
                 },
             );
             let camera = self.camera_at(shot, self.doc.camera.fov_y);
+            self.renderer.picture_previews = true;
             self.draw_capture(&mut run.target, camera, 1, false, 1, Duration::MAX);
+            self.renderer.picture_previews = false;
             run.recorder.capture(&self.gpu, &run.target.texture);
         }
 
         let frames = run.recorder.frames_taken();
-        let seconds = frames as f32 / options.frame_rate.max(1) as f32;
-        let status = if editing {
-            format!("Recording   {seconds:.1} s of video ({frames} frames)")
-        } else {
-            format!("Paused while you are not sculpting   {seconds:.1} s of video so far")
+        let seconds = frames as f32 / run.frame_rate.max(1) as f32;
+        let status = match (editing, run.earlier > 0.0) {
+            (true, false) => format!("Recording   {seconds:.1} s of video ({frames} frames)"),
+            (true, true) => format!("Recording   {} of video ({seconds:.1} s new)", clock(run.earlier + seconds)),
+            (false, false) => format!("Paused while you are not sculpting   {seconds:.1} s of video so far"),
+            (false, true) => {
+                format!("Paused while you are not sculpting   {} of video so far", clock(run.earlier + seconds))
+            }
         };
         // While the model is changing every frame counts; after that, frames
         // are only needed until the last copies are back, and for the card
@@ -880,20 +1026,48 @@ impl Running {
         self.recording.timelapse = Some(run);
     }
 
-    fn timelapse_concluded(&mut self, outcome: Outcome) {
+    /// A recording is written out. `detached`: the scene it was of is no
+    /// longer the one open, so its video is not this scene's. `previous` is
+    /// the scene's video from before a new one was started.
+    fn timelapse_concluded(&mut self, outcome: Outcome, detached: bool, previous: Option<PathBuf>) {
         let t = &mut self.doc.timelapse;
         t.phase = Phase::Idle;
-        match &outcome.error {
-            None => {
-                let name = outcome.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                t.status = format!("Saved {name} ({:.1} s)", outcome.seconds);
-                t.status_ok = true;
-                t.last_output = Some(outcome.path.clone());
-            }
-            Some(e) => {
+        let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let earlier = if detached { " (the timelapse of the model you had open before)" } else { "" };
+        match (&outcome.error, &outcome.onto, &outcome.not_added) {
+            (Some(e), _, _) => {
                 t.status = e.clone();
                 t.status_ok = false;
             }
+            (None, Some(onto), None) if outcome.frames == 0 => {
+                t.status = format!("Nothing was added to {}: no sculpting happened while recording.", name(onto));
+                t.status_ok = true;
+            }
+            (None, Some(_), None) => {
+                t.status = format!("Added to {}, now {} long{earlier}", name(&outcome.path), clock(outcome.seconds));
+                t.status_ok = true;
+                t.last_output = Some(outcome.path.clone());
+            }
+            (None, Some(onto), Some(why)) => {
+                t.status = format!("{why} The new part was saved as {} instead of being added to {}.", name(&outcome.path), name(onto));
+                t.status_ok = false;
+                t.last_output = Some(outcome.path.clone());
+            }
+            (None, None, _) => {
+                t.status = format!("Saved {} ({:.1} s){earlier}", name(&outcome.path), outcome.seconds);
+                t.status_ok = true;
+                t.last_output = Some(outcome.path.clone());
+            }
+        }
+        if !detached {
+            // The scene's video is where the frames went; a new video that
+            // came to nothing gives back the one the scene had before.
+            if outcome.path.is_file() {
+                t.video = Some(outcome.path.clone());
+            } else if outcome.onto.is_none() {
+                t.video = previous;
+            }
+            t.video_info = t.video.as_deref().and_then(timelapse::VideoInfo::read);
         }
         if outcome.dropped > 0 {
             log::warn!("timelapse: {} frames were dropped because the encoder fell behind", outcome.dropped);
@@ -951,7 +1125,15 @@ impl Running {
                 // Small and in real time, so a few strokes make a few seconds.
                 let options = &mut self.doc.timelapse.options;
                 (options.width, options.height, options.speed) = (640, 360, 1.0);
-                self.start_timelapse(Some(path));
+                // SCULPT_DEMO_CAMERA=continue carries on the video at `path`
+                // instead, to check that a second session joins onto a first.
+                let carry_on = std::env::var("SCULPT_DEMO_CAMERA").is_ok_and(|v| v == "continue");
+                if carry_on {
+                    self.doc.timelapse.video = Some(path.clone());
+                }
+                self.start_timelapse(Some(path), carry_on);
+                // `SCULPT_DEMO_CAMERA=tool`: a tool in the hand, not the brush.
+                self.script_tool_up();
             }
             Some(Script::Timelapse { frame, since: Some(since), .. }) => {
                 let at = *frame;
@@ -993,6 +1175,21 @@ impl Running {
                 if index == 1 && step == SCRIPT_STROKE_FRAMES + 40 {
                     self.doc.camera.orbit(Vec2::new(-140.0, 30.0), None);
                 }
+                // `SCULPT_DEMO_CAMERA=reopen`: the scene is saved beside the
+                // video with the recording running, and opened again. The
+                // last two strokes must land in the same video, added onto
+                // the end of the first two.
+                let reopen = std::env::var("SCULPT_DEMO_CAMERA").is_ok_and(|v| v == "reopen");
+                if reopen && index == 1 && step == SCRIPT_STROKE_FRAMES + 60 {
+                    if let Some(Script::Timelapse { path, .. }) = &self.recording.script {
+                        let file = path.with_extension("sclp");
+                        let saved = self.save_scene(&file);
+                        println!("timelapse: saved {} mid-recording: {saved:?}", file.display());
+                        self.open_as(file, crate::doc::OpenHow::Replace);
+                        let t = &self.doc.timelapse;
+                        println!("timelapse: opened it again; carries on {:?}, straight away {}", t.video, t.resume);
+                    }
+                }
                 // `SCULPT_DEMO_CAMERA=exit`: the File card's Exit is pressed
                 // in that rest, with the recording still running, and its
                 // question answered Exit Without Saving. The video must come
@@ -1005,6 +1202,9 @@ impl Running {
                     self.act(Action::Quit { save: false });
                     println!("timelapse: Exit Without Saving; the app may close: {}", self.quitting());
                 }
+                return;
+            }
+            if self.script_tool_drag(step, SCRIPT_STROKE_FRAMES, from, to) {
                 return;
             }
             let k = self.view.size.y / 900.0;
@@ -1047,7 +1247,9 @@ impl Running {
         }
         let done = match &self.recording.script {
             Some(Script::Loop { started, .. }) => *started && self.recording.looping.is_none(),
-            Some(Script::Timelapse { since, .. }) => since.is_some() && self.recording.timelapse.is_none(),
+            Some(Script::Timelapse { since, .. }) => {
+                since.is_some() && self.recording.timelapse.is_none() && !self.doc.timelapse.resume
+            }
             Some(Script::Check(_)) => return self.check_step(event_loop),
             None => false,
         };

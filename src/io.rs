@@ -905,6 +905,9 @@ pub mod slot {
     /// number of its image among the file's `PICT` blocks, and its placement
     /// (src/references.rs).
     pub const REFERENCES: &str = "references";
+    /// `timelapse::Saved`: the model's timelapse video, and whether it was
+    /// being recorded, so opening the model carries it on.
+    pub const TIMELAPSE: &str = "timelapse";
 
     // Per object, under its row of the object list. `SYMMETRY` is written and
     // read by `scene/symmetry.rs` and `MIRROR_COPIES` by `scene/mirror.rs`.

@@ -823,6 +823,16 @@ pub struct Prefs {
     /// command changed, by its id, the keys it has now (none for no key). The
     /// rest are as the app ships them (keymap.rs).
     pub shortcuts: BTreeMap<String, Vec<String>>,
+    /// Gizmo snapping (from 2026-12-01; a file from before has it off, with
+    /// steps of 1 mm, 15 degrees and 10 %).
+    pub snap: bool,
+    /// The move step in world units, the turn step in degrees, the size step
+    /// as a fraction.
+    pub snap_move: f32,
+    pub snap_turn: f32,
+    pub snap_size: f32,
+    /// Move pairs together (from 2026-12-05; a file from before has it on).
+    pub pair_move: bool,
 }
 
 impl Default for Prefs {
@@ -859,6 +869,11 @@ impl Default for Prefs {
             recent_brushes: Vec::new(),
             lens: opts.lens,
             shortcuts: BTreeMap::new(),
+            snap: opts.snap.on,
+            snap_move: opts.snap.step,
+            snap_turn: opts.snap.angle.to_degrees(),
+            snap_size: opts.snap.size,
+            pair_move: opts.pair_move,
         }
     }
 }
@@ -940,6 +955,11 @@ impl Prefs {
     pub fn starting_detail(&self) -> f32 {
         // The Starting Detail slider's own ends: 10^4 to 10^6.6 triangles.
         fit(self.starting_detail, 1.0e4, 10f32.powf(6.6), crate::doc::Options::default().new_shape_tris)
+    }
+
+    /// Gizmo snapping, its steps brought into range.
+    pub fn snap(&self) -> crate::gizmo::Snap {
+        crate::gizmo::Snap { on: self.snap, step: self.snap_move, angle: self.snap_turn.to_radians(), size: self.snap_size }.sanitized()
     }
 
     pub fn dynamic_topology_detail(&self) -> f32 {

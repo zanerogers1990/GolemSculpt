@@ -45,17 +45,34 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             theme::hint(ui, "Recording a timelapse needs Windows.");
             return;
         }
-        let (label, style) = match t.phase {
-            Phase::Idle => ("Start Timelapse", ButtonStyle { active: Some(ACCENT()), ..Default::default() }),
-            Phase::Recording => ("Stop Timelapse", ButtonStyle { active: Some(theme::SUB), ..Default::default() }),
-            Phase::Saving => ("Saving...", ButtonStyle::default()),
-        };
-        ui.add_enabled_ui(t.phase != Phase::Saving, |ui| {
-            let record = theme::button(ui, ui.available_width(), label, style);
-            if tip(record, "Records a sped-up video of your sculpting that follows your viewing angle and the part you are working on. Only the time the model is actually changing is kept: idling, and undo and redo, are left out. Stop saves it as an MP4.").clicked() {
-                t.request = Some(if t.phase == Phase::Recording { Request::Stop } else { Request::Start });
+        // This model already has a video: carrying it on comes first.
+        let own = (t.phase == Phase::Idle).then_some(t.video_info.as_ref()).flatten();
+        if let (Some(info), Some(video)) = (own, &t.video) {
+            let name = video.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let length = info.seconds.round() as u32;
+            theme::line(ui, &format!("This model's timelapse: {name}  ({}:{:02})", length / 60, length % 60), theme::HINT());
+            let accent = ButtonStyle { active: Some(ACCENT()), ..Default::default() };
+            let carry_on = theme::button(ui, ui.available_width(), "Continue Timelapse", accent);
+            if tip(carry_on, "Carries on this model's timelapse: what you sculpt now is added onto the end of the same video, at its own size and frame rate. The model's file remembers its video, so this works after closing and opening the model again. A model saved while recording carries on by itself when it is opened.").clicked() {
+                t.request = Some(Request::Continue);
             }
-        });
+            let fresh = theme::button(ui, ui.available_width(), "Start New Timelapse", ButtonStyle::default());
+            if tip(fresh, "Starts a separate video. The old one is kept, but this model carries on the new one from now on.").clicked() {
+                t.request = Some(Request::Start);
+            }
+        } else {
+            let (label, style) = match t.phase {
+                Phase::Idle => ("Start Timelapse", ButtonStyle { active: Some(ACCENT()), ..Default::default() }),
+                Phase::Recording => ("Stop Timelapse", ButtonStyle { active: Some(theme::SUB), ..Default::default() }),
+                Phase::Saving => ("Saving...", ButtonStyle::default()),
+            };
+            ui.add_enabled_ui(t.phase != Phase::Saving, |ui| {
+                let record = theme::button(ui, ui.available_width(), label, style);
+                if tip(record, "Records a sped-up video of your sculpting that follows your viewing angle and the part you are working on. Only the time the model is actually changing is kept: idling, and undo and redo, are left out. Stop saves it as an MP4.").clicked() {
+                    t.request = Some(if t.phase == Phase::Recording { Request::Stop } else { Request::Start });
+                }
+            });
+        }
         if !t.status.is_empty() {
             let color = match (t.phase, t.status_ok) {
                 (Phase::Idle, true) => theme::OK,

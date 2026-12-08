@@ -244,7 +244,8 @@ mod platform {
                 unsafe { FreeLibrary(module) };
                 return None;
             }
-            let device = WTI_DEVICES + lc.device;
+            // Wrapping: a driver that fills the context with nonsense must not panic a debug build.
+            let device = WTI_DEVICES.wrapping_add(lc.device);
             let mut axis = Axis::default();
             // SAFETY: `axis` is the AXIS the call writes.
             let got = unsafe { (api.info)(device, DVC_NPRESSURE, ptr::addr_of_mut!(axis).cast()) };

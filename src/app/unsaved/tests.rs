@@ -157,20 +157,19 @@ fn the_hide_keys_make_the_scene_unsaved() {
 #[test]
 fn local_view_is_unsaved_while_it_is_on_since_a_save_would_write_what_it_hides() {
     let mut desk = Desk::new();
-    let mut camera = Camera::default();
     desk.check("Local View", |desk| {
-        toggle_local_view(&mut desk.scene, &desk.mesh, &mut camera, 1.6);
+        toggle_local_view(&mut desk.scene);
         assert!(desk.scene.in_local_view());
         assert_eq!(desk.scene.objects.iter().filter(|o| o.visible).count(), 1);
     });
     desk.check("leaving Local View", |desk| {
-        toggle_local_view(&mut desk.scene, &desk.mesh, &mut camera, 1.6);
+        toggle_local_view(&mut desk.scene);
         assert_eq!(desk.scene.objects.iter().filter(|o| o.visible).count(), 3);
     });
     // In and out between two saves: nothing changed.
-    toggle_local_view(&mut desk.scene, &desk.mesh, &mut camera, 1.6);
+    toggle_local_view(&mut desk.scene);
     assert!(desk.unsaved());
-    toggle_local_view(&mut desk.scene, &desk.mesh, &mut camera, 1.6);
+    toggle_local_view(&mut desk.scene);
     assert!(!desk.unsaved());
 }
 

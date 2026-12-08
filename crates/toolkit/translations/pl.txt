@@ -1504,8 +1504,8 @@ pl: Znów widoczne: {what}. To, co Local View odłożył na bok, wróci po jego 
 en: Local View: only {0} shown. Press / again to bring the rest back.
 pl: Local View: widoczne tylko {0}. Naciśnij / ponownie, aby przywrócić resztę.
 
-en: Local View off: what it hid is back, and so is the view.
-pl: Local View wyłączony: to, co ukrył, wróciło, tak samo jak widok.
+en: Local View off: what it hid is back.
+pl: Local View wyłączony: to, co ukrył, wróciło.
 
 en: Local View needs a selected object that is shown.
 pl: Local View wymaga zaznaczonego, widocznego obiektu.

@@ -195,6 +195,121 @@ fn a_pull_on_a_single_ball_is_what_it_was() {
     }
 }
 
+/// The held set read off the flags (`hook::read_off`) is the set sorted, to
+/// the vertex, and leaves the flags clear; told the wrong count, it touches
+/// nothing.
+#[test]
+fn reading_the_held_set_off_the_flags_is_sorting_it() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let words: Vec<AtomicU64> = (0..5000).map(|_| AtomicU64::new(0)).collect();
+    // A scatter of vertices, found in no order, some sharing words, one at
+    // either end of a run of words a task takes.
+    let mut held: Vec<u32> = (0..40_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 300_000 + 1000).collect();
+    held.extend([64 * 1024 - 1, 64 * 1024, 64 * 4999 + 63]);
+    held.sort_unstable();
+    held.dedup();
+    let mut found = held.clone();
+    found.reverse();
+    found.swap(3, 900);
+    for &v in &found {
+        words[v as usize >> 6].fetch_or(1 << (v & 63), Ordering::Relaxed);
+    }
+    let lo = held[0] as usize >> 6;
+    assert!(!super::hook::read_off(&words[lo..], lo, &mut found[1..]), "one short");
+    assert!(words.iter().any(|w| w.load(Ordering::Relaxed) != 0), "the flags were touched");
+    assert!(super::hook::read_off(&words[lo..], lo, &mut found));
+    assert_eq!(found, held);
+    assert!(words.iter().all(|w| w.load(Ordering::Relaxed) == 0), "flags left set");
+}
+
+/// A flick: the pen jumps far from the tip in one sample, which Snake Hook
+/// pulls the tip after in many steps. A frame that can afford only some of
+/// them lays those and leaves the rest to the frames after, as the pen rests
+/// and at the release; the pull ends exactly where one laid all at once does,
+/// alone and under the mirror, with Auto Smooth off (as it starts) and on.
+#[test]
+fn a_flick_the_frame_cannot_afford_ends_where_an_unhurried_one_does() {
+    for mirror in [false, true] {
+        for auto_smooth in [0.0, 0.1] {
+            let run = |pace: Pace| {
+                let mut mesh = sphere(60_000);
+                let view = view_of(&mesh);
+                let mut sculptor = hook(mirror);
+                sculptor.settings.current_mut().auto_smooth = auto_smooth;
+                sculptor.pace = pace;
+                let from = Vec3::new(0.12, 0.0, (0.25f32 - 0.12 * 0.12).sqrt());
+                let a = view.project(from).unwrap();
+                let b = view.project(from + Vec3::new(0.3, 0.12, 0.0)).unwrap();
+                // A short way, the flick, then the pen held still there.
+                let mut path: Vec<Vec2> = (0..6).map(|i| a + Vec2::new(3.0 * i as f32, 0.0)).collect();
+                path.extend([b; 4]);
+                let sample = |i: usize| PointerSample { pos: path[i], pressure: Some(1.0), time: 50.0 + i as f64 / 120.0 };
+                assert!(sculptor.begin(&mut mesh, &view, sample(0), false, false));
+                let mut behind = 0;
+                for i in 1..path.len() {
+                    sculptor.sample(&mut mesh, &view, sample(i));
+                    sculptor.frame(&mut mesh, &view, 1.0 / 60.0);
+                    let _ = mesh.take_dirty();
+                    behind += usize::from(sculptor.lag().is_some_and(|lag| lag.behind));
+                }
+                sculptor.end(&mut mesh, &view);
+                let _ = mesh.take_dirty();
+                (mesh.positions, sculptor.dabs_applied, behind)
+            };
+            let (at_once, dabs, _) = run(Pace::Unpaced);
+            assert!(dabs > 20, "the flick should be many steps, or the test proves nothing ({dabs})");
+            let moved = at_once.iter().zip(&sphere(60_000).positions).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+            assert!(moved > RADIUS, "the pull moved only {moved}");
+            for pace in [Pace::Dabs(1), Pace::Dabs(4), Pace::Time(std::time::Duration::ZERO)] {
+                let (late, late_dabs, behind) = run(pace);
+                let differ = at_once.iter().zip(&late).filter(|(a, b)| a != b).count();
+                println!("mirror {mirror}, auto smooth {auto_smooth}, {pace:?}: {late_dabs} steps, behind {behind} frames, {differ} differ");
+                assert!(behind > 0, "{pace:?}: the flick was laid in the frame it came in");
+                assert_eq!(late_dabs, dabs, "{pace:?}: a different number of steps");
+                assert_eq!(differ, 0, "mirror {mirror}, auto smooth {auto_smooth}, {pace:?}: the pull came out differently");
+            }
+        }
+    }
+}
+
+/// A pull more than a second behind the pen (a slow pull of many short
+/// samples on a model too heavy to keep up) is laid in fewer, longer steps,
+/// as the dabs of a brush that lays them are spaced wider, instead of a step
+/// for every sample however short: the release does not freeze. The tip
+/// still ends where the pen did, and the pull is much the size of the one
+/// that kept up.
+#[test]
+fn a_pull_far_behind_catches_up_in_longer_steps() {
+    let run = |pace: Pace| {
+        let mut mesh = sphere(60_000);
+        let view = view_of(&mesh);
+        let mut sculptor = hook(false);
+        sculptor.pace = pace;
+        let from = Vec3::new(0.0, 0.0, 0.5);
+        let a = view.project(from).unwrap();
+        let b = view.project(from + Vec3::new(0.25, 0.05, 0.0)).unwrap();
+        // Three hundred samples, each a small part of a step.
+        let path: Vec<Vec2> = (0..=300).map(|i| a.lerp(b, i as f32 / 300.0)).collect();
+        let sample = |i: usize| PointerSample { pos: path[i], pressure: Some(1.0), time: 50.0 + i as f64 / 240.0 };
+        assert!(sculptor.begin(&mut mesh, &view, sample(0), false, false));
+        // All before the first frame: as far behind as a stroke can get.
+        (1..path.len()).for_each(|i| sculptor.sample(&mut mesh, &view, sample(i)));
+        let widen = sculptor.lag().map_or(1.0, |lag| lag.widen);
+        sculptor.end(&mut mesh, &view);
+        let fresh = sphere(60_000);
+        let moved = mesh.positions.iter().zip(&fresh.positions).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+        (sculptor.dabs_applied, sculptor.last_hit.unwrap(), moved, widen)
+    };
+    let (dabs, tip, moved, _) = run(Pace::Unpaced);
+    let (late_dabs, late_tip, late_moved, widen) = run(Pace::Dabs(1));
+    println!("kept up: {dabs} steps, moved {moved:.3}; far behind: {late_dabs} steps (widened {widen:.1}), moved {late_moved:.3}");
+    assert_eq!(dabs, 300, "a step a sample, as the pull goes");
+    assert!(widen > 1.5, "300 steps waiting at 60 a second should be laid wider: {widen}");
+    assert!(late_dabs * 3 < dabs, "{late_dabs} steps against {dabs}");
+    assert!(late_tip.distance(tip) < 1e-4, "the tip ended at {late_tip}, not where the pen did ({tip})");
+    assert!(moved > RADIUS && (late_moved - moved).abs() < 0.25 * moved, "moved {late_moved} against {moved}");
+}
+
 /// What the hold costs: `--bench`'s Snake Hook strokes, each timed with the
 /// hold and with everything in the ring taken (as before it), in turn, the
 /// fastest of several runs of each, in one process so that the two meet the

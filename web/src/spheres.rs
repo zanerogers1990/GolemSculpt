@@ -448,6 +448,8 @@ impl GolemApp {
                     let points: Vec<Pos2> = points.iter().map(to_pt).collect();
                     painter.add(egui::Shape::convex_polygon(points, rgba(color), Line::NONE));
                 }
+                // Only the desktop's drag readout; a frame never makes one.
+                gizmo::Shape::Text { .. } => {}
             }
         }
     }

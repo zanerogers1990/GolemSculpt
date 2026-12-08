@@ -47,14 +47,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc, actions: &mut Vec<Action>) {
         space_row(ui, &mut symmetry.space, tips);
         theme::heading(ui, "Mirror strokes across");
         ui.horizontal(|ui| {
-            let w = theme::row_width(ui, 3, 6.0);
-            for (a, name) in ["X", "Y", "Z"].into_iter().enumerate() {
-                ui.allocate_ui(vec2(w, 22.0), |ui| {
-                    let r = theme::checkbox(ui, &mut symmetry.mirror[a], name, theme::AXIS[a]);
-                    let help = ["Mirror left and right (X key).", "Mirror top and bottom.", "Mirror front and back."];
-                    tip(r, tips, help[a]);
-                });
-            }
+            mirror_buttons(ui, &mut symmetry.mirror, &doc.opts.keys, tips);
         });
         radial(ui, &mut symmetry.radial, symmetry.space, tips, down_the_view);
         let guides = theme::checkbox(ui, &mut doc.opts.symmetry_guides, "Show Symmetry Guides", ACCENT());
@@ -64,6 +57,53 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc, actions: &mut Vec<Action>) {
     if symmetry != before {
         doc.scene.set_symmetry(doc.scene.active_id(), symmetry);
     }
+}
+
+/// What each mirror switch's tip says, X, Y and Z.
+const MIRROR_TIPS: [&str; 3] = [
+    "Mirrors every stroke left and right, across the X plane. It is the selected object's own: each object keeps its own mirror.",
+    "Mirrors every stroke top and bottom, across the Y plane. It is the selected object's own: each object keeps its own mirror.",
+    "Mirrors every stroke front and back, across the Z plane. It is the selected object's own: each object keeps its own mirror.",
+];
+
+/// Mirror X, Y and Z as three switches the height of any button, lit in
+/// their axis's colour while on, filling what is left of the row. The
+/// Symmetry card and the Brush tab's plate both draw these, so there is one
+/// look for it and the two always show the same thing. Each carries its
+/// key, where it has one. Gives back the three buttons' responses.
+pub fn mirror_buttons(ui: &mut egui::Ui, mirror: &mut [bool; 3], keys: &crate::keymap::Keymap, tips: bool) -> [egui::Response; 3] {
+    let w = theme::row_width(ui, 3, ui.spacing().item_spacing.x);
+    let ids = ["mirror_x", "mirror_y", "mirror_z"];
+    std::array::from_fn(|a| {
+        let badge = keys.badge(ids[a]);
+        let style = ButtonStyle { active: mirror[a].then_some(theme::AXIS[a]), badge: &badge, ..Default::default() };
+        let response = tip(theme::button(ui, w, ["X", "Y", "Z"][a], style), tips, MIRROR_TIPS[a]);
+        if response.clicked() {
+            mirror[a] = !mirror[a];
+        }
+        response
+    })
+}
+
+/// "Mirror" and the three switches, for the Brush tab's plate: they change
+/// the selected object's own mirror, as the Symmetry card does, so mirroring
+/// can be switched without leaving the brushes. Gives back the switches'
+/// responses.
+pub fn mirror_row(ui: &mut egui::Ui, scene: &mut crate::scene::Scene, keys: &crate::keymap::Keymap, tips: bool) -> [egui::Response; 3] {
+    let before = scene.active_symmetry();
+    let mut symmetry = before;
+    let buttons = ui
+        .horizontal(|ui| {
+            let label = ui.painter().layout_no_wrap("Mirror".to_owned(), theme::font(12.0), theme::TEXT());
+            let (rect, _) = ui.allocate_exact_size(vec2(label.size().x + 4.0, ButtonStyle::default().height), egui::Sense::hover());
+            ui.painter().galley(egui::pos2(rect.left(), rect.center().y - label.size().y * 0.5), label, theme::TEXT());
+            mirror_buttons(ui, &mut symmetry.mirror, keys, tips)
+        })
+        .inner;
+    if symmetry != before {
+        scene.set_symmetry(scene.active_id(), symmetry);
+    }
+    buttons
 }
 
 /// Local or World: where the planes and the radial axis sit (Nomad's names).
@@ -350,6 +390,61 @@ mod tests {
         assert_eq!(tolerance_text(ops::MAX_TOLERANCE_SCALE), "8x");
         assert_eq!(tolerance_text(2.828_427), "2.83x");
         assert_eq!(tolerance_text(0.5), "0.5x");
+    }
+
+    /// One frame of the Brush tab's mirror row over `scene`, with `events`;
+    /// gives back where its three switches were.
+    fn mirror_frame(ctx: &egui::Context, scene: &mut crate::scene::Scene, events: Vec<egui::Event>) -> [egui::Rect; 3] {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1600.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut rects = [egui::Rect::NOTHING; 3];
+        ctx.run_ui(input, |root| {
+            egui::Area::new(egui::Id::new("plate")).fixed_pos(egui::pos2(10.0, 10.0)).show(root.ctx(), |ui| {
+                ui.set_width(250.0);
+                let buttons = mirror_row(ui, scene, &crate::keymap::Keymap::default(), false);
+                rects = buttons.map(|b| b.rect);
+            });
+        })
+        .drop_without_applying_deltas();
+        rects
+    }
+
+    fn click(ctx: &egui::Context, scene: &mut crate::scene::Scene, at: egui::Pos2) {
+        let press = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        mirror_frame(ctx, scene, vec![egui::Event::PointerMoved(at)]);
+        mirror_frame(ctx, scene, vec![press(true)]);
+        mirror_frame(ctx, scene, vec![press(false)]);
+    }
+
+    /// The Brush tab's switches change the selected object's own mirror,
+    /// the one the Symmetry card shows and sets (`Scene::active_symmetry`).
+    #[test]
+    fn the_brush_tab_switches_change_the_selected_objects_mirror() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut scene = crate::scene::Scene::new("Ball");
+        let rects = mirror_frame(&ctx, &mut scene, Vec::new());
+        assert!(rects.iter().all(|r| r.height() >= 28.0), "full button height: {rects:?}");
+        assert!(rects[0].right() <= rects[1].left() && rects[2].right() <= 260.5, "side by side, inside the plate: {rects:?}");
+
+        click(&ctx, &mut scene, rects[1].center());
+        assert_eq!(scene.active_symmetry().mirror, [false, true, false], "Y on");
+        click(&ctx, &mut scene, rects[0].center());
+        assert_eq!(scene.active_symmetry().mirror, [true, true, false], "X on too");
+        click(&ctx, &mut scene, rects[1].center());
+        assert_eq!(scene.active_symmetry().mirror, [true, false, false], "Y off again");
+
+        // What the card or the X key sets, the switches show and change.
+        let mut symmetry = scene.active_symmetry();
+        symmetry.mirror = [false, false, true];
+        scene.set_symmetry(scene.active_id(), symmetry);
+        click(&ctx, &mut scene, rects[0].center());
+        assert_eq!(scene.active_symmetry().mirror, [true, false, true]);
     }
 
     #[test]

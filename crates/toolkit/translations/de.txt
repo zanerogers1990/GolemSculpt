@@ -1504,8 +1504,8 @@ de: {what} wieder sichtbar. Was Local View beiseitegelegt hat, kommt zurück, we
 en: Local View: only {0} shown. Press / again to bring the rest back.
 de: Local View: Nur {0} sichtbar. Drücke erneut /, um den Rest zurückzubringen.
 
-en: Local View off: what it hid is back, and so is the view.
-de: Local View aus: Was es ausgeblendet hat, ist zurück, ebenso die Ansicht.
+en: Local View off: what it hid is back.
+de: Local View aus: Was es ausgeblendet hat, ist zurück.
 
 en: Local View needs a selected object that is shown.
 de: Local View braucht ein ausgewähltes Objekt, das sichtbar ist.

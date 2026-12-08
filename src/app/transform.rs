@@ -17,6 +17,7 @@ use winit::keyboard::ModifiersState;
 
 use super::masked::{self, Deform, Mirror, Turns};
 use super::mirror_copies::{place_shown, shown_target};
+use super::pair_move::{Twin, move_twins, twins_of};
 use super::{Drag, Running};
 use crate::doc::{Action, Tool};
 use crate::gizmo::{self, Frame, Handles, Orientation, Placement, Target};
@@ -29,7 +30,7 @@ use crate::scene::{Scene, SceneState, Space};
 enum Dragged {
     /// Whole objects, in the order of the drag's targets, with the object
     /// list as it was at the press for the undo step.
-    Objects { ids: Vec<u64>, before: SceneState },
+    Objects { ids: Vec<u64>, before: SceneState, twins: Vec<Twin> },
     /// The unmasked part of the active object's surface. `stale` is set
     /// when the pointer has moved since the surface was last reshaped: that
     /// is done once a frame, however many pointer samples arrive in it.
@@ -146,6 +147,13 @@ pub(super) fn tool_target(offer: &kit::GizmoTarget) -> (Target, Handles) {
 pub(super) fn tool_event(drag: &gizmo::Drag, phase: kit::GizmoPhase) -> kit::Event {
     let p = drag.placements()[0];
     kit::Event::Gizmo(kit::Placement { position: p.position, rotation: p.rotation, scale: p.scale }, phase)
+}
+
+/// A number to one decimal place, without a trailing ".0": 15, 12.5.
+fn trim_number(v: f32) -> String {
+    let text = format!("{:.1}", v);
+    let text = text.strip_suffix(".0").unwrap_or(&text);
+    if text == "-0" { "0".to_owned() } else { text.to_owned() }
 }
 
 /// Points along the green (Y) ring of a gizmo for a scripted drag: `sweep`
@@ -275,6 +283,7 @@ impl Running {
             return false;
         }
         let drag = gizmo::Drag::on(handle, frame, &setup.targets, &self.view, pos);
+        let together = self.doc.opts.pair_move != self.input.mods.alt_key();
         let what = match setup.subject {
             Subject::Objects(ids) => {
                 let doc = &mut self.doc;
@@ -287,14 +296,24 @@ impl Running {
                 // other's mirror image, and under radial symmetry each copy
                 // round the axis as the others do (masked.rs).
                 let mirror = active_mirror(&doc.scene);
-                match alone.then(|| Deform::begin(&mut doc.mesh, mirror)).flatten() {
+                // With no mask, an object that is two halves across its mirror
+                // plane (a pair of fangs in one mesh) sends each half the
+                // mirrored way, as a pair of objects goes (app/pair_move.rs).
+                let deform = alone.then(|| Deform::begin(&mut doc.mesh, mirror)).flatten();
+                let deform = deform.or_else(|| (alone && together).then(|| Deform::begin_halves(&mut doc.mesh, mirror)).flatten());
+                match deform {
                     Some(deform) => {
                         // The shape Reset Shape goes back to is the one
                         // before this drag, as before a brush stroke.
                         doc.scene.keep_baseline(&doc.mesh);
                         Dragged::Surface { deform, stale: false }
                     }
-                    None => Dragged::Objects { ids, before: doc.scene.state() },
+                    None => {
+                        // A "Right" part brings its "Left" twin along, mirrored
+                        // (app/pair_move.rs), unless the switch is off; Alt turns it the other way.
+                        let twins = if together { twins_of(&doc.scene, &ids) } else { Vec::new() };
+                        Dragged::Objects { ids, before: doc.scene.state(), twins }
+                    }
                 }
             }
             Subject::Tool(index) => {
@@ -311,6 +330,13 @@ impl Running {
             }
             Subject::Pivot => Dragged::Pivot,
         };
+        if let Dragged::Objects { twins, .. } = &what {
+            if let Some(twin) = twins.first().and_then(|t| self.doc.scene.get(t.id)) {
+                let more = if twins.len() > 1 { " and its other twins" } else { "" };
+                let msg = format!("\"{}\"{more} moves as the mirror image across the middle. To move just one, hold Alt as you press a handle, or switch off Move Pairs Together.", twin.name);
+                self.status(msg, false);
+            }
+        }
         self.transform.dragging = Some(Dragging { drag, what });
         true
     }
@@ -354,6 +380,24 @@ impl Running {
         Drag::Orbit
     }
 
+    /// The steps a handle drag snaps to right now: the Snap switch on the
+    /// Transform card, turned the other way while Ctrl is held.
+    fn snap_now(&self) -> Option<gizmo::Snap> {
+        let snap = self.doc.opts.snap;
+        (snap.on != self.input.mods.control_key()).then_some(snap)
+    }
+
+    /// The words beside the pointer mid-drag: how far it has gone, and
+    /// whether it is snapping.
+    fn drag_words(&self, drag: &gizmo::Drag) -> String {
+        let how = match drag.amount() {
+            gizmo::Amount::Move(d) => format!("Move {}", sculpt_geom::units::format(d, self.doc.tools.unit, true)),
+            gizmo::Amount::Turn(a) => format!("Turn {}°", trim_number(a)),
+            gizmo::Amount::Size(f) => format!("Size {}%", trim_number(f * 100.0)),
+        };
+        if drag.snapping() { format!("{how}  · Snap") } else { how }
+    }
+
     /// The pointer moved. True when a handle drag used the movement.
     pub(super) fn transform_moved(&mut self, pos: Vec2) -> bool {
         if self.input.drag != Drag::Gizmo {
@@ -363,9 +407,13 @@ impl Running {
             return true;
         }
         let Some(mut d) = self.transform.dragging.take() else { return true };
+        d.drag.set_snap(self.snap_now());
         d.drag.update(&self.view, pos);
         match &mut d.what {
-            Dragged::Objects { ids, .. } => place(&mut self.doc.scene, ids, d.drag.placements()),
+            Dragged::Objects { ids, twins, .. } => {
+                place(&mut self.doc.scene, ids, d.drag.placements());
+                move_twins(&mut self.doc.scene, twins, d.drag.placements());
+            }
             Dragged::Surface { stale, .. } => *stale = true,
             Dragged::Tool { index } => self.tools_gizmo_event(*index, tool_event(&d.drag, kit::GizmoPhase::Move)),
             Dragged::Spheres => self.doc.spheres.gizmo_drag_to(d.drag.placements()[0].position),
@@ -497,6 +545,14 @@ impl Running {
     /// Keeps the drawn gizmo current. Runs every frame.
     pub(super) fn transform_frame(&mut self) {
         let ppp = self.pixels_per_point();
+        // Ctrl pressed or let go mid-drag snaps or frees it then and there,
+        // without waiting for the pointer to move.
+        if let Some(d) = &self.transform.dragging {
+            if d.drag.snapping() != self.snap_now().is_some() {
+                self.transform_moved(self.input.pointer);
+            }
+        }
+        let words = self.transform.dragging.as_ref().map(|d| self.drag_words(&d.drag));
         let (frame, hot) = match &self.transform.dragging {
             // Mid-drag the gizmo is the one that was pressed, with the
             // handles it had then; a move carries it along. A surface being
@@ -530,6 +586,9 @@ impl Running {
         };
         let mut shapes = frame.map_or(Vec::new(), |f| f.shapes(&self.view, hot, ppp));
         shapes.extend(self.deform_shapes());
+        if let Some(text) = words {
+            shapes.push(gizmo::Shape::Text { at: self.input.pointer, text });
+        }
         // The interface, which draws these, was built earlier in the frame:
         // a gizmo that has changed needs one more frame to be seen where it
         // now is.

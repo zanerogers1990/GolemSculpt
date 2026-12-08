@@ -104,6 +104,10 @@ pub(super) struct Meter {
     /// The share of a frame that has been going on the stroke lately, in the
     /// frames that gave it all they could; 0 before the first such.
     share: f32,
+    /// Seconds the work a frame does once its dabs are laid has been taking
+    /// lately (Clay's finishing pass, bringing the normals up to date): what
+    /// the dabs leave of the budget for it ([`Self::finished`]).
+    after: f32,
 }
 
 impl Meter {
@@ -116,7 +120,7 @@ impl Meter {
     pub fn new_frame(&mut self, pace: Pace) {
         let now = Instant::now();
         if let (Pace::Time(budget), Some(began)) = (pace, self.frame_began) {
-            if self.dabs > 0 && self.spent >= budget {
+            if self.dabs > 0 && self.spent + self.reserved() >= budget {
                 self.note_share(self.spent, now - began);
             }
         }
@@ -151,8 +155,30 @@ impl Meter {
         match pace {
             Pace::Unpaced => true,
             Pace::Dabs(most) => self.dabs < most.clamp(1, usize::MAX),
-            Pace::Time(most) => self.dabs == 0 || self.spent + self.since.map_or(Duration::ZERO, |s| s.elapsed()) < most,
+            Pace::Time(most) => {
+                self.dabs == 0 || self.spent + self.since.map_or(Duration::ZERO, |s| s.elapsed()) + self.reserved() < most
+            }
         }
+    }
+
+    /// The work that follows a frame's dabs has been done, and took this
+    /// long. Noted only for a frame that laid dabs: one that laid none had
+    /// no finishing pass to speak of, and says nothing of what the next,
+    /// which lays some, has to leave room for.
+    ///
+    /// Before this was counted, a frame on a dense model laid 20 ms of Clay
+    /// and then spent as long again on the finishing pass and the normals.
+    pub fn finished(&mut self, took: Duration) {
+        if self.dabs == 0 {
+            return;
+        }
+        let took = took.as_secs_f32();
+        self.after = if self.after > 0.0 { self.after * 0.5 + took * 0.5 } else { took };
+    }
+
+    /// What of the budget is kept for the work that follows the dabs.
+    fn reserved(&self) -> Duration {
+        Duration::from_secs_f32(self.after)
     }
 
     /// A dab was laid, and took this long.
@@ -216,6 +242,34 @@ mod tests {
         meter.note_share(ms(20), ms(60_000));
         assert!(meter.per_second(Pace::LIVE) > 60.0);
         assert_eq!(meter.per_second(Pace::Dabs(2)), 120.0);
+    }
+
+    /// The work that follows a frame's dabs (Clay's finishing pass, the
+    /// normals) is left room for: the dabs stop that much short of the
+    /// budget, though the first of a frame is always laid, and a frame that
+    /// stopped short for it counts as one that gave the stroke all it could.
+    /// A frame that laid no dabs leaves the room as it was.
+    #[test]
+    fn the_work_after_the_dabs_is_left_room_for() {
+        let ms = Duration::from_millis;
+        let mut meter = Meter::default();
+        meter.new_frame(Pace::LIVE);
+        meter.dab(ms(4));
+        meter.spent = ms(8);
+        assert!(meter.has_room(Pace::LIVE), "8 ms of 20, nothing to follow");
+        meter.finished(ms(14));
+        assert!(!meter.has_room(Pace::LIVE), "8 ms of dabs and 14 to follow");
+        assert!(meter.has_room(Pace::Unpaced) && meter.has_room(Pace::Dabs(2)), "only a clock counts it");
+        std::thread::sleep(ms(2));
+        meter.new_frame(Pace::LIVE);
+        assert!(meter.share > 0.0, "the frame stopped short for the work to follow: it gave all it could");
+        assert!(meter.has_room(Pace::LIVE), "the first dab of a frame");
+        meter.finished(ms(500));
+        assert!((meter.after - 0.014).abs() < 1e-6, "a frame without dabs: {}", meter.after);
+        meter.dab(ms(1));
+        meter.finished(ms(2));
+        assert!((meter.after - 0.008).abs() < 1e-6, "mostly the last few: {}", meter.after);
+        assert!(meter.has_room(Pace::LIVE), "1 ms of dabs and 8 to follow");
     }
 
     /// Only a frame that spent its whole budget on the stroke is measured: a

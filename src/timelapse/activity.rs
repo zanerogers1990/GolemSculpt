@@ -7,8 +7,9 @@
 //! orbiting, the pointer moves while a stroke is only being lined up, and a
 //! click that misses the model looks just like one that lands. So the signal
 //! comes from where the model changes: a stroke that is laying down dabs, a
-//! gizmo drag, and every step pushed onto the undo history (strokes, remesh,
-//! objects added, joined or moved).
+//! gizmo drag, every step pushed onto the undo history (strokes, remesh,
+//! objects added, joined or moved), and a tool at work (the previews it
+//! shows are the model so far: see `tool_use`) or a deformer being set.
 //!
 //! Undo and redo are left out on purpose, or a timelapse would faithfully
 //! record you taking your own work back. They never push a step, so they
@@ -38,11 +39,15 @@ pub struct Activity {
     /// the last place you were working is still the best guess at what to
     /// look at.
     pub point: Option<(u64, Vec3)>,
+    /// Where a tool is being used, in the world. A tool's work is a preview
+    /// that belongs to no object yet, so it has no object space to name; the
+    /// later of this and `point` is where the shot leans.
+    pub world: Option<Vec3>,
 }
 
 impl Activity {
     pub const fn new() -> Activity {
-        Activity { last_edit: f64::NEG_INFINITY, count: 0, point: None }
+        Activity { last_edit: f64::NEG_INFINITY, count: 0, point: None, world: None }
     }
 
     /// The model changed at `now`.
@@ -56,6 +61,16 @@ impl Activity {
     pub fn report_at(&mut self, now: f64, object: u64, point: Vec3) {
         self.report(now);
         self.point = Some((object, point));
+        self.world = None;
+    }
+
+    /// A tool was used at `now`, around `point` of the world: its preview
+    /// was made, reshaped or moved there. It is work like a dab is, so it
+    /// opens the gate the same way.
+    pub fn report_world(&mut self, now: f64, point: Vec3) {
+        self.report(now);
+        self.world = Some(point);
+        self.point = None;
     }
 
     pub fn seconds_since_edit(&self, now: f64) -> f64 {
@@ -92,6 +107,12 @@ pub fn edited() {
 /// As [`edited`], for a change that knows where on `object` it landed.
 pub fn edited_at(object: u64, point: Vec3) {
     signal().report_at(now(), object, point);
+}
+
+/// As [`edited`], for a tool being used around `point` of the world: see
+/// `timelapse::tool_use`.
+pub fn tool_used(point: Vec3) {
+    signal().report_world(now(), point);
 }
 
 /// The signal as it stands.
@@ -136,6 +157,23 @@ mod tests {
         assert_eq!(activity.point, Some((7, Vec3::new(0.1, 0.2, 0.3))));
         assert_eq!(activity.count, 2);
         assert!((activity.seconds_since_edit(2.5) - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_tool_in_use_opens_the_gate_and_says_where_in_the_world() {
+        let mut activity = Activity::new();
+        activity.report_at(1.0, 7, Vec3::X);
+        activity.report_world(2.0, Vec3::new(4.0, 5.0, 6.0));
+        assert!(activity.editing(2.5, 0.75));
+        assert!(!activity.editing(3.0, 0.75));
+        // The later place wins, whichever kind it is.
+        assert_eq!((activity.point, activity.world), (None, Some(Vec3::new(4.0, 5.0, 6.0))));
+        activity.report_at(3.0, 7, Vec3::Y);
+        assert_eq!((activity.point, activity.world), (Some((7, Vec3::Y)), None));
+        // A change with no place of its own keeps the last place, of either kind.
+        activity.report_world(4.0, Vec3::Z);
+        activity.report(5.0);
+        assert_eq!(activity.world, Some(Vec3::Z));
     }
 
     #[test]

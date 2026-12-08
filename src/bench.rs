@@ -49,7 +49,11 @@ pub fn stroke(
         sum += ms;
         worst = worst.max(ms);
     }
+    // Paced (`SCULPT_BENCH_PACE`), what the frames could not afford is laid
+    // here, at the release; how long that takes is reported beside the row.
+    let release = Instant::now();
     let delta = sculptor.end(mesh, &view);
+    RELEASE_MS.with(|ms| ms.set(release.elapsed().as_secs_f64() * 1000.0));
     let changed = match &delta {
         Some(StrokeDelta::Positions { verts, .. }) | Some(StrokeDelta::Mask { verts, .. }) => {
             verts.len()
@@ -64,6 +68,20 @@ pub fn stroke(
     (sum / frames as f64, worst, changed)
 }
 
+thread_local! {
+    /// How long the last stroke's release took, in milliseconds.
+    static RELEASE_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Whether the strokes are paced as a stroke drawn by hand is (`Pace::LIVE`):
+/// with `SCULPT_BENCH_PACE` set. Unpaced, as by default, every sample is
+/// worked through in the frame it arrives in, which times the work itself;
+/// paced, a frame works on the stroke for its budget and leaves the rest for
+/// the frames after and the release, which times what the hand feels.
+fn paced() -> bool {
+    std::env::var_os("SCULPT_BENCH_PACE").is_some()
+}
+
 /// A wavy sweep across the front of the sphere, crossing the mirror plane.
 fn across(t: f32) -> Vec2 {
     Vec2::new(SIZE.x * 0.5 - 180.0 + 360.0 * t, SIZE.y * 0.5 + (t * 9.0).sin() * 60.0)
@@ -73,6 +91,13 @@ fn across(t: f32) -> Vec2 {
 /// every dab overlaps its image (the walk that shares out what the two did).
 fn along_plane(t: f32) -> Vec2 {
     Vec2::new(SIZE.x * 0.5 + 6.0 + (t * 11.0).sin() * 10.0, SIZE.y * 0.5 - 160.0 + 320.0 * t)
+}
+
+/// The sweep of [`across`] ten times over, each a fifth of a second, with a
+/// flick straight back between them: the pointer jumps 360 pixels in one
+/// sample, which Snake Hook pulls the tip after in up to 64 steps.
+fn flicks(t: f32) -> Vec2 {
+    across((t * 10.0).fract())
 }
 
 /// Whether the row `label` is to be run: all of them, unless
@@ -98,18 +123,23 @@ fn row(
         return;
     }
     let mut line = format!("{label:>10}");
-    let mut changed = Vec::new();
+    let (mut changed, mut releases) = (Vec::new(), Vec::new());
     for &radius_px in &[40.0f32, 150.0] {
         for symmetry in [false, true] {
             let mut sculptor = holding(radius_px, symmetry);
+            if paced() {
+                sculptor.pace = crate::sculpt::Pace::LIVE;
+            }
             // 40 frames of 4 pointer samples.
             let (mean, worst, verts) = stroke(mesh, &mut sculptor, camera, path, 40, 4);
             line += &format!("  {mean:>6.2}/{worst:<6.2}");
             changed.push(format!("{}k", verts / 1000));
+            releases.push(format!("{:.0}", RELEASE_MS.with(std::cell::Cell::get)));
         }
     }
     // Vertex counts make a row that touched almost nothing obvious.
-    println!("{line}  verts changed: {}", changed.join(" / "));
+    let release = if paced() { format!("  release ms: {}", releases.join(" / ")) } else { String::new() };
+    println!("{line}  verts changed: {}{release}", changed.join(" / "));
 }
 
 /// A sculptor holding the library brush called `name`, as its preset has it.
@@ -212,6 +242,9 @@ pub fn run(sizes: &[usize]) {
         row(&mut mesh, &camera, "InflTidy0", across, tuned(Brush::Inflate, |b| (b.auto_smooth, b.even_out) = (0.0, 0.0)));
         row(&mut mesh, &camera, "SnakeTidy0", across, tuned(Brush::SnakeHook, |b| (b.auto_smooth, b.even_out) = (0.0, 0.0)));
         row(&mut mesh, &camera, "SnakeThk0", across, tuned(Brush::SnakeHook, |b| b.thickness = 0.0));
+        // Snake Hook flicked back across the model again and again: a
+        // sample far from the tip is many steps of the pull at once.
+        row(&mut mesh, &camera, "SnakeFlick", flicks, |r, mirror| kernel(Brush::SnakeHook, r, mirror));
 
         // The voxel remesh of the same sphere, as the Remesh button runs it:
         // the rebuild itself and making a sculpt mesh of the result.

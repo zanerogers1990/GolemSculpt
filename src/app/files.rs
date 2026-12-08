@@ -252,6 +252,8 @@ impl Running {
         opts.quality = kept.render_quality.sanitized();
         // The view the app starts on takes the lens; a file opened with it brings its own (`apply_details`).
         opts.lens = kept.lens();
+        opts.snap = kept.snap();
+        opts.pair_move = kept.pair_move;
         self.doc.camera.set_lens(opts.lens);
         // The shortcuts: the library's brushes and the tools first, then the changes on top.
         super::keys::refresh(&mut self.doc);
@@ -309,6 +311,11 @@ impl Running {
             recent_brushes: self.ui.recent_brushes.clone(),
             lens: opts.lens,
             shortcuts: opts.keys.changes(),
+            snap: opts.snap.on,
+            snap_move: opts.snap.step,
+            snap_turn: opts.snap.angle.to_degrees(),
+            snap_size: opts.snap.size,
+            pair_move: opts.pair_move,
         }
     }
 
@@ -610,6 +617,7 @@ impl Running {
         self.doc.scene.keep_symmetry(&mut details);
         self.doc.tools.keep_in_file(&self.doc.scene, &mut details);
         self.doc.opts.paint.keep(&mut details);
+        self.keep_timelapse(&mut details);
         details
     }
 
@@ -651,6 +659,8 @@ impl Running {
         unity_import::restore_dynamic_topology(details, &mut self.doc.sculptor.dyntopo);
         // The palette the file's paint names its materials by; a file without one has none.
         self.doc.opts.paint = crate::mesh::paint::palette::ScenePaint::read(details).unwrap_or_default();
+        // The model's own timelapse, carried on straight away if it was recording.
+        self.restore_timelapse(details);
         self.see(details, None);
     }
 

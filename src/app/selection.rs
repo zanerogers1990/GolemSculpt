@@ -22,7 +22,7 @@ use crate::mesh::primitives::{self, Primitive};
 use crate::printable::Cure;
 use crate::remesh::{self, Notes};
 use crate::render::flash;
-use crate::scene::{Others, Scene};
+use crate::scene::{OriginMoved, Others, Scene};
 
 /// What the Unity app says when the booleans have nothing to work on.
 const NO_CUTTER: &str = "Select the target first, then Ctrl + click the other object.";
@@ -118,7 +118,17 @@ pub(super) struct Joined {
     pub remesh_failed: Option<String>,
     /// What a remesh that ran did about parts that were not closed.
     pub notes: Notes,
+    /// Where the centre went, when the kept object's centre was off its own
+    /// part and was moved to the middle of the joined mesh (see
+    /// [`join_centred`]).
+    pub recentred: Option<OriginMoved>,
 }
+
+/// A part's centre this far from the middle of its own mesh, as a fraction of
+/// its longest side, is off it: a piece split off a figure, or modelled away
+/// from its centre. Closer than that, it was put there on purpose (a body
+/// symmetric about its centre), and a join keeps it.
+const OFF_ITS_PART: f32 = 0.01;
 
 /// Joins the selected objects into the active one, as one undo step: the
 /// separate objects and their meshes come back whole on undo. `rebuild` is
@@ -132,6 +142,28 @@ pub(super) fn join(
     history: &mut History,
     rebuild: Option<(u32, [bool; 3])>,
 ) -> Option<Joined> {
+    join_centred(scene, slot, history, rebuild, false)
+}
+
+/// [`join`], and with `recentre`, the centre goes to the middle of the joined
+/// mesh when the kept object's centre was off its own part (by more than
+/// [`OFF_ITS_PART`]). The centre is where the object's own mirror planes pass:
+/// left on an arm or a head that was joined to the rest of a figure, the
+/// symmetry line runs down the side of the whole. A centre that was in the
+/// middle of its part stays, so a body joined to a sword in one hand keeps
+/// its mirror line down the body. Nothing moves in the world, and it is all
+/// one undo step with the join.
+pub(super) fn join_centred(
+    scene: &mut Scene,
+    slot: &mut Mesh,
+    history: &mut History,
+    rebuild: Option<(u32, [bool; 3])>,
+    recentre: bool,
+) -> Option<Joined> {
+    let off_its_part = recentre && {
+        let longest = slot.bounds().size().max_element();
+        scene.origin_off_mesh(slot).is_some_and(|off| off.abs().max_element() > longest * OFF_ITS_PART)
+    };
     let mut mesh = scene.joined_mesh(slot)?;
     let (mut remesh_failed, mut notes) = (None, Notes::default());
     if let Some((resolution, symmetry)) = rebuild {
@@ -145,8 +177,9 @@ pub(super) fn join(
     let triangles = mesh.triangle_count();
     let before = scene.state();
     let count = scene.install_joined(mesh, slot);
+    let recentred = if off_its_part { scene.move_origin_to_mesh(slot) } else { None };
     history.push_scene(before);
-    Some(Joined { count, triangles, remesh_failed, notes })
+    Some(Joined { count, triangles, remesh_failed, notes, recentred })
 }
 
 impl Running {
@@ -199,14 +232,20 @@ impl Running {
         let doc = &mut self.doc;
         // Rebuilt as it is, whatever the brush symmetry.
         let rebuild = rebuild.then(|| (doc.opts.remesh_resolution as u32, remesh::AS_IT_IS));
-        let Some(joined) = join(&mut doc.scene, &mut doc.mesh, &mut doc.history, rebuild) else {
+        // The centre is left alone while something measured from it would be left behind.
+        let recentre = self.origin_refusal().is_none();
+        let doc = &mut self.doc;
+        let Some(joined) = join_centred(&mut doc.scene, &mut doc.mesh, &mut doc.history, rebuild, recentre) else {
             self.status("Join needs two or more objects selected. Ctrl + click rows in the list to add them.", false);
             return;
         };
         doc.mesh_replaced = true;
+        if let Some(moved) = &joined.recentred {
+            self.origin_was_moved(moved);
+        }
         self.scene_changed();
         let name = &self.doc.scene.active().name;
-        let Joined { count, triangles, remesh_failed, notes } = joined;
+        let Joined { count, triangles, remesh_failed, notes, recentred } = joined;
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let mut text = format!("Joined {count} objects into \"{name}\" ({triangles} triangles) in {ms:.0} ms.");
         // A plain join keeps every hole its parts had; a remesh closes them.
@@ -218,6 +257,9 @@ impl Running {
             (Some(_), None) => format!(" It was remeshed into one surface.{}", notes.after_remesh()),
             (None, None) => String::new(),
         };
+        if recentred.is_some() {
+            text += " Its centre, where its own symmetry passes, moved to the middle of the joined object.";
+        }
         text += " Undo (Ctrl+Z) brings the separate objects back.";
         self.status_checked(text, if remeshed { Cure::OtherResolution } else { Cure::Remesh });
         self.toast("Join");
@@ -427,10 +469,9 @@ impl Running {
         }
         match extra.as_str() {
             "ask" => self.delete_key(),
-            // Local View on the three, with the glide onto them finished.
+            // Local View on the three.
             "local" => {
                 self.local_view_key();
-                while self.doc.camera.update(1.0 / 60.0) {}
                 self.sync_view();
             }
             "subtract" => self.demo_boolean(BooleanOp::Subtract),
@@ -502,7 +543,6 @@ impl Running {
         let shown = |app: &Running| -> Vec<u64> {
             app.doc.scene.objects.iter().filter(|o| o.visible).map(|o| o.id).collect()
         };
-        let settle = |app: &mut Running| while app.doc.camera.update(1.0 / 60.0) {};
         let (cube, twin) = (named(self, "Cube"), named(self, "Cube Instance"));
         let (ball, can, cone) = (named(self, "Sphere (1)"), named(self, "Cylinder"), named(self, "Cone"));
         self.input.inside = true;
@@ -606,19 +646,18 @@ impl Running {
         let (pivot, distance) = (self.doc.camera.pivot, self.doc.camera.distance);
         self.local_view_key();
         say(
-            "/ solos the selection and glides onto it",
-            self.doc.scene.in_local_view() && shown(self) == [ball] && self.doc.camera.is_animating(),
+            "/ solos the selection and leaves the view where it was",
+            self.doc.scene.in_local_view()
+                && shown(self) == [ball]
+                && !self.doc.camera.is_animating()
+                && (self.doc.camera.pivot, self.doc.camera.distance) == (pivot, distance),
         );
-        settle(self);
-        say("the view ends up on it", self.doc.camera.pivot.distance(self.doc.scene.active().position) < 1e-3);
         self.local_view_key();
-        settle(self);
-        let camera = &self.doc.camera;
         say(
-            "/ again shows the rest and puts the view back",
+            "/ again shows the rest, the view still where it was",
             shown(self).len() == self.doc.scene.objects.len()
-                && camera.pivot.distance(pivot) < 1e-4
-                && (camera.distance - distance).abs() < 1e-4,
+                && !self.doc.camera.is_animating()
+                && (self.doc.camera.pivot, self.doc.camera.distance) == (pivot, distance),
         );
 
         // The question the Delete key asks.
@@ -723,6 +762,56 @@ mod tests {
             assert_eq!(scene.selected(), [first, second]);
             assert!((volume(&mesh) - 1.0).abs() < 1e-5);
         }
+    }
+
+    /// Two cubes side by side, the kept one with its centre `off` from its own
+    /// middle; joined with a recentre. Returns the joined mesh's middle (in
+    /// its own space), whether it recentred, and the world box before and
+    /// after.
+    fn join_with_centre_off(off: Vec3) -> (Vec3, bool, bool, usize) {
+        let mut mesh = Mesh::new(cube().positions.iter().map(|&p| p + off).collect(), cube().indices.clone(), None);
+        let mut scene = Scene::new("Arm");
+        let mut history = History::default();
+        let first = scene.active_id();
+        scene.get_mut(first).unwrap().position = -off;
+        let second = scene.add("Cube", cube(), &mut mesh);
+        scene.get_mut(second).unwrap().position.x = 2.0;
+        scene.select(first, &mut mesh);
+        scene.select_also(second);
+        let world = |scene: &Scene, mesh: &Mesh| {
+            let model = scene.active().matrix();
+            let points = mesh.positions.iter().map(|&p| model.transform_point3(p));
+            points.fold((Vec3::MAX, Vec3::MIN), |(low, high), p| (low.min(p), high.max(p)))
+        };
+        let joined = join_centred(&mut scene, &mut mesh, &mut history, None, true).unwrap();
+        let after = world(&scene, &mesh);
+        let expected = (Vec3::splat(-0.5), Vec3::new(2.5, 0.5, 0.5));
+        let stayed = (after.0 - expected.0).abs().max_element() < 1e-5 && (after.1 - expected.1).abs().max_element() < 1e-5;
+        (mesh.bounds().center(), joined.recentred.is_some(), stayed, history.steps().0)
+    }
+
+    /// The kept part's centre was off its own part (a piece split off a
+    /// figure): after the join it is in the middle of the whole, where the
+    /// mirror line belongs, nothing moved, and it is still one undo step.
+    #[test]
+    fn a_join_kept_by_a_part_off_its_centre_centres_on_the_whole() {
+        let (middle, recentred, stayed, steps) = join_with_centre_off(Vec3::new(-3.0, 0.4, 0.0));
+        assert!(recentred);
+        assert!(middle.abs().max_element() < 1e-5, "{middle}");
+        assert!(stayed, "nothing moves in the world");
+        assert_eq!(steps, 1);
+    }
+
+    /// A centre in the middle of the kept part was put there on purpose (a
+    /// body symmetric about it): a join leaves it, so a sword in one hand does
+    /// not drag the mirror line off the body.
+    #[test]
+    fn a_join_kept_by_a_centred_part_keeps_its_centre() {
+        let (middle, recentred, stayed, steps) = join_with_centre_off(Vec3::ZERO);
+        assert!(!recentred);
+        assert!((middle - Vec3::new(1.0, 0.0, 0.0)).abs().max_element() < 1e-5, "{middle}");
+        assert!(stayed);
+        assert_eq!(steps, 1);
     }
 
     /// Voxels along the target for the boolean tests, and the lattice cell

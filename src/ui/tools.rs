@@ -43,9 +43,18 @@ pub fn buttons(ui: &mut egui::Ui, doc: &mut Doc, state: &UiState) {
         }
         // Four short names fit four to a row.
         let per_row = if members.len() == 4 { 4 } else { PER_ROW };
-        for row in members.chunks(per_row) {
+        // A name too long for its share of a row gets a row with fewer
+        // buttons on it, so no name is ever cut or runs out of its button.
+        let needed: Vec<f32> = members
+            .iter()
+            .map(|&index| doc.tools.info(index).map_or(0.0, |info| needed_width(ui, info.name, state.assets.icon(info.icon).is_some())))
+            .collect();
+        let mut start = 0;
+        for count in row_counts(&needed, ui.available_width(), 6.0, per_row) {
+            let row = &members[start..start + count];
+            start += count;
             ui.horizontal(|ui| {
-                let w = theme::row_width(ui, per_row, 6.0);
+                let w = theme::row_width(ui, count, 6.0);
                 for &index in row {
                     let Some(info) = doc.tools.info(index) else { continue };
                     let style = ButtonStyle {
@@ -62,6 +71,35 @@ pub fn buttons(ui: &mut egui::Ui, doc: &mut Doc, state: &UiState) {
             });
         }
     }
+}
+
+/// How wide a tool's button must be for its name (and icon) to fit with a
+/// little room either side, in points, as `theme::button` lays it out.
+fn needed_width(ui: &egui::Ui, name: &str, icon: bool) -> f32 {
+    let text = ui.painter().layout_no_wrap(name.to_owned(), theme::font(12.0), theme::TEXT()).size().x;
+    text + if icon { 16.0 + 5.0 } else { 0.0 } + 2.0 * 6.0
+}
+
+/// How many buttons go on each row, in order, for buttons that need the
+/// widths `needed`, in a row `available` wide with `spacing` between: as
+/// many as `per_row`, fewer where a name would not fit its share. A name
+/// too long even for a row of its own still gets that row.
+fn row_counts(needed: &[f32], available: f32, spacing: f32, per_row: usize) -> Vec<usize> {
+    let mut counts = Vec::new();
+    let mut start = 0;
+    while start < needed.len() {
+        let mut count = per_row.clamp(1, needed.len() - start);
+        while count > 1 {
+            let share = ((available - spacing * (count as f32 - 1.0)) / count as f32).floor();
+            if needed[start..start + count].iter().all(|&w| w <= share) {
+                break;
+            }
+            count -= 1;
+        }
+        counts.push(count);
+        start += count;
+    }
+    counts
 }
 
 /// The panel of the hosted tool that is up, in place of the brush settings.
@@ -247,4 +285,51 @@ pub fn jobs(ctx: &egui::Context, doc: &Doc) {
                     }
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_name_gets_a_row_with_fewer_buttons() {
+        // Three to a row in 250 points: 79 each.
+        assert_eq!(row_counts(&[60.0; 7], 250.0, 6.0, 3), [3, 3, 1], "short names: three to a row");
+        let mut needed = [60.0; 7];
+        needed[5] = 95.0;
+        assert_eq!(row_counts(&needed, 250.0, 6.0, 3), [3, 2, 2], "the long one and its neighbour share a row");
+        needed[5] = 400.0;
+        assert_eq!(row_counts(&needed, 250.0, 6.0, 3), [3, 2, 1, 1], "too long for any row: a row of its own");
+        assert!(row_counts(&[], 250.0, 6.0, 3).is_empty());
+    }
+
+    /// The Make group's names, measured as the panel draws them, fit their
+    /// buttons in the Sculpt panel at every interface size.
+    #[test]
+    fn every_tool_name_fits_its_button() {
+        let names = ["Tube", "Muscle", "Strap", "Array", "Lathe", "Hand & Foot", "Extract"];
+        for zoom in [0.75, 1.0, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            ctx.set_zoom_factor(zoom);
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0) / zoom));
+            ctx.run_ui(input, |root| {
+                egui::Area::new(Id::new("panel")).fixed_pos(pos2(10.0, 10.0)).show(root.ctx(), |ui| {
+                    ui.set_width(250.0);
+                    let needed: Vec<f32> = names.iter().map(|name| needed_width(ui, name, true)).collect();
+                    let counts = row_counts(&needed, 250.0, 6.0, PER_ROW);
+                    let mut start = 0;
+                    for count in counts {
+                        let share = ((250.0 - 6.0 * (count as f32 - 1.0)) / count as f32).floor();
+                        for (name, w) in names[start..start + count].iter().zip(&needed[start..start + count]) {
+                            assert!(*w <= share, "{name} at {zoom}: needs {w}, has {share}");
+                        }
+                        start += count;
+                    }
+                });
+            })
+            .drop_without_applying_deltas();
+        }
+    }
 }

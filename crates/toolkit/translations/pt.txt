@@ -1503,8 +1503,8 @@ pt: Mostrando de novo: {what}. O que o Local View deixou de lado volta quando vo
 en: Local View: only {0} shown. Press / again to bring the rest back.
 pt: Local View: só {0} visível. Pressione / de novo para trazer o resto de volta.
 
-en: Local View off: what it hid is back, and so is the view.
-pt: Local View desativado: o que ele ocultou voltou, e a vista também.
+en: Local View off: what it hid is back.
+pt: Local View desativado: o que ele ocultou voltou.
 
 en: Local View needs a selected object that is shown.
 pt: Local View precisa de um objeto selecionado que esteja visível.

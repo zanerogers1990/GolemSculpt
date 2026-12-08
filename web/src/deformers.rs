@@ -1010,6 +1010,8 @@ fn paint_shapes(painter: &egui::Painter, shapes: &[Shape], ppp: f32) {
                 let points: Vec<Pos2> = points.iter().map(to_pt).collect();
                 painter.add(egui::Shape::convex_polygon(points, rgba(*color), Line::NONE));
             }
+            // The desktop's drag readout; the web makes none.
+            Shape::Text { .. } => {}
         }
     }
 }

@@ -64,6 +64,7 @@ impl Running {
         say("L brings Measure up", self.tools_active());
         self.tools_leave();
         say("Shift + D runs nothing as shipped", !self.play_press(KeyCode::KeyD, shift));
+        self.play_mask_keys();
 
         // Changing them, as the card does.
         self.play_rebind("mask_mode", KeyCode::KeyQ, none);
@@ -125,5 +126,29 @@ impl Running {
         say("O held is the focal drag, not the turntable", self.input.gauge.is_some() && !self.doc.turntable.spin.on);
         self.key_released(KeyCode::KeyO);
         self.doc.opts.keys.reset_all();
+    }
+
+    /// The mask's keys as shipped: half the model masked, then each key
+    /// pressed must change the mask the way its command says.
+    fn play_mask_keys(&mut self) {
+        let ctrl = ModifiersState::CONTROL;
+        let masked = |app: &Running| app.doc.mesh.mask.iter().filter(|&&m| m > 0.5).count();
+        let points = self.doc.mesh.mask.len();
+        say("there is a model to mask", points > 0);
+        // Half of it masked, straight onto the mesh (no undo step: a scripted start).
+        let _ = self.doc.mesh.remap_mask(|mesh, v, _| if mesh.positions[v as usize].x > 0.0 { 1.0 } else { 0.0 });
+        let half = masked(self);
+        say("half the model masked to begin", half > 0 && half < points);
+        self.play_press(KeyCode::ArrowUp, ctrl);
+        let grown = masked(self);
+        say("Ctrl + Up grows the mask", grown > half);
+        self.play_press(KeyCode::ArrowDown, ctrl);
+        self.play_press(KeyCode::ArrowDown, ctrl);
+        say("Ctrl + Down shrinks it", masked(self) < grown);
+        let before = masked(self);
+        self.play_press(KeyCode::KeyI, ctrl);
+        say("Ctrl + I inverts it", masked(self) == points - before);
+        self.play_press(KeyCode::KeyA, ctrl | ModifiersState::SHIFT);
+        say("Ctrl + Shift + A clears it", self.doc.mesh.mask.iter().all(|&m| m == 0.0));
     }
 }

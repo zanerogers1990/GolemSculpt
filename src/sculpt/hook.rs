@@ -182,8 +182,24 @@ impl Hooked {
             queue.sort_unstable();
             queue.iter().for_each(clear);
         } else {
-            queue.par_sort_unstable();
-            queue.par_iter().with_min_len(RUN).for_each(clear);
+            // The flags are the held set already in order: read off the
+            // words between the lowest and highest held vertex, clearing
+            // them, rather than sorting. The same vertices in the same order
+            // as the sort, and much less work for a big pull (a sort of a
+            // few hundred thousand numbers took a couple of milliseconds a
+            // step), as long as the held vertices are not spread thin over
+            // the words; when they are, they are sorted.
+            let (lo, hi) = queue.par_iter().with_min_len(RUN).fold(|| (u32::MAX, 0), |(lo, hi), &v| (lo.min(v), hi.max(v))).reduce(
+                || (u32::MAX, 0),
+                |a, b| (a.0.min(b.0), a.1.max(b.1)),
+            );
+            let words = (lo as usize >> 6)..(hi as usize >> 6) + 1;
+            if words.len() <= queue.len().saturating_mul(WORDS_PER_HELD) && read_off(&on[words.clone()], words.start, queue) {
+                // Read off in order, and the flags cleared.
+            } else {
+                queue.par_sort_unstable();
+                queue.par_iter().with_min_len(RUN).for_each(clear);
+            }
         }
         match held.iter_mut().find(|(c, _)| *c == copy) {
             Some((_, before)) => std::mem::swap(before, queue),
@@ -192,6 +208,51 @@ impl Hooked {
             None => held.push((copy, std::mem::take(queue))),
         }
     }
+}
+
+/// The most words of flags per held vertex that `keep` reads the held set off
+/// the flags at rather than sorting it: past that the words are mostly empty.
+const WORDS_PER_HELD: usize = 4;
+
+/// How many words of flags one task reads off.
+const WORD_RUN: usize = 1024;
+
+/// Writes the vertices whose flags are set in `words` (the first of which is
+/// word `base` of the flags) into `out` in ascending order, clearing the
+/// flags, on all threads. `out` must be exactly as long as the flags set;
+/// if it is not, nothing is touched and the answer is false.
+pub(super) fn read_off(words: &[AtomicU64], base: usize, out: &mut [u32]) -> bool {
+    let runs: Vec<&[AtomicU64]> = words.chunks(WORD_RUN).collect();
+    let counts: Vec<usize> =
+        runs.par_iter().map(|run| run.iter().map(|w| w.load(Ordering::Relaxed).count_ones() as usize).sum()).collect();
+    if counts.iter().sum::<usize>() != out.len() {
+        return false;
+    }
+    let mut parts = Vec::with_capacity(runs.len());
+    let mut rest = out;
+    for (k, &n) in counts.iter().enumerate() {
+        let (mine, after) = rest.split_at_mut(n);
+        parts.push((k, mine));
+        rest = after;
+    }
+    parts.into_par_iter().for_each(|(k, mine)| {
+        let first = base + k * WORD_RUN;
+        let mut at = 0;
+        for (i, word) in runs[k].iter().enumerate() {
+            let mut bits = word.load(Ordering::Relaxed);
+            if bits == 0 {
+                continue;
+            }
+            word.store(0, Ordering::Relaxed);
+            let from = ((first + i) * 64) as u32;
+            while bits != 0 {
+                mine[at] = from + bits.trailing_zeros();
+                at += 1;
+                bits &= bits - 1;
+            }
+        }
+    });
+    true
 }
 
 /// Runs `find` over every vertex of `ring`, on all threads if it is long

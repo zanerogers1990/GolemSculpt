@@ -164,6 +164,9 @@ pub struct HandTool {
     preview_triangles: usize,
     error: Option<String>,
     job: Option<Job<Made>>,
+    /// The digit the Finger by Finger card is bending (`panel::THUMB` or a finger's place). Not part of
+    /// the setup: picking a finger changes nothing to undo.
+    pub(crate) picked: usize,
 }
 
 impl Default for HandTool {
@@ -261,6 +264,7 @@ impl HandTool {
             preview_triangles: 0,
             error: None,
             job: None,
+            picked: 0,
         }
     }
 
@@ -607,6 +611,16 @@ impl Tool for HandTool {
                 "fist" => crate::HandPose::Fist.apply(&mut self.setup.hand),
                 "relaxed" => crate::HandPose::Relaxed.apply(&mut self.setup.hand),
                 "spread" => crate::HandPose::Spread.apply(&mut self.setup.hand),
+                "peace" => crate::HandPose::Peace.apply(&mut self.setup.hand),
+                "hook" => crate::HandPose::Hook.apply(&mut self.setup.hand),
+                // The middle finger bent at the tip alone, the index leaning out: joint by joint.
+                "joints" => {
+                    self.setup.hand.curl[1] = [0.0, 0.2, 1.0];
+                    self.setup.hand.curl[3] = [0.9, 0.3, 0.0];
+                    self.setup.hand.lean[0] = -0.8;
+                    self.setup.hand.thumb_curl = [0.0, 0.0, 0.9];
+                    self.picked = 1;
+                }
                 "pointed" => crate::FootPose::Pointed.apply(&mut self.setup.foot),
                 "cartoon" => {
                     crate::HandStyle::Cartoon.apply(&mut self.setup.hand);

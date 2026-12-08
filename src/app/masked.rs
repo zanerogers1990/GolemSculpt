@@ -518,6 +518,37 @@ pub fn joint(mesh: &Mesh, mirror: Mirror) -> Option<Vec3> {
     Some(world.map_or(at, |m| m.inverse().transform_point3(at)))
 }
 
+/// The mirror axes of `mirror` across which the mesh is in two halves with
+/// nothing joining them: some of it on each side of the plane and no
+/// triangle that touches or crosses it.
+fn apart_across(mesh: &Mesh, mirror: Mirror) -> [bool; 3] {
+    // Further from the plane than this is a side; the rest is on it.
+    const ON: f32 = 1e-5;
+    let world = mirror.world.filter(|_| mirror.axes != [false; 3]);
+    let plane = |p: Vec3| world.map_or(p, |m| m.transform_point3(p));
+    // Per axis: [something on the plus side, something on the minus side, a triangle on or across
+    // the plane: a mirrored head has a seam of corners on it, and the halves are not apart].
+    let seen = mesh
+        .indices
+        .par_chunks_exact(3)
+        .with_min_len(1 << 12)
+        .fold(
+            || [[false; 3]; 3],
+            |mut seen, t| {
+                let q = [t[0], t[1], t[2]].map(|v| plane(mesh.positions[v as usize]));
+                for axis in 0..3 {
+                    let (low, high) = (q[0][axis].min(q[1][axis]).min(q[2][axis]), q[0][axis].max(q[1][axis]).max(q[2][axis]));
+                    seen[axis][0] |= high > ON;
+                    seen[axis][1] |= low < -ON;
+                    seen[axis][2] |= low <= ON && high >= -ON;
+                }
+                seen
+            },
+        )
+        .reduce(|| [[false; 3]; 3], |a, b| std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] | b[i][j])));
+    std::array::from_fn(|axis| mirror.axes[axis] && seen[axis][0] && seen[axis][1] && !seen[axis][2])
+}
+
 /// One gizmo drag on the unmasked part of a mesh, press to release.
 pub struct Deform {
     /// `Mesh::uid` of the mesh the stroke was opened on.
@@ -553,6 +584,34 @@ impl Deform {
         }
         let verts: Vec<u32> =
             (0..mask.len() as u32).into_par_iter().with_min_len(1 << 14).filter(|&v| mask[v as usize] < 1.0).collect();
+        Some(Deform::open(mesh, verts, mirror))
+    }
+
+    /// Opens the stroke for an object with no mask whose surface falls in two
+    /// halves across a mirror plane that no triangle crosses: a pair of
+    /// fangs, horns or legs that are one object. Dragged by the gizmo, each
+    /// half goes as the mirror image of the other (the one the arrow points
+    /// to follows it), where moving the object whole would send both the same
+    /// way. `None`, and nothing is begun, when there is a mask (`begin` takes
+    /// that), no mirror, radial symmetry, or no plane the halves are apart
+    /// across: a head with a seam down its middle moves whole.
+    pub fn begin_halves(mesh: &mut Mesh, mirror: Mirror) -> Option<Deform> {
+        if mirror.axes == [false; 3] || mirror.radial.is_some_and(|turns| turns.radial.repeats() >= Radial::MIN_COUNT) {
+            return None;
+        }
+        if mesh.mask.par_iter().with_min_len(1 << 16).any(|&m| m > MASKED) {
+            return None;
+        }
+        let axes = apart_across(mesh, mirror);
+        if axes == [false; 3] {
+            return None;
+        }
+        let verts: Vec<u32> = (0..mesh.vertex_count() as u32).collect();
+        Some(Deform::open(mesh, verts, Mirror { axes, world: mirror.world, radial: None }))
+    }
+
+    /// Begins the stroke on `verts`, the vertices the drag may move.
+    fn open(mesh: &mut Mesh, verts: Vec<u32>, mirror: Mirror) -> Deform {
         let copies = mirror.radial.and_then(|turns| Copies::new(mesh, &verts, mirror.axes, turns));
         let mut sides = if copies.is_some() { None } else { Sides::new(mirror) };
         if let Some(sides) = &mut sides {
@@ -566,7 +625,7 @@ impl Deform {
             (None, None) => 1,
         };
         let maps = std::cell::RefCell::new(vec![Affine3A::IDENTITY; moves]);
-        Some(Deform { uid: mesh.uid, verts, leaves, sides, copies, maps })
+        Deform { uid: mesh.uid, verts, leaves, sides, copies, maps }
     }
 
     /// How many vertices the drag can move.
@@ -982,6 +1041,50 @@ mod tests {
         }
         assert!(sides[0] > 1000 && sides[1] > 1000, "{sides:?}");
         deform.end(&mut mesh);
+    }
+
+    /// Two small balls, one each side of the X = 0 plane, as one mesh.
+    fn two_balls() -> Mesh {
+        let mut mesh = primitives::build(Primitive::Sphere, 2_000, 0.2);
+        let one: Vec<Vec3> = mesh.positions.clone();
+        let n = one.len();
+        let mut positions = one.iter().map(|p| *p + Vec3::X).collect::<Vec<_>>();
+        positions.extend(one.iter().map(|p| *p - Vec3::X));
+        let mut indices = mesh.indices.clone();
+        indices.extend(mesh.indices.iter().map(|&i| i + n as u32));
+        mesh = Mesh::new(positions, indices, None);
+        mesh
+    }
+
+    #[test]
+    fn two_halves_of_one_object_go_as_mirror_images_with_no_mask() {
+        let mut mesh = two_balls();
+        let before = mesh.positions.clone();
+        let deform = Deform::begin_halves(&mut mesh, ACROSS_X).expect("two halves, nothing across the plane");
+        assert_eq!(deform.free(), before.len());
+        deform.apply(&mut mesh, Mat4::IDENTITY, DMat4::from_translation(glam::DVec3::new(0.25, 0.5, 0.0)));
+        // Vertices are not kept in the order they were given: judge each by its own side.
+        for v in 0..before.len() {
+            let went = mesh.positions[v] - before[v];
+            let wanted = Vec3::new(0.25 * before[v].x.signum(), 0.5, 0.0);
+            assert!((went - wanted).length() < 1e-5, "vertex {v} at {:?} went {went:?}", before[v]);
+        }
+        assert!(deform.end(&mut mesh).is_some());
+    }
+
+    #[test]
+    fn a_seam_across_the_plane_or_a_mask_or_no_mirror_moves_the_object_whole() {
+        let mut ball = primitives::build(Primitive::Sphere, 2_000, 0.5);
+        assert!(Deform::begin_halves(&mut ball, ACROSS_X).is_none(), "a ball is one piece across X");
+        let mut one_side = two_balls();
+        assert!(Deform::begin_halves(&mut one_side, Mirror::default()).is_none(), "no mirror");
+        one_side.mask[0] = 1.0;
+        assert!(Deform::begin_halves(&mut one_side, ACROSS_X).is_none(), "a mask is begin's");
+        let mut shifted = primitives::build(Primitive::Sphere, 2_000, 0.2);
+        for p in &mut shifted.positions {
+            p.x += 1.0;
+        }
+        assert!(Deform::begin_halves(&mut shifted, ACROSS_X).is_none(), "nothing on the other side");
     }
 
     #[test]

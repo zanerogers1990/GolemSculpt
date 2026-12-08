@@ -969,6 +969,9 @@ struct Stroke {
     /// (eased, zero until it has gone anywhere).
     tip: Vec3,
     tip_heading: Vec3,
+    /// Snake Hook: the steps of the pull toward the pen's latest sample that
+    /// the frame that took the sample could not afford, laid next frame.
+    pull: Option<Pull>,
     /// How many dabs' worth (at the tuned spacing) have been laid since the
     /// last that tidied the surface (Auto Smooth, Even Out: `Params::tidy`).
     untidied: f32,
@@ -1094,7 +1097,10 @@ impl Stroke {
         let n = self.knots.len();
         let opened = n == 0 || self.last_dab.is_some() || self.done > 0;
         let walked_out = opened && self.done + 1 >= n;
-        !self.queue.is_empty() || self.seg.is_some() || ((self.lifted || self.ending) && !walked_out)
+        !self.queue.is_empty()
+            || self.seg.is_some()
+            || self.pull.is_some()
+            || ((self.lifted || self.ending) && !walked_out)
     }
 
     /// How many dabs the path still to be walked comes to at the brush's own
@@ -1105,10 +1111,39 @@ impl Stroke {
         let mut path = self.seg.as_ref().map_or(0.0, Seg::left);
         let from = (self.done + usize::from(self.seg.is_some())).min(self.knots.len());
         path += self.knots[from..].windows(2).map(|pair| pair[0].pos.distance(pair[1].pos)).sum::<f32>();
+        if !self.lays_dabs() {
+            // Snake Hook pulls the tip after each sample in one step at the
+            // least, however short the way: a waiting sample is a step, or
+            // as many as its way is long. And a pull part laid counts its
+            // steps still to come.
+            let step = (SNAKE_STEP * self.params.radius).max(0.0005) / self.world_per_px.max(1e-12);
+            let samples: f32 = self.queue.iter().map(|&(.., px)| (px / step).max(1.0)).sum();
+            return samples + self.pull.as_ref().map_or(0.0, |pull| (pull.steps - pull.done) as f32);
+        }
         path += self.queued_px * self.world_per_px;
         let radius = self.radius_at(self.pressure);
-        let step = if self.lays_dabs() { radius * self.bs.spacing } else { SNAKE_STEP * radius };
-        path / step.max(0.0005)
+        path / (radius * self.bs.spacing).max(0.0005)
+    }
+
+    /// Snake Hook, more than about a second behind (`set_widen`): the samples
+    /// waiting after the one taken off the queue that are nearer than its
+    /// wider step to the last one worked in are passed over, the pull going
+    /// straight to the first that is a step away, or the last there is. So
+    /// the tip pulls the surface along the pen's way in fewer, longer steps
+    /// and catches up, as the dabs of a brush that lays them are spaced
+    /// wider; each sample would otherwise be a step of its own, however
+    /// close to the last. Only ever while the stroke is that far behind:
+    /// with a sample or none waiting, nothing is passed over.
+    fn pass_over(&mut self, sample: &mut (PointerSample, View, f32)) {
+        if self.lays_dabs() || self.params.mask || self.widen <= 1.0 {
+            return;
+        }
+        let step = SNAKE_STEP * self.params.radius * self.widen / self.world_per_px.max(1e-12);
+        while sample.0.pos.distance(self.pointer) < step {
+            let Some(next) = self.queue.pop_front() else { break };
+            self.queued_px = (self.queued_px - next.2).max(0.0);
+            *sample = next;
+        }
     }
 
     /// Sets how wide the dabs are spaced, before more of the stroke is laid:
@@ -1197,6 +1232,33 @@ const TIDY_EVERY: f32 = 3.0;
 
 /// How far Snake Hook pulls the surface in one step, in radii.
 const SNAKE_STEP: f32 = 0.15;
+
+/// The steps of a Snake Hook pull toward one pointer sample. A sample can ask
+/// for up to 64 steps (a fast flick), each a dab over everything the tip
+/// holds; the frame lays as many as it can afford and the next frames the
+/// rest (`Sculptor::pull`), the tip catching up with the pen as a brush that
+/// lays dabs does. Everything a step depends on was settled when the sample
+/// was worked in, so the steps come out the same however many frames they
+/// are spread over.
+#[derive(Clone, Copy)]
+struct Pull {
+    /// The stroke's parameters as the sample found them.
+    params: Params,
+    /// How far each step moves the tip, and how many there are.
+    step: Vec3,
+    steps: usize,
+    /// Steps laid so far.
+    done: usize,
+    /// The way the tip was going before the sample (zero until it has gone
+    /// anywhere), and the way it turns to over the steps.
+    was: Vec3,
+    heading: Vec3,
+    /// The view the sample came with: the drag plane faces the camera.
+    normal: Vec3,
+    cam: Vec3,
+    /// The pen's share of the strength (`input::pen_strength`).
+    pressure: f32,
+}
 
 /// How much of the way to the pen's latest heading Snake Hook's tip turns
 /// with each sample: enough to follow a curve, little enough that the
@@ -1578,6 +1640,7 @@ impl Sculptor {
             grab: None,
             tip: hit.pos,
             tip_heading: Vec3::ZERO,
+            pull: None,
             untidied: 0.0,
             object_size: bounds.size().max_element().max(1e-6),
             relax,
@@ -1725,17 +1788,67 @@ impl Sculptor {
             if !Self::advance(mesh, stroke, false, pace, &mut self.dabs_applied) {
                 break;
             }
+            if stroke.pull.is_some() {
+                let finished = Self::pull(mesh, stroke, pace, &mut self.dabs_applied);
+                self.last_hit = Some(stroke.tip);
+                if !finished {
+                    break;
+                }
+            }
             if stroke.queue.is_empty() || !stroke.meter.has_room(pace) {
                 break;
             }
-            let Some((sample, view, px)) = stroke.queue.pop_front() else { break };
-            stroke.queued_px = (stroke.queued_px - px).max(0.0);
+            let Some(mut next) = stroke.queue.pop_front() else { break };
+            stroke.queued_px = (stroke.queued_px - next.2).max(0.0);
+            stroke.pass_over(&mut next);
+            let (sample, view, _) = next;
             self.work(mesh, &view, sample);
         }
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.meter.stop();
             stroke.caught_up();
         }
+    }
+
+    /// Lays the steps of Snake Hook's pull still to come (`Pull`) while the
+    /// frame can afford them; whether they are all laid. Unpaced, or with
+    /// time to spare, that is all of them at once, as it always was.
+    fn pull(mesh: &mut Mesh, stroke: &mut Stroke, pace: Pace, count: &mut u64) -> bool {
+        while let Some(pull) = stroke.pull {
+            if pull.done >= pull.steps {
+                stroke.pull = None;
+                break;
+            }
+            if !stroke.meter.has_room(pace) {
+                return false;
+            }
+            let (s, steps, was, heading) = (pull.done, pull.steps, pull.was, pull.heading);
+            let turned = |t: f32| if was == Vec3::ZERO { Vec3::ZERO } else { slerp_dir(was, heading, t) };
+            let dab = Dab {
+                center: stroke.tip,
+                normal: pull.normal,
+                dir: turned(s as f32 / steps as f32),
+                step: pull.step,
+                prev: None,
+                cam: pull.cam,
+                pressure: pull.pressure,
+                frame: alpha::Frame::NONE,
+                plane: None,
+                copy: SymOp::IDENTITY,
+                heading: if was == Vec3::ZERO { heading } else { turned((s + 1) as f32 / steps as f32) },
+                side: 1.0,
+            };
+            let p = Params { tidy: stroke.tidy_after(pull.params.dose), ..pull.params };
+            let began = Instant::now();
+            Self::apply_symmetric(mesh, stroke, &p, dab);
+            stroke.meter.dab(began.elapsed());
+            stroke.tip += pull.step;
+            *count += 1;
+            if let Some(pull) = stroke.pull.as_mut() {
+                pull.done += 1;
+            }
+        }
+        true
     }
 
     /// Works one pointer sample into the stroke: where the brush now is and,
@@ -1804,29 +1917,21 @@ impl Sculptor {
             let now = delta / len;
             let heading = if was == Vec3::ZERO { now } else { slerp_dir(was, now, SNAKE_TURN) };
             stroke.tip_heading = heading;
-            for s in 0..steps {
-                let turned = |t: f32| if was == Vec3::ZERO { Vec3::ZERO } else { slerp_dir(was, heading, t) };
-                let dab = Dab {
-                    center: stroke.tip,
-                    normal: -view.forward,
-                    dir: turned(s as f32 / steps as f32),
-                    step,
-                    prev: None,
-                    cam: view.pos,
-                    pressure,
-                    frame: alpha::Frame::NONE,
-                    plane: None,
-                    copy: SymOp::IDENTITY,
-                    heading: if was == Vec3::ZERO { heading } else { turned((s + 1) as f32 / steps as f32) },
-                    side: 1.0,
-                };
-                let p = Params { tidy: stroke.tidy_after(p.dose), ..p };
-                let began = Instant::now();
-                Self::apply_symmetric(mesh, stroke, &p, dab);
-                stroke.meter.dab(began.elapsed());
-                stroke.tip += step;
-                self.dabs_applied += 1;
-            }
+            // `pump` lays the rest of any pull before it works in a sample.
+            debug_assert!(stroke.pull.is_none());
+            stroke.pull = Some(Pull {
+                params: p,
+                step,
+                steps,
+                done: 0,
+                was,
+                heading,
+                normal: -view.forward,
+                cam: view.pos,
+                pressure,
+            });
+            let pace = self.pace;
+            Self::pull(mesh, stroke, pace, &mut self.dabs_applied);
             self.last_hit = Some(stroke.tip);
             return;
         }
@@ -2271,8 +2376,14 @@ impl Sculptor {
                 let total = kernels::layout(mesh, leaves, starts);
                 save(mesh, leaves, starts, total, saved);
                 let mut shared = std::mem::take(&mut scratch.shared);
-                shared.clear();
-                shared.resize(total, Shared::default());
+                // Cleared a leaf's stretch at a time on all threads: for a
+                // big dab it is millions of bytes, which one thread took
+                // milliseconds to clear.
+                if shared.len() < total {
+                    shared.resize(total, Shared::default());
+                }
+                shared.truncate(total);
+                kernels::each_stretch(&mut shared, starts, |_, part| part.fill(Shared::default()));
                 let mut tally = Tally::default();
                 // A copy moves the vertices of its own leaves only, unless
                 // they are too few for `Mesh::move_vertices` to share out
@@ -2365,6 +2476,8 @@ impl Sculptor {
             self.pump(mesh);
         }
         let Some(stroke) = self.stroke.as_mut() else { return };
+        // When the work that follows the frame's dabs began (`Meter::finished`).
+        let mut finishing = Instant::now();
         if stroke.lays_dabs() {
             // Detail a busy frame left unfinished, while the pointer rests.
             self.dyntopo.frame(mesh, p.radius, &|at, copies| {
@@ -2436,6 +2549,7 @@ impl Sculptor {
                 }
             }
             stroke.meter.stop();
+            finishing = Instant::now();
             if !p.mask && p.brush == Brush::Clay && !stroke.frame_centres.is_empty() {
                 let centres = std::mem::take(&mut stroke.frame_centres);
                 kernels::clay_relax(
@@ -2453,6 +2567,16 @@ impl Sculptor {
                 );
             }
         }
+        // A stroke paced by the clock brings the normals up to date here,
+        // where it can time it, rather than leaving it for the end of the
+        // frame (`Mesh::take_dirty`, which then finds nothing to do): the
+        // dabs of the next frame read the same normals either way.
+        if matches!(pace, Pace::Time(_)) && stroke.queues() {
+            mesh.flush_normals();
+        }
+        // What that and Clay's finishing pass took is what the dabs of the
+        // frames to come leave room for.
+        stroke.meter.finished(finishing.elapsed());
         stroke.frame_centres.clear();
         stroke.dabs_this_frame = 0;
         stroke.travel_this_frame = 0.0;

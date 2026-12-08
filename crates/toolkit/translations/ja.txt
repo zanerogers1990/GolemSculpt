@@ -1504,8 +1504,8 @@ ja: {what} を再び表示しました。Local View で脇に置いたものは�
 en: Local View: only {0} shown. Press / again to bring the rest back.
 ja: Local View: {0} だけを表示中です。もう一度 / を押すと残りが戻ります。
 
-en: Local View off: what it hid is back, and so is the view.
-ja: Local View を終了しました。隠していたものとビューが元に戻りました。
+en: Local View off: what it hid is back.
+ja: Local View を終了しました。隠していたものが元に戻りました。
 
 en: Local View needs a selected object that is shown.
 ja: Local View には、表示されている選択中のオブジェクトが必要です。

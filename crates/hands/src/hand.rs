@@ -27,6 +27,22 @@ const RADIUS: [f32; 4] = [0.046, 0.048, 0.045, 0.039];
 /// How far each knuckle stands toward the back: the knuckles arch across the hand.
 const ARCH: [f32; 4] = [0.0, 0.012, 0.004, -0.014];
 
+/// How far each joint of a finger turns fully bent, in radians: the big knuckle, the middle joint, the
+/// joint by the tip. A fist.
+pub const FINGER_JOINTS: [f32; 3] = [1.45, 1.75, 1.2];
+/// The same for the thumb, which folds less.
+pub const THUMB_JOINTS: [f32; 3] = [0.6, 0.85, 1.0];
+/// How far a finger's big knuckle bends back, as a fraction of its full bend the other way.
+pub const BEND_BACK: f32 = -0.3;
+/// How far a finger leans to one side at full Sideways, in radians (20 degrees).
+pub const LEAN: f32 = 0.35;
+
+/// Each joint brought into the range its slider has: the big knuckle can bend back a little, the
+/// others only forward.
+fn fix_joints(j: [f32; 3], back: f32) -> [f32; 3] {
+    [fix(j[0], back, 1.0, 0.0), fix(j[1], 0.0, 1.0, 0.0), fix(j[2], 0.0, 1.0, 0.0)]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandShape {
     pub fingers: u32,
@@ -49,9 +65,14 @@ pub struct HandShape {
     /// How round the joins are, 0 to 1.
     pub softness: f32,
     pub claws: f32,
-    /// How far each finger curls, index first, 0 straight to 1 a fist.
-    pub curl: [f32; MAX_DIGITS],
-    pub thumb_curl: f32,
+    /// How far each joint of each finger bends, index first: the big knuckle, the middle joint and the
+    /// tip joint, 0 straight to 1 closed (the big knuckle down to `BEND_BACK`, bent back).
+    pub curl: [[f32; 3]; MAX_DIGITS],
+    /// The thumb's three joints, root first, 0 to 1.
+    pub thumb_curl: [f32; 3],
+    /// How far each finger leans to one side, index first: -1 toward the thumb, 1 toward the little
+    /// finger. On top of Spread.
+    pub lean: [f32; MAX_DIGITS],
 }
 
 impl Default for HandShape {
@@ -72,8 +93,9 @@ impl Default for HandShape {
             wrist: 0.2,
             softness: 0.5,
             claws: 0.0,
-            curl: [0.0; MAX_DIGITS],
-            thumb_curl: 0.0,
+            curl: [[0.0; 3]; MAX_DIGITS],
+            thumb_curl: [0.0; 3],
+            lean: [0.0; MAX_DIGITS],
         }
     }
 }
@@ -87,11 +109,21 @@ pub enum HandPose {
     Grip,
     Fist,
     Point,
+    Peace,
+    Hook,
 }
 
 impl HandPose {
-    pub const ALL: [HandPose; 6] =
-        [HandPose::Flat, HandPose::Relaxed, HandPose::Spread, HandPose::Grip, HandPose::Fist, HandPose::Point];
+    pub const ALL: [HandPose; 8] = [
+        HandPose::Flat,
+        HandPose::Relaxed,
+        HandPose::Spread,
+        HandPose::Grip,
+        HandPose::Fist,
+        HandPose::Point,
+        HandPose::Peace,
+        HandPose::Hook,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -101,6 +133,8 @@ impl HandPose {
             HandPose::Grip => "Grip",
             HandPose::Fist => "Fist",
             HandPose::Point => "Point",
+            HandPose::Peace => "Peace",
+            HandPose::Hook => "Hook",
         }
     }
 
@@ -112,10 +146,12 @@ impl HandPose {
             HandPose::Grip => "Curled as if round a handle.",
             HandPose::Fist => "Fingers closed tight, thumb folded over.",
             HandPose::Point => "First finger straight, the others closed.",
+            HandPose::Peace => "First two fingers straight and apart, the others closed under the thumb.",
+            HandPose::Hook => "Knuckles straight, fingers bent at the middle and tip joints, as if carrying a bag.",
         }
     }
 
-    /// Sets the curls, the spread and the thumb; the hand's build is left alone.
+    /// Sets the bends, the spread, the leans and the thumb; the hand's build is left alone.
     pub fn apply(self, shape: &mut HandShape) {
         let n = shape.fingers.clamp(1, MAX_DIGITS as u32) as usize;
         let along = |i: usize| if n == 1 { 0.0 } else { i as f32 / (n - 1) as f32 };
@@ -126,19 +162,29 @@ impl HandPose {
             HandPose::Grip => (0.45, 0.08, 0.7),
             HandPose::Fist => (0.75, 0.0, 0.25),
             HandPose::Point => (0.7, 0.05, 0.3),
+            HandPose::Peace => (0.75, 0.05, 0.25),
+            HandPose::Hook => (0.1, 0.1, 0.35),
         };
         for (i, c) in shape.curl.iter_mut().enumerate() {
             *c = match self {
-                HandPose::Flat => 0.0,
-                HandPose::Relaxed => 0.2 + 0.22 * along(i).min(1.0),
-                HandPose::Spread => 0.04,
-                HandPose::Grip => 0.55,
-                HandPose::Fist => 1.0,
-                HandPose::Point if i == 0 => 0.0,
-                HandPose::Point => 1.0,
+                HandPose::Flat => [0.0; 3],
+                HandPose::Relaxed => [0.2 + 0.22 * along(i).min(1.0); 3],
+                HandPose::Spread => [0.04; 3],
+                HandPose::Grip => [0.55; 3],
+                HandPose::Fist => [1.0; 3],
+                HandPose::Point if i == 0 => [0.0; 3],
+                HandPose::Point => [1.0; 3],
+                HandPose::Peace if i < 2 && n > 2 => [0.0; 3],
+                HandPose::Peace => [1.0; 3],
+                HandPose::Hook => [0.05, 0.85, 0.75],
             };
         }
-        shape.thumb_curl = thumb_curl;
+        shape.lean = [0.0; MAX_DIGITS];
+        if self == HandPose::Peace && n > 2 {
+            // The two straight fingers part in a V.
+            (shape.lean[0], shape.lean[1]) = (-0.55, 0.45);
+        }
+        shape.thumb_curl = [thumb_curl; 3];
         shape.spread = spread;
         shape.thumb_angle = thumb_angle;
     }
@@ -180,7 +226,7 @@ impl HandStyle {
 
     /// Sets the build, keeping the pose.
     pub fn apply(self, shape: &mut HandShape) {
-        let (curl, thumb_curl, spread, thumb_angle) = (shape.curl, shape.thumb_curl, shape.spread, shape.thumb_angle);
+        let (curl, thumb_curl, spread, thumb_angle, lean) = (shape.curl, shape.thumb_curl, shape.spread, shape.thumb_angle, shape.lean);
         *shape = HandShape::default();
         match self {
             HandStyle::Human => {}
@@ -221,7 +267,7 @@ impl HandStyle {
                 shape.thumb_length = 1.15;
             }
         }
-        (shape.curl, shape.thumb_curl, shape.spread, shape.thumb_angle) = (curl, thumb_curl, spread, thumb_angle);
+        (shape.curl, shape.thumb_curl, shape.spread, shape.thumb_angle, shape.lean) = (curl, thumb_curl, spread, thumb_angle, lean);
     }
 }
 
@@ -245,8 +291,9 @@ impl HandShape {
             wrist: fix(self.wrist, 0.0, 1.0, d.wrist),
             softness: fix(self.softness, 0.0, 1.0, d.softness),
             claws: fix(self.claws, 0.0, 1.0, d.claws),
-            curl: self.curl.map(|c| fix(c, 0.0, 1.0, 0.0)),
-            thumb_curl: fix(self.thumb_curl, 0.0, 1.0, 0.0),
+            curl: self.curl.map(|j| fix_joints(j, BEND_BACK)),
+            thumb_curl: fix_joints(self.thumb_curl, 0.0),
+            lean: self.lean.map(|l| fix(l, -1.0, 1.0, 0.0)),
         }
     }
 
@@ -308,7 +355,7 @@ impl HandShape {
                 body.core.push(Shape::sphere(knuckle + Vec3::Z * thick * 0.32, radius * (0.45 + 0.45 * s.knuckles)));
             }
 
-            let fan = if n == 1 { 0.0 } else { (along - 0.5) * s.spread * 0.9 };
+            let fan = if n == 1 { 0.0 } else { (along - 0.5) * s.spread * 0.9 } + s.lean[i] * LEAN;
             let reach = 0.44 * s.finger_length * profile(LENGTH, along);
             let tip = radius * (1.0 - 0.45 * s.taper);
             let curl = s.curl[i];
@@ -318,7 +365,7 @@ impl HandShape {
                 bend: -Vec3::Z,
                 lengths: vec![reach * 0.47, reach * 0.29, (reach * 0.24 - tip).max(reach * 0.06)],
                 radii: vec![radius * 1.03, radius + (tip - radius) * 0.4, radius + (tip - radius) * 0.75, tip],
-                angles: vec![curl * 1.45, curl * 1.75, curl * 1.2],
+                angles: (0..3).map(|j| curl[j] * FINGER_JOINTS[j]).collect(),
                 knuckles: s.knuckles,
                 claw: s.claws,
                 blend: radius * 0.3,
@@ -346,7 +393,7 @@ impl HandShape {
                 bend,
                 lengths: vec![0.21 * reach, 0.165 * reach, (0.15 * reach - tip).max(0.03)],
                 radii: vec![radius * 1.15, radius * 0.98, radius * 0.95, tip],
-                angles: vec![curl * 0.6, curl * 0.85, curl * 1.0],
+                angles: (0..3).map(|j| curl[j] * THUMB_JOINTS[j]).collect(),
                 knuckles: s.knuckles,
                 claw: s.claws,
                 blend: radius * 0.3,
@@ -419,10 +466,10 @@ mod tests {
         HandPose::Fist.apply(&mut shape);
         HandStyle::Cartoon.apply(&mut shape);
         assert_eq!(shape.fingers, 3);
-        assert_eq!(shape.curl[0], 1.0);
+        assert_eq!(shape.curl[0], [1.0; 3]);
         HandPose::Point.apply(&mut shape);
         assert_eq!(shape.fingers, 3);
-        assert_eq!((shape.curl[0], shape.curl[1]), (0.0, 1.0));
+        assert_eq!((shape.curl[0], shape.curl[1]), ([0.0; 3], [1.0; 3]));
     }
 
     #[test]
@@ -433,5 +480,75 @@ mod tests {
         assert_eq!(fixed.finger_length, 1.0);
         assert_eq!(fixed.spread, 0.0);
         assert_eq!(HandShape { fingers: 0, ..shape }.sanitized().fingers, 1);
+    }
+
+    /// The middle of digit `i`'s box (the thumb comes after the fingers): it moves as the digit bends.
+    fn digit_middle(shape: &HandShape, i: usize) -> Vec3 {
+        let body = shape.body();
+        body.digits[i].bounds().center()
+    }
+
+    #[test]
+    fn each_joint_bends_on_its_own() {
+        let flat = HandShape::default();
+        let mut tip_only = flat;
+        tip_only.curl[1] = [0.0, 0.0, 1.0];
+        let mut base_only = flat;
+        base_only.curl[1] = [1.0, 0.0, 0.0];
+        let mut whole = flat;
+        whole.curl[1] = [1.0; 3];
+        let (f, t, b, w) = (digit_middle(&flat, 1), digit_middle(&tip_only, 1), digit_middle(&base_only, 1), digit_middle(&whole, 1));
+        // Bending only the tip moves the finger a little; the big knuckle swings all of it.
+        assert!(f.distance(t) > 0.005 && f.distance(t) < f.distance(b), "{f} {t} {b}");
+        assert!(b.z < f.z - 0.05, "the big knuckle carries the finger toward the palm");
+        assert!(w.distance(f) > b.distance(f) * 0.5);
+        // The other fingers stay where they were.
+        assert!(digit_middle(&flat, 0).distance(digit_middle(&tip_only, 0)) < 1e-6);
+        // A big knuckle bent back lifts the finger toward the back of the hand.
+        let mut back = flat;
+        back.curl[1] = [BEND_BACK, 0.0, 0.0];
+        assert!(digit_middle(&back, 1).z > f.z + 0.02);
+    }
+
+    #[test]
+    fn sideways_leans_a_finger_toward_the_little_finger_or_the_thumb() {
+        let flat = HandShape::default();
+        let mut out = flat;
+        out.lean[0] = 1.0;
+        let mut inward = flat;
+        inward.lean[0] = -1.0;
+        let x = |s: &HandShape| digit_middle(s, 0).x;
+        assert!(x(&out) > x(&flat) + 0.03 && x(&inward) < x(&flat) - 0.03);
+    }
+
+    #[test]
+    fn the_thumb_bends_joint_by_joint() {
+        let flat = HandShape::default();
+        let mut bent = flat;
+        bent.thumb_curl = [0.0, 0.0, 1.0];
+        let n = flat.fingers as usize;
+        assert!(digit_middle(&flat, n).distance(digit_middle(&bent, n)) > 0.005);
+    }
+
+    #[test]
+    fn joints_out_of_range_are_brought_in() {
+        let mut shape = HandShape::default();
+        shape.curl[0] = [-5.0, -1.0, f32::NAN];
+        shape.thumb_curl = [-1.0, 3.0, 0.5];
+        shape.lean[2] = 9.0;
+        let fixed = shape.sanitized();
+        assert_eq!(fixed.curl[0], [BEND_BACK, 0.0, 0.0]);
+        assert_eq!(fixed.thumb_curl, [0.0, 1.0, 0.5]);
+        assert_eq!(fixed.lean[2], 1.0);
+    }
+
+    #[test]
+    fn every_pose_builds_closed() {
+        for pose in HandPose::ALL {
+            let mut shape = HandShape::default();
+            pose.apply(&mut shape);
+            let mesh = shape.body().mesh(CELL).unwrap();
+            assert!(EdgeCensus::of(&mesh).is_closed(), "{pose:?}");
+        }
     }
 }

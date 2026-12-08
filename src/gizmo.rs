@@ -116,6 +116,62 @@ impl Orientation {
 pub enum Shape {
     Line { points: Vec<Vec2>, width: f32, color: [u8; 4] },
     Fill { points: Vec<Vec2>, color: [u8; 4] },
+    /// A few words beside the pointer: how far a drag has gone.
+    Text { at: Vec2, text: String },
+}
+
+/// Snapping for a handle drag: a move goes in steps of `step`, a turn in
+/// steps of `angle`, a resize in steps of `size`. The steps count from where
+/// the drag began, so an object moved by snapping is always a whole number
+/// of steps from where it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Snap {
+    pub on: bool,
+    /// World units (one is 10 mm).
+    pub step: f32,
+    /// Radians.
+    pub angle: f32,
+    /// A fraction: 0.1 is steps of 10 %.
+    pub size: f32,
+}
+
+impl Default for Snap {
+    fn default() -> Snap {
+        Snap { on: false, step: 0.1, angle: 15f32.to_radians(), size: 0.1 }
+    }
+}
+
+impl Snap {
+    pub const MIN_STEP: f32 = 0.001;
+    pub const MAX_STEP: f32 = 100.0;
+
+    /// Every step brought into a sensible range, whatever it was.
+    pub fn sanitized(self) -> Snap {
+        let d = Snap::default();
+        let fit = |v: f32, lo: f32, hi: f32, or: f32| if v.is_finite() { v.clamp(lo, hi) } else { or };
+        Snap {
+            on: self.on,
+            step: fit(self.step, Snap::MIN_STEP, Snap::MAX_STEP, d.step),
+            angle: fit(self.angle, 0.1f32.to_radians(), std::f32::consts::PI, d.angle),
+            size: fit(self.size, 0.01, 1.0, d.size),
+        }
+    }
+}
+
+/// `value` rounded to the nearest whole number of `step`s.
+fn round_to(value: f32, step: f32) -> f32 {
+    if step > 0.0 { (value / step).round() * step } else { value }
+}
+
+/// How far a drag has gone, for the words beside the pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Amount {
+    /// World units along the arrow.
+    Move(f32),
+    /// Degrees round the ring.
+    Turn(f32),
+    /// How many times the size it was.
+    Size(f32),
 }
 
 /// A place, turn and size.
@@ -623,9 +679,54 @@ pub struct Drag {
     /// How many times bigger, for a scale.
     factor: f32,
     last_px: Vec2,
+    /// The steps the drag snaps to, while it snaps. `travel` and `factor`
+    /// stay where the pointer has taken them; only what they do is rounded,
+    /// so switching snapping off mid-drag puts things back under the pointer.
+    snap: Option<Snap>,
 }
 
 impl Drag {
+    /// Snaps to `snap`'s steps from now on, or stops snapping (None).
+    /// Works the placements out again at once, so holding or letting go of
+    /// the key that switches snapping shows without moving the pointer.
+    pub fn set_snap(&mut self, snap: Option<Snap>) {
+        if self.snap != snap {
+            self.snap = snap;
+            self.place();
+        }
+    }
+
+    pub fn snapping(&self) -> bool {
+        self.snap.is_some()
+    }
+
+    /// The distance or angle the drag stands at, snapped if it snaps.
+    fn travel_now(&self) -> f32 {
+        match (self.snap, self.handle) {
+            (Some(s), Handle::Move(_)) => round_to(self.travel, s.step),
+            (Some(s), Handle::Rotate(_)) => round_to(self.travel, s.angle),
+            _ => self.travel,
+        }
+    }
+
+    /// The scale factor the drag stands at, snapped if it snaps. Never
+    /// rounded down to nothing: the smallest is one step.
+    fn factor_now(&self) -> f32 {
+        match (self.snap, self.handle) {
+            (Some(s), Handle::Scale(_) | Handle::Uniform) => (1.0 + round_to(self.factor - 1.0, s.size)).max(s.size),
+            _ => self.factor,
+        }
+    }
+
+    /// How far the drag has gone, as it is applied.
+    pub fn amount(&self) -> Amount {
+        match self.handle {
+            Handle::Move(_) => Amount::Move(self.travel_now()),
+            Handle::Rotate(_) => Amount::Turn(self.travel_now().to_degrees()),
+            Handle::Scale(_) | Handle::Uniform => Amount::Size(self.factor_now()),
+        }
+    }
+
     /// A drag of one object's gizmo.
     #[cfg(test)]
     pub fn begin(handle: Handle, frame: Frame, object: &Object, view: &View, px: Vec2) -> Drag {
@@ -660,6 +761,7 @@ impl Drag {
             travel: 0.0,
             factor: 1.0,
             last_px: px,
+            snap: None,
         };
         match handle {
             Handle::Move(_) | Handle::Scale(_) => drag.start_value = drag.along_axis(view, px).unwrap_or(0.0),
@@ -749,13 +851,14 @@ impl Drag {
     /// round or away from the pivot are exactly zero for it.
     fn place(&mut self) {
         let pivot = self.frame.pivot;
+        let (travel, factor) = (self.travel_now(), self.factor_now());
         for (now, start) in self.now.iter_mut().zip(&self.start) {
             let from = start.placement;
             *now = from;
             match self.handle {
-                Handle::Move(_) => now.position = from.position + self.axis * self.travel,
+                Handle::Move(_) => now.position = from.position + self.axis * travel,
                 Handle::Rotate(_) => {
-                    let spin = Quat::from_axis_angle(self.axis, self.travel);
+                    let spin = Quat::from_axis_angle(self.axis, travel);
                     now.position = pivot + spin * (from.position - pivot);
                     if start.turns {
                         now.rotation = (spin * from.rotation).normalize();
@@ -765,12 +868,12 @@ impl Drag {
                     // The set spreads along the pulled axis as each member
                     // grows, so several objects scale as one body.
                     let along = (from.position - pivot).dot(self.axis);
-                    now.position = from.position + self.axis * (along * (self.factor - 1.0));
-                    now.scale[i] = (from.scale[i] * self.factor).max(MIN_SCALE);
+                    now.position = from.position + self.axis * (along * (factor - 1.0));
+                    now.scale[i] = (from.scale[i] * factor).max(MIN_SCALE);
                 }
                 Handle::Uniform if start.scales => {
-                    now.position = pivot + (from.position - pivot) * self.factor;
-                    now.scale = (from.scale * self.factor).max(Vec3::splat(MIN_SCALE));
+                    now.position = pivot + (from.position - pivot) * factor;
+                    now.scale = (from.scale * factor).max(Vec3::splat(MIN_SCALE));
                 }
                 Handle::Scale(_) | Handle::Uniform => {}
             }
@@ -798,15 +901,15 @@ impl Drag {
         let axis = self.axis.as_dvec3();
         let about = |m: DMat4| DMat4::from_translation(pivot) * m * DMat4::from_translation(-pivot);
         match self.handle {
-            Handle::Move(_) => DMat4::from_translation(axis * self.travel as f64),
-            Handle::Rotate(_) => about(DMat4::from_axis_angle(axis, self.travel as f64)),
+            Handle::Move(_) => DMat4::from_translation(axis * self.travel_now() as f64),
+            Handle::Rotate(_) => about(DMat4::from_axis_angle(axis, self.travel_now() as f64)),
             Handle::Scale(_) => {
                 // Stretch along one line: only the part of a point's offset
                 // that lies along the axis grows.
                 let along = DMat3::from_cols(axis * axis.x, axis * axis.y, axis * axis.z);
-                about(DMat4::from_mat3(DMat3::IDENTITY + along * (self.factor as f64 - 1.0)))
+                about(DMat4::from_mat3(DMat3::IDENTITY + along * (self.factor_now() as f64 - 1.0)))
             }
-            Handle::Uniform => about(DMat4::from_scale(DVec3::splat(self.factor as f64))),
+            Handle::Uniform => about(DMat4::from_scale(DVec3::splat(self.factor_now() as f64))),
         }
     }
 
@@ -816,7 +919,7 @@ impl Drag {
     /// pointer, and a scale that did would chase its own spread.
     pub fn shown_frame(&self) -> Frame {
         match self.handle {
-            Handle::Move(_) => Frame { pivot: self.frame.pivot + self.axis * self.travel, ..self.frame },
+            Handle::Move(_) => Frame { pivot: self.frame.pivot + self.axis * self.travel_now(), ..self.frame },
             _ => self.frame,
         }
     }
@@ -1085,5 +1188,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_snapping_drag_moves_turns_and_sizes_in_whole_steps() {
+        let target = [at(Vec3::new(0.2, 0.1, -0.3))];
+        let start = target[0].placement;
+        let view = view(25.0, 20.0);
+        let px = |p: Vec3| view.project(p).unwrap();
+        let frame = Frame::on(&target, Orientation::Global, Handles::ALL, &view, 1.0).unwrap();
+        let snap = Snap { on: true, step: 0.25, angle: 15f32.to_radians(), size: 0.1 };
+
+        // Move: a third of a unit along X comes out as one step of a quarter.
+        let mut drag = Drag::on(Handle::Move(0), frame, &target, &view, px(start.position + frame.axis(0) * frame.arm));
+        drag.update(&view, px(start.position + frame.axis(0) * (frame.arm + 0.33)));
+        let free = drag.placements()[0].position.x - start.position.x;
+        drag.set_snap(Some(snap));
+        let snapped = drag.placements()[0].position.x - start.position.x;
+        assert!((free - 0.33).abs() < 0.02, "{free}");
+        assert!((snapped - 0.25).abs() < 1e-5, "{snapped}");
+        assert_eq!(drag.amount(), Amount::Move(0.25));
+        assert!(drag.shown_frame().pivot.distance(start.position + Vec3::X * 0.25) < 1e-5);
+        // Letting go of snapping puts it back under the pointer.
+        drag.set_snap(None);
+        assert!((drag.placements()[0].position.x - start.position.x - free).abs() < 1e-6);
+
+        // Turn: the angle is always a whole number of 15 degree steps.
+        let ring = |a: f32| start.position + (frame.axis(0) * a.cos() + frame.axis(1) * a.sin()) * frame.arm * RING;
+        let mut drag = Drag::on(Handle::Rotate(2), frame, &target, &view, px(ring(0.3)));
+        drag.set_snap(Some(snap));
+        drag.update(&view, px(ring(0.3 + 0.6)));
+        let Amount::Turn(degrees) = drag.amount() else { panic!() };
+        assert!((degrees / 15.0 - (degrees / 15.0).round()).abs() < 1e-3 && degrees.abs() > 1.0, "{degrees}");
+
+        // Size: steps of 10 %, and the world change agrees with the placement.
+        let cube = start.position + frame.scale_axis(0) * frame.arm * SCALE_CUBE;
+        let mut drag = Drag::on(Handle::Scale(0), frame, &target, &view, px(cube));
+        drag.set_snap(Some(snap));
+        drag.update(&view, px(start.position + frame.scale_axis(0) * frame.arm * SCALE_CUBE * 1.37));
+        let x = drag.placements()[0].scale.x;
+        assert!(((x - 1.0) / 0.1 - ((x - 1.0) / 0.1).round()).abs() < 1e-3 && x > 1.05, "{x}");
+        let by_delta = drag.world_delta().as_mat4().transform_point3(start.position + Vec3::X * 0.5);
+        assert!(by_delta.distance(start.position + Vec3::X * 0.5 * x) < 1e-4);
+    }
+
+    #[test]
+    fn snapping_never_sizes_down_to_nothing_and_odd_steps_are_brought_into_range() {
+        let target = [at(Vec3::ZERO)];
+        let view = view(0.0, 0.0);
+        let frame = Frame::on(&target, Orientation::Global, Handles::ALL, &view, 1.0).unwrap();
+        let mut drag = Drag::on(Handle::Uniform, frame, &target, &view, Vec2::new(400.0, 300.0));
+        drag.set_snap(Some(Snap { on: true, step: 1.0, angle: 1.0, size: 0.5 }));
+        drag.update(&view, Vec2::new(400.0, 300.0 + 230.0));
+        assert_eq!(drag.amount(), Amount::Size(0.5));
+        let odd = Snap { on: true, step: f32::NAN, angle: -3.0, size: 40.0 }.sanitized();
+        assert_eq!(odd.step, Snap::default().step);
+        assert!(odd.angle > 0.0 && odd.size == 1.0);
     }
 }

@@ -1504,8 +1504,8 @@ es: Se vuelve a mostrar {what}. Lo que Local View apartó vuelve cuando sales de
 en: Local View: only {0} shown. Press / again to bring the rest back.
 es: Local View: solo se muestra {0}. Pulsa / de nuevo para recuperar el resto.
 
-en: Local View off: what it hid is back, and so is the view.
-es: Local View desactivado: lo que ocultó ha vuelto, y la vista también.
+en: Local View off: what it hid is back.
+es: Local View desactivado: lo que ocultó ha vuelto.
 
 en: Local View needs a selected object that is shown.
 es: Local View necesita un objeto seleccionado que esté visible.

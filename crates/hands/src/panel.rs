@@ -7,6 +7,7 @@ use sculpt_toolkit::theme::{self, ACCENT, ButtonStyle};
 use sculpt_toolkit::{Color32, Ctx};
 
 use crate::tool::{HandTool, Kind, MAX_DETAIL, MIN_DETAIL, Side};
+use crate::hand::BEND_BACK;
 use crate::{FootPose, FootShape, FootStyle, HandPose, HandShape, HandStyle, MAX_DIGITS};
 
 /// A warm flesh tone, apart from the Lathe's amber and the Tube's blue.
@@ -14,6 +15,7 @@ const ACCENT_HANDS: Color32 = Color32::from_rgb(232, 150, 120);
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Gizmo", "Move, turn, size"),
+    ("Ctrl + gizmo drag", "Snap to even steps"),
     ("Double-tap a slider", "Type a value"),
     ("Enter", "Accept"),
     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo a change"),
@@ -50,6 +52,11 @@ fn slide_all(ui: &mut egui::Ui, cx: &Ctx, label: &str, curls: &mut [f32], range:
     if average != before {
         curls.iter_mut().for_each(|c| *c = average);
     }
+}
+
+/// Sideways as the angle it leans: below 0 toward the thumb.
+fn lean_degrees(v: f32) -> String {
+    format!("{:.0}°", v * crate::hand::LEAN.to_degrees())
 }
 
 fn finger_name(i: usize, n: usize) -> String {
@@ -89,7 +96,7 @@ impl HandTool {
             self.accept_rows(ui, cx);
         });
         match kind {
-            Kind::Hand => fresh |= hand_sliders(ui, cx, &mut setup.hand),
+            Kind::Hand => fresh |= hand_sliders(ui, cx, &mut setup.hand, &mut self.picked),
             Kind::Foot => fresh |= foot_sliders(ui, cx, &mut setup.foot),
         }
         theme::category(ui, "Hand & Foot Shortcuts", theme::KEY, "", false, |ui| theme::shortcuts(ui, SHORTCUTS));
@@ -230,7 +237,10 @@ fn foot_presets(ui: &mut egui::Ui, cx: &Ctx, foot: &mut FootShape) -> bool {
     fresh
 }
 
-fn hand_sliders(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape) -> bool {
+/// Which digit the Finger by Finger card is on: `THUMB`, or a finger by its place, index first.
+pub(crate) const THUMB: usize = usize::MAX;
+
+fn hand_sliders(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape, picked: &mut usize) -> bool {
     let mut fresh = false;
     let n = h.fingers.clamp(1, MAX_DIGITS as u32) as usize;
     theme::category(ui, "Fingers", ACCENT_HANDS, &format!("{n}"), true, |ui| {
@@ -245,8 +255,8 @@ fn hand_sliders(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape) -> bool {
         slide(ui, cx, "Thickness", &mut h.finger_thickness, 0.5..=2.0, percent, "How thick the fingers and thumb are.");
         slide(ui, cx, "Taper", &mut h.taper, 0.0..=1.0, percent, "How much thinner the fingertips are than the bases.");
         slide(ui, cx, "Spread", &mut h.spread, 0.0..=1.0, percent, "How far the fingers fan apart.");
-        let curls = &mut h.curl[..n];
-        slide_all(ui, cx, "Curl", curls, 0.0..=1.0, "How far every finger curls toward the palm: 0% straight, 100% a fist. Set fingers one by one under Each Finger.");
+        let curls = h.curl[..n].as_flattened_mut();
+        slide_all(ui, cx, "Curl", curls, 0.0..=1.0, "How far every finger curls toward the palm: 0% straight, 100% a fist. Bend fingers one by one, joint by joint, under Finger by Finger.");
         slide(ui, cx, "Knuckles", &mut h.knuckles, 0.0..=1.0, percent, "How much the knuckles stand out.");
         slide(ui, cx, "Claws", &mut h.claws, 0.0..=1.0, percent, "Claws growing from the tips. 0% is none.");
     });
@@ -254,7 +264,7 @@ fn hand_sliders(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape) -> bool {
         ui.add_enabled_ui(h.thumb, |ui| {
             slide(ui, cx, "Thumb Length", &mut h.thumb_length, 0.5..=1.6, percent, "Thumb length against an ordinary hand's.");
             slide(ui, cx, "Thumb Angle", &mut h.thumb_angle, 0.0..=1.0, percent, "How far the thumb swings out from the hand.");
-            slide(ui, cx, "Thumb Curl", &mut h.thumb_curl, 0.0..=1.0, percent, "How far the thumb folds across the palm.");
+            slide_all(ui, cx, "Thumb Curl", &mut h.thumb_curl, 0.0..=1.0, "How far the thumb folds across the palm. Bend it joint by joint under Finger by Finger.");
         });
         slide(ui, cx, "Palm Width", &mut h.palm_width, 0.6..=1.6, percent, "How wide the palm is.");
         slide(ui, cx, "Palm Length", &mut h.palm_length, 0.6..=1.5, percent, "How long the palm is, wrist to knuckles.");
@@ -262,12 +272,74 @@ fn hand_sliders(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape) -> bool {
         slide(ui, cx, "Wrist Length", &mut h.wrist, 0.0..=1.0, percent, "How much forearm comes with the hand, to join an arm to.");
         slide(ui, cx, "Softness", &mut h.softness, 0.0..=1.0, percent, "How round the joins are where the fingers and pads meet the palm.");
     });
-    theme::category(ui, "Each Finger", ACCENT_HANDS, "", false, |ui| {
-        theme::hint(ui, "How far each one curls: 0% straight, 100% closed.");
-        for i in 0..n {
-            let label = finger_name(i, n);
-            slide(ui, cx, &label, &mut h.curl[i], 0.0..=1.0, percent, "How far this finger curls toward the palm.");
+    fresh |= finger_by_finger(ui, cx, h, picked);
+    fresh
+}
+
+/// One finger or the thumb at a time: pick it, then bend it joint by joint.
+fn finger_by_finger(ui: &mut egui::Ui, cx: &Ctx, h: &mut HandShape, picked: &mut usize) -> bool {
+    let mut fresh = false;
+    let n = h.fingers.clamp(1, MAX_DIGITS as u32) as usize;
+    // A pick that is no longer there (fewer fingers, the thumb taken off) falls back to the first finger.
+    if (*picked == THUMB && !h.thumb) || (*picked != THUMB && *picked >= n) {
+        *picked = 0;
+    }
+    let name = |d: usize| if d == THUMB { "Thumb".to_owned() } else { finger_name(d, n) };
+    theme::category(ui, "Finger by Finger", ACCENT_HANDS, &name(*picked), true, |ui| {
+        theme::hint(ui, "Pick a finger, then bend it joint by joint.");
+        let digits: Vec<usize> = h.thumb.then_some(THUMB).into_iter().chain(0..n).collect();
+        for row in digits.chunks(3) {
+            ui.horizontal(|ui| {
+                let w = theme::row_width(ui, 3, 6.0);
+                for &d in row {
+                    let style = ButtonStyle { active: (*picked == d).then(ACCENT), ..Default::default() };
+                    let help = format!("Bend the {} on its own.", name(d).to_lowercase());
+                    if theme::tip(theme::button(ui, w, &name(d), style), cx.tips, &help).clicked() {
+                        *picked = d;
+                    }
+                }
+            });
         }
+        theme::heading(ui, &name(*picked));
+        let joints = if *picked == THUMB { &mut h.thumb_curl } else { &mut h.curl[*picked] };
+        slide_all(ui, cx, "Curl", joints, 0.0..=1.0, "Bends all three joints together: 0% straight, 100% closed.");
+        let back = if *picked == THUMB { 0.0 } else { BEND_BACK };
+        let help = if *picked == THUMB {
+            "The thumb's root, down by the wrist: folds the whole thumb in across the palm."
+        } else {
+            "The big knuckle where the finger leaves the palm: swings the whole finger. Below 0% bends it back."
+        };
+        slide(ui, cx, "Base Joint", &mut joints[0], back..=1.0, percent, help);
+        slide(ui, cx, "Middle Joint", &mut joints[1], 0.0..=1.0, percent, "The joint in the middle: bends the last two parts.");
+        slide(ui, cx, "Tip Joint", &mut joints[2], 0.0..=1.0, percent, "The joint nearest the tip: bends only the tip.");
+        if *picked == THUMB {
+            slide(ui, cx, "Swing Out", &mut h.thumb_angle, 0.0..=1.0, percent, "How far the thumb swings out from the hand (the same as Thumb Angle).");
+        } else {
+            let help = "Leans the finger to one side: below 0 toward the thumb, above toward the little finger. On top of Spread.";
+            slide(ui, cx, "Sideways", &mut h.lean[*picked], -1.0..=1.0, lean_degrees, help);
+        }
+        ui.horizontal(|ui| {
+            let w = theme::row_width(ui, 2, 6.0);
+            let r = theme::button(ui, w, "Straighten", ButtonStyle::default());
+            if theme::tip(r, cx.tips, "Puts this one straight again. Undoable (Ctrl+Z).").clicked() {
+                if *picked == THUMB {
+                    h.thumb_curl = [0.0; 3];
+                } else {
+                    h.curl[*picked] = [0.0; 3];
+                    h.lean[*picked] = 0.0;
+                }
+                fresh = true;
+            }
+            ui.add_enabled_ui(*picked != THUMB && n > 1, |ui| {
+                let r = theme::button(ui, w, "Same for All", ButtonStyle::default());
+                let help = "Bends every finger the way this one is bent (not the thumb). Undoable (Ctrl+Z).";
+                if theme::tip(r, cx.tips, help).clicked() {
+                    let bend = h.curl[*picked];
+                    h.curl[..n].iter_mut().for_each(|c| *c = bend);
+                    fresh = true;
+                }
+            });
+        });
     });
     fresh
 }

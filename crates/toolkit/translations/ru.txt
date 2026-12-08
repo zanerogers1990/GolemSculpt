@@ -1504,8 +1504,8 @@ ru: Снова показано: {what}. То, что Local View отложил 
 en: Local View: only {0} shown. Press / again to bring the rest back.
 ru: Local View: показано только {0}. Нажмите / ещё раз, чтобы вернуть остальное.
 
-en: Local View off: what it hid is back, and so is the view.
-ru: Local View выключен: скрытое вернулось, и вид тоже.
+en: Local View off: what it hid is back.
+ru: Local View выключен: скрытое вернулось.
 
 en: Local View needs a selected object that is shown.
 ru: Для Local View нужен выбранный видимый объект.

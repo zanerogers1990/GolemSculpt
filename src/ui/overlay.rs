@@ -126,6 +126,19 @@ pub fn transform_gizmo(ctx: &egui::Context, shapes: &[crate::gizmo::Shape]) {
             Shape::Fill { points, color } => {
                 p.add(egui::Shape::convex_polygon(points.iter().map(at).collect(), tint(color), Stroke::NONE));
             }
+            // How far a drag has gone, on a dark plate below and right of the pointer.
+            Shape::Text { at: point, text } => {
+                let galley = p.layout_no_wrap(text.clone(), theme::bold(13.0), Color32::WHITE);
+                let screen = ctx.content_rect();
+                let size = galley.size();
+                let pad = vec2(7.0, 3.0);
+                let want = at(point) + vec2(22.0, 18.0);
+                let left = want.x.min(screen.right() - size.x - pad.x - 4.0);
+                let top = want.y.min(screen.bottom() - size.y - pad.y - 4.0);
+                let corner = pos2(left, top);
+                p.rect_filled(Rect::from_min_size(corner, size).expand2(pad), 5.0, Color32::from_black_alpha(185));
+                p.galley(corner, galley, Color32::WHITE);
+            }
         }
     }
 }

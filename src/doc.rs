@@ -87,6 +87,12 @@ pub struct Options {
     pub theme: usize,
     /// Which way the transform gizmo's arrows and rings point.
     pub gizmo_axes: crate::gizmo::Orientation,
+    /// Snapping for gizmo drags: on or off, and the steps (Transform card,
+    /// ui/snap.rs). Kept in the settings file.
+    pub snap: crate::gizmo::Snap,
+    /// Dragging a "Right" part brings its "Left" twin along, mirrored (ui/pair.rs,
+    /// app/pair_move.rs). Kept in the settings file.
+    pub pair_move: bool,
     /// Edit Pivot: the gizmo moves and turns the active object's pivot, not
     /// the object (app/pivot.rs). Not kept between runs, and off again when
     /// the Transform tool is put away.
@@ -152,6 +158,8 @@ impl Default for Options {
             bake: Default::default(),
             theme: 0,
             gizmo_axes: Default::default(),
+            snap: Default::default(),
+            pair_move: true,
             edit_pivot: false,
             look: Look::default(),
             quality: Default::default(),

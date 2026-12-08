@@ -470,6 +470,10 @@ pub struct Renderer {
     /// Off, the pulses and the tools' previews are left out: the clean view,
     /// and pictures drawn for a recording.
     pub overlays: bool,
+    /// With the overlays off, still draw the tools' previews: the timelapse
+    /// films a tool at work (timelapse/tool_use.rs). The pulses and the
+    /// rest of the overlays stay out.
+    pub picture_previews: bool,
     /// Set by anything that changes the picture in a way the scene key
     /// cannot see (a new matcap or HDRI picture): the next frame is drawn
     /// afresh rather than copied (see cache.rs).
@@ -852,6 +856,7 @@ impl Renderer {
             groups: groups::Layer::new(gpu),
             references: references::Layer::new(gpu),
             overlays: true,
+            picture_previews: false,
             scene_dirty: false,
             forced: 0,
             uploads: cache::Stamp::default(),
@@ -1654,7 +1659,9 @@ impl Renderer {
         let bloom = settings.bloom && settings.bloom_intensity > 0.0;
         // The reference pictures are a view aid: never in a picture made to keep.
         let references = self.references.active() && !self.picture;
-        let overlaid = (self.overlays && (self.flash.active() || self.previews.active()))
+        let show_previews = (self.overlays || self.picture_previews) && self.previews.active();
+        let overlaid = (self.overlays && self.flash.active())
+            || show_previews
             || self.groups.active()
             || self.wire.active()
             || self.spheres.active()
@@ -1696,7 +1703,7 @@ impl Renderer {
         self.groups.draw(gpu, &mut pass, &globals.view_proj, &self.meshes, objects, items, &in_view, opts.show_backfaces);
         self.wire.draw(gpu, &mut pass, globals, &self.meshes, objects, items);
         self.spheres.draw(&mut pass);
-        if self.overlays {
+        if show_previews {
             self.previews.draw(&mut pass);
         }
         drop(pass);
@@ -1771,6 +1778,7 @@ impl Renderer {
             settings.aperture,
             flag(settings.bloom),
             flag(self.overlays),
+            flag(self.picture_previews),
             flag(self.wire.enabled),
             flag(self.groups.enabled),
             flag(opts.show_backfaces),
@@ -1784,7 +1792,7 @@ impl Renderer {
             // The SSpheres by what they show, not by how often it was sent:
             // a render's view and the window's take turns sending theirs.
             self.spheres.stamp.content(),
-            if self.overlays { self.previews.stamp.count() } else { 0 },
+            if self.overlays || self.picture_previews { self.previews.stamp.count() } else { 0 },
             self.wire.stamp.count(),
             self.groups.stamp.count(),
             if self.picture { 0 } else { self.references.stamp.count() },

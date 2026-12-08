@@ -166,6 +166,61 @@ fn the_zbrush_preset_puts_zbrushs_keys_where_a_zbrush_hand_expects_them() {
 }
 
 #[test]
+fn the_mask_commands_ship_on_ctrl_keys_and_none_on_a_bare_key() {
+    let keys = shipped();
+    assert_eq!(keys.command(&chord("Ctrl + I")), Some("mask_invert"));
+    assert_eq!(keys.command(&chord("Ctrl + Shift + A")), Some("mask_clear"));
+    assert_eq!(keys.command(&chord("Ctrl + Up")), Some("mask_grow"));
+    assert_eq!(keys.command(&chord("Ctrl + Down")), Some("mask_shrink"));
+    assert_eq!(keys.command(&chord("I")), Some("eyedropper"), "the bare I is still the eyedropper's");
+    for c in keys.commands().iter().filter(|c| c.group == "Masking") {
+        assert!(c.shipped.iter().all(|k| k.ctrl), "{} ships on a key with no Ctrl", c.id);
+    }
+    assert!(keys.keys("mirror_y").is_empty() && keys.keys("mirror_z").is_empty());
+}
+
+/// A settings file written before the mask commands had keys meets them:
+/// what the person changed stays as they had it, a key they gave to another
+/// command stays that command's, and the rest of the new keys arrive.
+#[test]
+fn a_new_shipped_key_never_takes_one_a_person_already_chose() {
+    // Written by an older version: Frame on Ctrl + I, Decimate on Ctrl + Up,
+    // Grow the mask on G (which takes it from the gizmo), a deleted brush on
+    // Ctrl + Down.
+    let changes: BTreeMap<String, Vec<String>> = [
+        ("frame", vec!["Ctrl + I"]),
+        ("decimate", vec!["Ctrl + Up"]),
+        ("mask_grow", vec!["Shift + G"]),
+        ("transform", vec![]),
+        ("brush:Gone", vec!["Ctrl + Down"]),
+    ]
+    .into_iter()
+    .map(|(id, keys)| (id.to_owned(), keys.into_iter().map(str::to_owned).collect()))
+    .collect();
+    let mut keys = shipped();
+    keys.take_changes(&changes);
+    assert_eq!(keys.command(&chord("Ctrl + I")), Some("frame"), "their Ctrl + I stays Frame's");
+    assert!(keys.keys("mask_invert").is_empty(), "so Invert has no key for them");
+    assert!(keys.is_shipped("mask_invert"), "and nothing new is written for it");
+    assert_eq!(keys.command(&chord("Ctrl + Up")), Some("decimate"));
+    assert_eq!(keys.keys("mask_grow"), vec![chord("Shift + G")], "a key they chose for Grow stays");
+    assert_eq!(keys.command(&chord("Ctrl + Shift + A")), Some("mask_clear"), "an unclaimed new key arrives");
+    assert_eq!(keys.command(&chord("Ctrl + Down")), Some("mask_shrink"), "a deleted brush holds no key");
+    assert_eq!(keys.changes(), changes, "the settings file comes back out as it went in");
+
+    // Given its key back on the card, Invert takes it from Frame.
+    assert_eq!(keys.set("mask_invert", Some(chord("Ctrl + I"))).as_deref(), Some("frame"));
+    assert_eq!(keys.command(&chord("Ctrl + I")), Some("mask_invert"));
+    assert!(keys.keys("frame").is_empty());
+    assert!(keys.is_shipped("mask_invert") && keys.is_shipped("frame"));
+    // Or Frame put back as it ships: its old key frees Invert's again.
+    let mut again = shipped();
+    again.take_changes(&changes);
+    again.reset("frame");
+    assert_eq!(again.command(&chord("Ctrl + I")), Some("mask_invert"));
+}
+
+#[test]
 fn a_renamed_library_keeps_the_changes_and_a_brush_comes_back_with_its_key() {
     let mut keys = shipped();
     keys.set("brush:My Trim", Some(chord("Shift + T")));
