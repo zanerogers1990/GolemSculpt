@@ -72,6 +72,7 @@ mod older;
 mod apply_scale;
 mod behind;
 mod origin;
+mod fingers;
 mod pen;
 mod pivot;
 mod pose;
@@ -298,6 +299,13 @@ struct Input {
     /// A touch event has carried pressure this session: Windows Ink reports
     /// the pen, and WinTab's packets are ignored from here on (app/wintab.rs).
     ink_seen: bool,
+    /// Fingers on a touch screen, which steer the view (app/fingers.rs).
+    fingers: fingers::Fingers,
+    /// The times the pen's points are given, evened out (app/pen.rs).
+    pen_clock: pen::PenClock,
+    /// The time to give the pointer sample being made, if not now: a pen
+    /// point's, from `pen_clock`.
+    sample_time: Option<f64>,
     /// The tip's pressure as of the latest WinTab packet, or `None` with the
     /// tip up: what a stroke begun by a mouse press draws at.
     wintab_tip: Option<f32>,
@@ -493,6 +501,8 @@ impl App {
         running.stop_on_graphics_fault();
         // Pen pressure through WinTab that no pointer event carried (app/wintab.rs).
         running.wintab_poll();
+        // The view eases after the fingers on a touch screen (app/fingers.rs).
+        running.finger_step();
         // The question about unsaved work was answered with a way to close.
         if running.quitting() {
             event_loop.exit();
@@ -668,6 +678,9 @@ impl Running {
                 pen_pressure: None,
                 pen_touch: None,
                 ink_seen: false,
+                fingers: Default::default(),
+                pen_clock: Default::default(),
+                sample_time: None,
                 wintab_tip: None,
                 last_click: None,
                 on_control: None,
@@ -1016,7 +1029,8 @@ impl Running {
                 self.doc.camera.zoom(factor, self.view_depth, self.scene_size, anchor);
             }
             Drag::Sculpt => {
-                self.input.samples.push(PointerSample { pos, pressure, time: self.time() });
+                let time = self.input.sample_time.unwrap_or_else(|| self.time());
+                self.input.samples.push(PointerSample { pos, pressure, time });
             }
             Drag::None | Drag::Ui | Drag::Spheres | Drag::Gizmo => {}
         }
@@ -1064,7 +1078,8 @@ impl Running {
             MouseButton::Left | MouseButton::Right if self.mask_box_takes_press(button) => self.mask_box_pressed(button),
             MouseButton::Left | MouseButton::Right => {
                 let invert = mods.control_key() || button == MouseButton::Right;
-                let sample = PointerSample { pos, pressure, time: self.time() };
+                let time = self.input.sample_time.unwrap_or_else(|| self.time());
+                let sample = PointerSample { pos, pressure, time };
                 self.sync_view();
                 // Only the active object takes strokes, and only where no
                 // other object is in front of it.

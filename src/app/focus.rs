@@ -76,6 +76,8 @@ impl Running {
         self.transform_released();
         self.tools_focus_lost();
         self.input.mask_box = None;
+        // No lift will come for fingers on the glass (app/fingers.rs).
+        self.input.fingers.clear();
         let stroke = self.input.drag == Drag::Sculpt;
         let keys = let_go(&mut self.input, &mut self.doc, &self.local);
         if stroke {

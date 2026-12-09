@@ -82,11 +82,128 @@ pub(super) fn touched(input: &mut Input, meter: &mut PenMeter, touch: &Touch) ->
     }
 }
 
+/// The furthest back [`PenClock`] dates a point from when it arrived.
+const MOST_LATE: f64 = 0.05;
+
+/// The times a stroke's pen points are given: when the pen read them, as
+/// near as can be told, not when they reached the window.
+///
+/// A pen shown through a tablet over a cable or Wi-Fi (SuperDisplay) is read
+/// evenly, about 120 times a second, but its points arrive in bursts: half
+/// of them under 2 ms after the one before, then nothing for 25 to 50 ms.
+/// Stamped as they arrived, a burst looked to the stroke like no time at all
+/// and the point after a gap like a long one, and what the stroke paces by
+/// time went in steps: the pressure filter (sculpt/input.rs) all but stood
+/// still through a burst and then jumped most of the way, Lazy Mouse's
+/// pressure the same. That was the pen's roughness.
+///
+/// So each point is dated one interval after the one before, the interval
+/// being the stroke's own so far (its time over its points), but never
+/// later than it arrived nor more than [`MOST_LATE`] before. A pen that
+/// arrives evenly (the Huion's) keeps its own times. Only the stamps change:
+/// every point is still used the moment it arrives.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PenClock {
+    first: f64,
+    last: f64,
+    count: u32,
+}
+
+impl PenClock {
+    /// The stroke's first point, arriving at `now`.
+    pub(super) fn start(&mut self, now: f64) -> f64 {
+        *self = PenClock { first: now, last: now, count: 0 };
+        now
+    }
+
+    /// The next point, arriving at `now`: the time to give it.
+    pub(super) fn next(&mut self, now: f64) -> f64 {
+        self.count += 1;
+        let interval = ((now - self.first) / f64::from(self.count)).clamp(1.0 / 480.0, 1.0 / 60.0);
+        let time = (self.last + interval).clamp(now - MOST_LATE, now);
+        self.last = time;
+        time
+    }
+}
+
+/// How evenly one stroke's pen points came, written to the log as it ends:
+/// a pen shown through a tablet over a cable or Wi-Fi (SuperDisplay) can
+/// arrive in bursts, with gaps, or with its pressure jumping, and each of
+/// those feels rough in its own way.
+#[derive(Clone, Copy, Debug, Default)]
+struct StrokeTiming {
+    moves: u32,
+    first: f64,
+    last: f64,
+    longest_gap: f64,
+    /// Gaps over 25 ms: more than a frame and a half at 60 a second.
+    long_gaps: u32,
+    /// Moves that came less than 2 ms after the one before: a burst.
+    bunched: u32,
+    last_at: Vec2,
+    longest_step: f32,
+    last_pressure: Option<f32>,
+    biggest_pressure_jump: f32,
+}
+
+thread_local! {
+    static STROKE: std::cell::Cell<StrokeTiming> = std::cell::Cell::new(StrokeTiming::default());
+}
+
+fn stroke_timing(step: Step, now: f64, at: Vec2) {
+    let mut t = STROKE.get();
+    match step {
+        Step::Press(pressure) => {
+            t = StrokeTiming { first: now, last: now, last_at: at, last_pressure: pressure, ..StrokeTiming::default() };
+        }
+        Step::Move(pressure) => {
+            let gap = now - t.last;
+            t.longest_gap = t.longest_gap.max(gap);
+            t.long_gaps += u32::from(gap > 0.025);
+            t.bunched += u32::from(gap < 0.002);
+            t.longest_step = t.longest_step.max(at.distance(t.last_at));
+            if let (Some(p), Some(was)) = (pressure, t.last_pressure) {
+                t.biggest_pressure_jump = t.biggest_pressure_jump.max((p - was).abs());
+            }
+            (t.moves, t.last, t.last_at, t.last_pressure) = (t.moves + 1, now, at, pressure);
+        }
+        Step::Lift if t.moves >= 10 => {
+            let span = (t.last - t.first).max(1e-6);
+            log::info!(
+                "pen stroke: {} moves in {:.0} ms ({:.0} a second), longest gap {:.0} ms, {} gaps over 25 ms, {} bunched under 2 ms, longest step {:.0} px, biggest pressure jump {:.2}",
+                t.moves,
+                span * 1000.0,
+                f64::from(t.moves) / span,
+                t.longest_gap * 1000.0,
+                t.long_gaps,
+                t.bunched,
+                t.longest_step,
+                t.biggest_pressure_jump
+            );
+        }
+        _ => return,
+    }
+    STROKE.set(t);
+}
+
 impl Running {
     /// A touch event from the window: the pen, or a finger.
     pub(super) fn on_touch(&mut self, touch: &Touch) {
+        // A finger steers the view and never draws (app/fingers.rs).
+        if self.finger_touch(touch) {
+            return;
+        }
         let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
-        match touched(&mut self.input, &mut self.doc.sculptor.pen_meter, touch) {
+        let step = touched(&mut self.input, &mut self.doc.sculptor.pen_meter, touch);
+        let now = self.time();
+        stroke_timing(step, now, pos);
+        // The stroke is told when the pen read each point, not when it came.
+        self.input.sample_time = match step {
+            Step::Press(_) => Some(self.input.pen_clock.start(now)),
+            Step::Move(_) => Some(self.input.pen_clock.next(now)),
+            _ => None,
+        };
+        match step {
             Step::Press(pressure) => self.pointer_pressed(MouseButton::Left, pressure),
             Step::Move(pressure) => self.pointer_moved(pos, pressure),
             Step::Hover => self.pointer_moved(pos, None),
@@ -97,6 +214,7 @@ impl Running {
             }
             Step::Ignore => {}
         }
+        self.input.sample_time = None;
     }
 }
 
@@ -181,6 +299,38 @@ mod tests {
         assert_eq!(steps, [Step::Move(Some(0.6)), Step::Lift]);
         // A touch still down from before lifts later: it has nothing to end.
         assert_eq!(feed(&mut input, &mut meter, &[touch(TouchPhase::Ended, PALM, (0.0, 0.0), None)]), [Step::Ignore]);
+    }
+
+    #[test]
+    fn the_pen_clock_spreads_a_burst_over_the_gap_before_it() {
+        let mut clock = PenClock::default();
+        assert_eq!(clock.start(10.0), 10.0);
+        // Read every 8 ms, but arriving in fours after a 32 ms wait.
+        let mut times = Vec::new();
+        for burst in 1..=20 {
+            let arrives = 10.0 + f64::from(burst) * 0.032;
+            for _ in 0..4 {
+                times.push(clock.next(arrives));
+            }
+        }
+        let gaps: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).collect();
+        // Once the stroke has a few bursts behind it, the points are evenly spaced.
+        for gap in &gaps[40..] {
+            assert!((gap - 0.008).abs() < 0.0015, "gaps {gaps:?}");
+        }
+        // And none is dated after it came, or long before.
+        let last_arrival = 10.0 + 20.0 * 0.032;
+        assert!(*times.last().unwrap() <= last_arrival && *times.last().unwrap() > last_arrival - MOST_LATE);
+    }
+
+    #[test]
+    fn the_pen_clock_keeps_an_even_pens_own_times() {
+        let mut clock = PenClock::default();
+        clock.start(5.0);
+        for i in 1..=100 {
+            let arrives = 5.0 + f64::from(i) * 0.005;
+            assert!((clock.next(arrives) - arrives).abs() < 1e-9);
+        }
     }
 
     #[test]

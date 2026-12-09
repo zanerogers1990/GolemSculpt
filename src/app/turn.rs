@@ -143,6 +143,18 @@ impl Running {
         self.doc.camera.orbit(by, self.input.turn_about);
     }
 
+    /// A finger dragged on a touch screen (app/fingers.rs), which turns the
+    /// view as a drag on the background does. `begins` is where the finger
+    /// was when the turn began, on its first move.
+    pub(super) fn turn_from_finger(&mut self, by: Vec2, begins: Option<Vec2>) {
+        if let Some(at) = begins {
+            self.doc.camera.cancel_glide();
+            self.input.turn_about = self.turn_begin(Some(at), true);
+        }
+        self.leave_axis_view(by);
+        self.doc.camera.orbit(by, self.input.turn_about);
+    }
+
     /// A turn by hand out of an axis view goes back to perspective. The
     /// pivot was seated when the turn began, so nothing changes size.
     fn leave_axis_view(&mut self, by: Vec2) {
