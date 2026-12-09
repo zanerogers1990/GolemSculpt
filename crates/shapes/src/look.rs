@@ -8,7 +8,7 @@ use std::time::Instant;
 use wasm_clock::Instant;
 
 use glam::{Mat4, Vec3};
-use sculpt_solid::{Build, Kind, Mode, Piece};
+use sculpt_solid::{Build, Kind, Mode, Piece, Radial};
 use sculpt_toolkit::{Color32, Draw, Preview, PreviewData, Style};
 use sculpt_volume::Surface;
 
@@ -28,6 +28,8 @@ pub const CLAY: Color32 = Color32::from_rgb(184, 184, 189);
 /// A cutter: faint red. An overlap: faint blue. The selected shape: a faint warm highlight.
 pub const CUT_GHOST: Color32 = Color32::from_rgba_premultiplied(70, 22, 22, 70);
 pub const OVERLAP_GHOST: Color32 = Color32::from_rgba_premultiplied(24, 44, 80, 70);
+/// A raise: faint green. An inset or a groove is drawn as a cutter.
+pub const RAISE_GHOST: Color32 = Color32::from_rgba_premultiplied(26, 62, 34, 70);
 pub const PICKED_GHOST: Color32 = Color32::from_rgba_premultiplied(30, 27, 12, 26);
 /// The shape a tile is about to place, under the pointer.
 pub const PLACE_GHOST: Color32 = Color32::from_rgba_premultiplied(56, 70, 64, 80);
@@ -46,8 +48,9 @@ pub struct Look {
     /// Triangles in the full preview, for the estimate of the finished object.
     pub triangles: usize,
     pub error: Option<String>,
-    /// One per piece, by index: the piece and mirror a ghost was made from, and the ghost.
-    ghosts: Vec<Option<(Piece, [bool; 3], Preview)>>,
+    /// One per piece, by index: the piece, mirror and radial copies a ghost was made from, and the
+    /// ghost.
+    ghosts: Vec<Option<(Piece, [bool; 3], Radial, Preview)>>,
     /// A piece of each kind one unit across, for the shape a tile is about to place.
     unit: Vec<(Kind, Preview)>,
 }
@@ -100,45 +103,54 @@ impl Look {
         (self.triangles as f32 * ratio * ratio) as usize
     }
 
-    /// The ghost of piece `index` and its mirror twins, made again if the piece or the mirror changed.
-    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3]) -> Option<&Preview> {
+    /// The ghost of piece `index` and its copies, made again if the piece, the mirror or the radial
+    /// copies changed.
+    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3], radial: Radial) -> Option<&Preview> {
         if self.ghosts.len() <= index {
             self.ghosts.resize_with(index + 1, || None);
         }
-        let stale = !matches!(&self.ghosts[index], Some((made, m, _)) if made == piece && *m == mirror);
+        let stale = !matches!(&self.ghosts[index], Some((made, m, r, _)) if made == piece && *m == mirror && *r == radial);
         if stale {
             let cell = (piece.half.max_element() * 2.0 / GHOST_DETAIL).max(1e-4);
+            let grow = piece.half.max_element() * GHOST_GROW;
+            let alone = Build {
+                pieces: vec![Piece { mode: Mode::Add, shown: true, blend: 0.0, half: piece.half + Vec3::splat(grow), ..*piece }],
+                mirror,
+                radial,
+                ..Build::default()
+            };
             // The piece on its own, and its twins, as one solid: what the field sees of it.
             // A little larger than the piece, so a ghost over the build's own surface (the selected
             // shape when it adds, a cutter's cut face) shows over it instead of flickering through it.
-            let grow = piece.half.max_element() * GHOST_GROW;
-            let alone = Build { pieces: vec![Piece { mode: Mode::Add, shown: true, blend: 0.0, half: piece.half + Vec3::splat(grow), ..*piece }], mirror };
             let mut preview = Preview::new();
             if let Ok(surface) = alone.surface(cell) {
                 preview.set_parts(preview_data(surface));
             }
-            self.ghosts[index] = Some((*piece, mirror, preview));
+            self.ghosts[index] = Some((*piece, mirror, radial, preview));
         }
-        self.ghosts[index].as_ref().map(|(_, _, preview)| preview)
+        self.ghosts[index].as_ref().map(|(_, _, _, preview)| preview)
     }
 
-    /// Draws the ghosts of the build's cutters and overlaps, and of the selected shape, at `matrix`.
-    pub fn draw_ghosts(&mut self, draw: &mut Draw, build: &Build, selected: Option<usize>, matrix: Mat4) {
+    /// Draws the ghosts of the build's cutters and overlaps, and of the picked shapes (`picked`), at
+    /// `matrix`.
+    pub fn draw_ghosts(&mut self, draw: &mut Draw, build: &Build, picked: &[usize], matrix: Mat4) {
         self.ghosts.truncate(build.pieces.len());
         for (index, piece) in build.pieces.iter().enumerate() {
-            if !piece.shown && selected != Some(index) {
+            let is_picked = picked.contains(&index);
+            if !piece.shown && !is_picked {
                 continue;
             }
-            let color = if selected == Some(index) {
+            let color = if is_picked {
                 PICKED_GHOST
             } else {
                 match piece.mode {
                     Mode::Add => continue,
-                    Mode::Cut => CUT_GHOST,
+                    Mode::Cut | Mode::Inset | Mode::Groove => CUT_GHOST,
                     Mode::Overlap => OVERLAP_GHOST,
+                    Mode::Raise => RAISE_GHOST,
                 }
             };
-            if let Some(ghost) = self.ghost(index, piece, build.mirror) {
+            if let Some(ghost) = self.ghost(index, piece, build.mirror, build.radial) {
                 draw.instances(ghost, Style::shell(color), &[matrix]);
             }
         }
@@ -146,7 +158,7 @@ impl Look {
 
     /// Draws the shape a tile is about to place: `kind`, with largest half size `radius`, at
     /// `centre` (in the build's space).
-    pub fn draw_placing(&mut self, draw: &mut Draw, kind: Kind, centre: Vec3, radius: f32, matrix: Mat4) {
+    pub fn draw_placing(&mut self, draw: &mut Draw, kind: Kind, centre: Vec3, radius: f32, turn: glam::Quat, matrix: Mat4) {
         if !self.unit.iter().any(|(k, _)| *k == kind) {
             let piece = Piece { half: crate::shapes::unit_half(kind), ..Piece::new(kind) };
             let mut preview = Preview::new();
@@ -156,7 +168,7 @@ impl Look {
             self.unit.push((kind, preview));
         }
         let Some((_, preview)) = self.unit.iter().find(|(k, _)| *k == kind) else { return };
-        let at = matrix * Mat4::from_translation(centre) * Mat4::from_scale(Vec3::splat(radius.max(1e-4)));
+        let at = matrix * Mat4::from_scale_rotation_translation(Vec3::splat(radius.max(1e-4)), turn, centre);
         draw.instances(preview, Style::shell(PLACE_GHOST), &[at]);
     }
 }
@@ -205,12 +217,12 @@ mod tests {
             .with(Piece::new(Kind::Ball).at(Vec3::new(0.5, 0.0, 0.0)).mode(Mode::Cut))
             .with(Piece::new(Kind::Ball).mode(Mode::Overlap));
         let mut draw = Draw::default();
-        look.draw_ghosts(&mut draw, &build, None, Mat4::IDENTITY);
+        look.draw_ghosts(&mut draw, &build, &[], Mat4::IDENTITY);
         assert_eq!(draw.previews().len(), 2);
         assert_eq!(draw.previews()[0].style.color, CUT_GHOST);
         build.mirror = [true, false, false];
         let mut draw = Draw::default();
-        look.draw_ghosts(&mut draw, &build, Some(0), Mat4::IDENTITY);
+        look.draw_ghosts(&mut draw, &build, &[0], Mat4::IDENTITY);
         assert_eq!(draw.previews().len(), 3, "the selected box too");
         let cutter = draw.previews()[1].mesh.data();
         let reach = cutter.positions.iter().fold(0.0f32, |m, p| m.max(-p.x));

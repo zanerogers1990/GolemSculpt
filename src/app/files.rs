@@ -58,6 +58,9 @@ pub(super) struct State {
     pub(super) brushes: crate::brush_files::Shelf,
     /// The materials folder beside it (see `app/materials.rs`).
     pub(super) materials: crate::materials::files::Shelf,
+    /// The folder beside it hosted tools keep their own files in (`Env::library`), when this run may
+    /// write there.
+    pub(super) library: Option<&'static std::path::Path>,
     /// The settings as last written or read, to tell when they have changed.
     kept: Prefs,
     next_check: Instant,
@@ -99,6 +102,8 @@ impl State {
         State {
             brushes: crate::brush_files::Shelf::new(home.folder(), home.writable()),
             materials: crate::materials::files::Shelf::new(home.folder(), home.writable()),
+            // Made once a run and kept for all of it: every frame's `Env` points at it.
+            library: home.folder().filter(|_| home.writable()).map(|dir| &*Box::leak(dir.join("library").into_boxed_path())),
             home,
             kept,
             next_check,

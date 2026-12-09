@@ -20,9 +20,11 @@ pub mod field;
 mod lattice;
 pub mod mesh;
 pub mod model;
+pub mod sculpted;
 
 #[cfg(test)]
 mod timing;
 
 pub use field::{Field, Pick};
-pub use model::{Build, Join, Kind, Mode, Piece};
+pub use model::{Build, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind};
+pub use sculpted::Sculpted;

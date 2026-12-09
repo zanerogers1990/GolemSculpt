@@ -53,6 +53,51 @@ pub struct Env {
     pub tips: bool,
     /// Hide-the-panels view is on: draw no handles or labels.
     pub clean_view: bool,
+    /// The gizmo's snapping, as the Transform card sets it. The host's gizmo
+    /// already snaps a tool's gizmo by it; a tool reads it to snap its own
+    /// drags the same way, and can change it with [`Ctx::set_snap`].
+    pub snap: SnapSteps,
+    /// A folder this run lets tools keep files of their own in between runs (Shape Builder's saved
+    /// parts go in a folder under it), beside the app's settings. `None` for a run that writes
+    /// nothing there: a screenshot, a scripted run, a test.
+    pub library: Option<&'static std::path::Path>,
+}
+
+/// Snapping: whether it is on, and the steps a move, a turn and a resize go
+/// in while it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SnapSteps {
+    pub on: bool,
+    /// World units.
+    pub step: f32,
+    /// Radians.
+    pub angle: f32,
+    /// A fraction of the size a resize began from.
+    pub size: f32,
+}
+
+impl Default for SnapSteps {
+    fn default() -> SnapSteps {
+        SnapSteps { on: false, step: 0.1, angle: 15f32.to_radians(), size: 0.1 }
+    }
+}
+
+impl SnapSteps {
+    /// Whether a drag snaps: on, unless Ctrl is held (which turns it the
+    /// other way for that drag, as on the gizmo).
+    pub fn active(&self, mods: Mods) -> bool {
+        self.on != mods.ctrl
+    }
+
+    /// `length` to the nearest whole number of move steps.
+    pub fn length(&self, length: f32) -> f32 {
+        if self.step > 0.0 { (length / self.step).round() * self.step } else { length }
+    }
+
+    /// Each part of `v` to the nearest whole number of move steps.
+    pub fn offset(&self, v: Vec3) -> Vec3 {
+        Vec3::new(self.length(v.x), self.length(v.y), self.length(v.z))
+    }
 }
 
 impl Env {
@@ -74,6 +119,8 @@ impl Env {
             unit: LengthUnit::default(),
             tips: true,
             clean_view: false,
+            snap: SnapSteps::default(),
+            library: None,
         }
     }
 
@@ -136,6 +183,8 @@ pub struct Outbox {
     /// Glide the camera to fit this box.
     pub frame: Option<Aabb>,
     pub unit: Option<LengthUnit>,
+    /// New snapping for the whole app.
+    pub snap: Option<SnapSteps>,
     /// New mirror axes, and a change to the radial symmetry, for the object
     /// `symmetry_of` names.
     pub mirror: Option<[bool; 3]>,
@@ -272,6 +321,13 @@ impl<'a> Ctx<'a> {
     pub fn set_unit(&mut self, unit: LengthUnit) {
         self.env.unit = unit;
         self.out.unit = Some(unit);
+    }
+
+    /// Changes the gizmo's snapping, for the whole app (the Transform card's
+    /// Snap and steps): a tool that offers Snap on its own panel.
+    pub fn set_snap(&mut self, snap: SnapSteps) {
+        self.env.snap = snap;
+        self.out.snap = Some(snap);
     }
 
     /// Switches the selected object's mirror axes, for a tool that follows

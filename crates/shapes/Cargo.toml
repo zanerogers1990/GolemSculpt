@@ -11,3 +11,4 @@ sculpt-geom = { path = "../geom" }
 sculpt-solid = { path = "../solid" }
 sculpt-toolkit = { path = "../toolkit" }
 sculpt-volume = { path = "../volume" }
+serde_json = "1"

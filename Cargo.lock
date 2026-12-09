@@ -3004,6 +3004,7 @@ dependencies = [
  "sculpt-solid",
  "sculpt-toolkit",
  "sculpt-volume",
+ "serde_json",
 ]
 
 [[package]]

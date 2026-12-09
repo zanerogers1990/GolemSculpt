@@ -24,6 +24,8 @@ pub enum Target {
 pub struct Snapshot {
     pub shapes: Shapes,
     pub selected: Option<usize>,
+    /// Every shape picked, the selected one first (see [`Session::group`]).
+    pub group: Vec<usize>,
 }
 
 pub struct Session {
@@ -37,6 +39,11 @@ pub struct Session {
     /// The shapes as they were taken up, so a sculpted object is rebuilt only once a shape changes.
     pub taken: Shapes,
     pub selected: Option<usize>,
+    /// Other shapes picked along with `selected` (Shift+click), without it. They belong to the pick
+    /// they were made with (`also_for`): once `selected` is changed another way, they no longer
+    /// count, so nothing that picks a shape needs to know about them.
+    also: Vec<usize>,
+    also_for: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     /// When the build last changed, so a slider drag is one step and builds draft previews.
@@ -48,7 +55,7 @@ pub struct Session {
 impl Session {
     /// A new, empty build that will make a new object.
     pub fn new_build(token: u64, like: &Shapes) -> Session {
-        let shapes = Shapes { detail: like.detail, ..Shapes::default() };
+        let shapes = Shapes { detail: like.detail, fixed_edges: like.fixed_edges, ..Shapes::default() };
         Session::with(Target::New(token), shapes, None, false)
     }
 
@@ -65,6 +72,8 @@ impl Session {
             base,
             sculpted,
             selected: None,
+            also: Vec::new(),
+            also_for: None,
             undo: Vec::new(),
             redo: Vec::new(),
             changed_at: f64::NEG_INFINITY,
@@ -95,7 +104,47 @@ impl Session {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { shapes: self.shapes.clone(), selected: self.selected }
+        Snapshot { shapes: self.shapes.clone(), selected: self.selected, group: self.group() }
+    }
+
+    /// Every shape picked: the selected one first, then those Shift+click added, in list order.
+    /// Empty when nothing is selected.
+    pub fn group(&self) -> Vec<usize> {
+        let len = self.shapes.len();
+        let Some(first) = self.selected.filter(|&i| i < len) else { return Vec::new() };
+        let mut group = vec![first];
+        if self.also_for == Some(first) {
+            group.extend(self.also.iter().copied().filter(|&i| i < len && i != first));
+        }
+        group
+    }
+
+    /// Picks these shapes, the first the selected one.
+    pub fn set_group(&mut self, group: &[usize]) {
+        let len = self.shapes.len();
+        let mut picked: Vec<usize> = Vec::new();
+        for &i in group {
+            if i < len && !picked.contains(&i) {
+                picked.push(i);
+            }
+        }
+        self.selected = picked.first().copied();
+        self.also = picked.iter().skip(1).copied().collect();
+        self.also.sort_unstable();
+        self.also_for = self.selected;
+    }
+
+    /// Adds a shape to what is picked, or takes it out (Shift+click). With nothing picked it becomes
+    /// the selected one; taking the selected one out makes the next picked one selected.
+    pub fn toggle(&mut self, index: usize) {
+        let mut group = self.group();
+        match group.iter().position(|&i| i == index) {
+            Some(at) => {
+                group.remove(at);
+            }
+            None => group.push(index),
+        }
+        self.set_group(&group);
     }
 
     pub fn selected_piece(&self) -> Option<&Piece> {
@@ -131,11 +180,15 @@ impl Session {
 
     /// Steps the history back, or forward with `redo`. False if there is no step.
     pub fn step(&mut self, redo: bool, now: f64) -> bool {
+        let now_was = self.snapshot();
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         let Some(snapshot) = from.pop() else { return false };
-        to.push(Snapshot { shapes: self.shapes.clone(), selected: self.selected });
+        to.push(now_was);
         self.shapes = snapshot.shapes;
-        self.selected = snapshot.selected.filter(|&i| i < self.shapes.len());
+        self.set_group(&snapshot.group);
+        if snapshot.group.is_empty() {
+            self.selected = snapshot.selected.filter(|&i| i < self.shapes.len());
+        }
         self.changed_at = now - COALESCE_SECONDS * 2.0;
         true
     }

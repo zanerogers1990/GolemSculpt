@@ -10,15 +10,18 @@
 //! out how much faster the whole build can be, which is what lets meshing skip the space the
 //! surface cannot reach and ray marching step without passing through it.
 
-use std::f32::consts::FRAC_1_SQRT_2;
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use glam::{Mat3, Vec2, Vec3};
 use sculpt_geom::Aabb;
 
-use crate::model::{Build, Join, Kind, Mode, Piece};
+use crate::model::{Build, Join, Kind, Mode, Outline, Piece};
 
 /// Stands in for "nothing here". Safe to negate.
 pub const FAR: f32 = 1e6;
+/// Most parts a field holds, every copy and mirror twin counted: past this, copies are left out
+/// rather than let one build stall the field.
+pub const MAX_PARTS: usize = 8192;
 
 /// The distance from `p` (in the build's space) to one piece on its own, whatever its mode.
 pub fn piece_distance(piece: &Piece, p: Vec3) -> f32 {
@@ -27,25 +30,50 @@ pub fn piece_distance(piece: &Piece, p: Vec3) -> f32 {
 
 /// A piece ready to be asked its distance many times: turned into its own frame once, its lengths
 /// worked out once.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Shape {
     kind: Kind,
+    /// A Sculpt piece's sculpt, while it is live.
+    sculpt: Option<std::sync::Arc<crate::sculpted::Sculpted>>,
+    /// How much faster than distance its own distance can change: 1, or more for a sculpt.
+    pub(crate) rate: f32,
     position: Vec3,
+    /// The world into the piece's own frame, a mirror twin's reflection included.
     to_local: Mat3,
     half: Vec3,
     round: f32,
     wall: Option<f32>,
+    /// A prism's sides, or how thick a tube's wall is.
+    sides: u8,
+    tube_wall: f32,
+    /// A drawn piece's corners, stretched to its size: an outline in its own (X, -Z), a profile in
+    /// (out from its Y axis, up it) on the circle of its smaller radius.
+    outline: Outline,
 }
 
 impl Shape {
     pub(crate) fn new(piece: &Piece) -> Shape {
+        let flip = Vec3::from_array(piece.flip.map(|f| if f { -1.0 } else { 1.0 }));
+        let r = piece.half.x.min(piece.half.z).abs();
+        let sculpt = if piece.kind == Kind::Sculpt { crate::sculpted::find(piece.sculpt) } else { None };
         Shape {
             kind: piece.kind,
+            rate: if sculpt.is_some() { crate::sculpted::RATE } else { 1.0 },
+            sculpt,
             position: piece.position,
-            to_local: Mat3::from_quat(piece.rotation.inverse()),
+            to_local: Mat3::from_diagonal(flip) * Mat3::from_quat(piece.rotation.inverse()),
             half: piece.half,
             round: piece.round_length(),
             wall: piece.wall(),
+            sides: piece.sides.clamp(crate::model::MIN_SIDES, crate::model::MAX_SIDES),
+            tube_wall: (piece.hollow.clamp(0.02, 1.0) * r).max(crate::model::MIN_HALF),
+            outline: {
+                let turned = piece.kind == Kind::Turned;
+                let outline = piece.outline.sane(turned);
+                let scale = if turned { Vec2::new(r, piece.half.y) } else { Vec2::new(piece.half.x, piece.half.z) };
+                let points: Vec<Vec2> = outline.points().iter().map(|p| *p * scale).collect();
+                Outline::new(&points)
+            },
         }
     }
 
@@ -56,6 +84,14 @@ impl Shape {
             Some(wall) => d.max(-(d + wall)),
             None => d,
         }
+    }
+
+    /// A flat section of distance `section` (already worked out for the section shrunk by `round`),
+    /// stood up along Y to half height `hy`, its edges rounded by `round`: exact when the section is.
+    #[inline]
+    fn extruded(section: f32, y: f32, hy: f32, round: f32) -> f32 {
+        let e = Vec2::new(section, y.abs() - hy + round);
+        e.max(Vec2::ZERO).length() + e.max_element().min(0.0) - round
     }
 
     /// The distance to the solid shape, in its own frame.
@@ -90,8 +126,129 @@ impl Shape {
                 let centre_line = ellipse(Vec2::new(q.x, q.z), Vec2::new(h.x - tube, h.z - tube));
                 Vec2::new(centre_line, q.y).length() - tube
             }
+            Kind::Wedge => {
+                // The section across X is a right triangle: corner at the bottom back, slope from
+                // the top of the back to the bottom of the front. Rounding shrinks it towards its
+                // incentre by the rounding, which is exactly the triangle every point of it is that
+                // far inside of.
+                let (a, b, c) = (Vec2::new(-h.z, -h.y), Vec2::new(h.z, -h.y), Vec2::new(-h.z, h.y));
+                let (la, lb, lc) = (b.distance(c), c.distance(a), a.distance(b));
+                let perimeter = la + lb + lc;
+                let incentre = (a * la + b * lb + c * lc) / perimeter;
+                let inradius = (2.0 * h.y) * (2.0 * h.z) / perimeter;
+                let round = self.round.min(h.x).min(inradius * 0.95);
+                let shrink = 1.0 - round / inradius;
+                let at = |v: Vec2| incentre + (v - incentre) * shrink;
+                let section = triangle(Vec2::new(q.z, q.y), at(a), at(b), at(c));
+                let e = Vec2::new(section, q.x.abs() - h.x + round);
+                e.max(Vec2::ZERO).length() + e.max_element().min(0.0) - round
+            }
+            Kind::Prism => {
+                // Corners on the circle of the smaller of X and Z, the section squeezed to it as the
+                // cone's is, floored by the piece's box.
+                let n = self.sides as f32;
+                let apothem = r * (PI / n).cos();
+                let round = self.round.min(apothem * 0.95).min(h.y);
+                let s = squeezed(q, h, r);
+                let section = regular_polygon(Vec2::new(s.x, s.z), apothem - round, self.sides);
+                Shape::extruded(section, q.y, h.y, round).max(box_gap(q, h))
+            }
+            Kind::Tube => {
+                let wall = self.tube_wall.min(r);
+                let round = self.round.min(wall * 0.5).min(h.y);
+                let middle = ellipse(Vec2::new(q.x, q.z), Vec2::new(h.x - wall * 0.5, h.z - wall * 0.5));
+                Shape::extruded(middle.abs() - (wall * 0.5 - round), q.y, h.y, round)
+            }
+            Kind::Slot => {
+                // A round-ended bar along the longer of X and Z, as thick as the shorter.
+                let (along, across, long, radius) = if h.x >= h.z { (q.x, q.z, h.x, h.z) } else { (q.z, q.x, h.z, h.x) };
+                let round = self.round.min(radius * 0.95).min(h.y);
+                let reach = (long - radius).max(0.0);
+                let section = Vec2::new(along - along.clamp(-reach, reach), across).length() - (radius - round);
+                Shape::extruded(section, q.y, h.y, round)
+            }
+            Kind::Outline => {
+                // Rounding: the outline's distance plus the rounding is never above the distance to
+                // the outline shrunk by it (a point is at least that far from what is that much
+                // inside), so it is a fair stand-in, exact on the flat sides.
+                let round = self.round.min(h.y).min(h.x.min(h.z) * 0.5);
+                let section = polygon(Vec2::new(q.x, -q.z), self.outline.points(), false) + round;
+                Shape::extruded(section, q.y, h.y, round).max(box_gap(q, h))
+            }
+            Kind::Turned => {
+                let s = squeezed(q, h, r);
+                polygon(Vec2::new(Vec2::new(s.x, s.z).length(), q.y), self.outline.points(), true).max(box_gap(q, h))
+            }
+            // Its own shape stretched to the piece's box; shrunk by the most it is squeezed, so the
+            // distance never reads further than it is.
+            Kind::Sculpt => match &self.sculpt {
+                Some(sculpt) => {
+                    let k = h / sculpt.half();
+                    sculpt.distance(q / k) * k.min_element()
+                }
+                None => box_gap(q, h).max(FAR * 0.5),
+            },
         }
     }
+}
+
+/// The exact signed distance to the polygon through `points` (either winding, any shape, closed
+/// from the last back to the first), after Inigo Quilez: the nearest of its edges, below zero inside
+/// by the count of edges a ray from the point crosses.
+///
+/// For a profile turned round the Y axis (`on_axis`), an edge lying along the axis is no surface
+/// once turned: it is left out of the nearest edges (though it still counts in the crossings), or
+/// the turned solid would read zero all along its axis.
+fn polygon(p: Vec2, points: &[Vec2], on_axis: bool) -> f32 {
+    if points.is_empty() {
+        return f32::MAX;
+    }
+    let mut d = f32::MAX;
+    let mut inside = false;
+    let mut j = points.len() - 1;
+    for i in 0..points.len() {
+        let (a, b) = (points[i], points[j]);
+        let e = b - a;
+        let w = p - a;
+        if !(on_axis && a.x.abs() <= 1e-6 && b.x.abs() <= 1e-6) {
+            let foot = w - e * (w.dot(e) / e.length_squared().max(1e-20)).clamp(0.0, 1.0);
+            d = d.min(foot.length_squared());
+        }
+        let (up, down, left) = (p.y >= a.y, p.y < b.y, e.x * w.y > e.y * w.x);
+        if (up && down && left) || (!up && !down && !left) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    if inside { -d.sqrt() } else { d.sqrt() }
+}
+
+/// The exact signed distance to the triangle `a b c` (either winding), after Inigo Quilez.
+fn triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    let (e0, e1, e2) = (b - a, c - b, a - c);
+    let (v0, v1, v2) = (p - a, p - b, p - c);
+    let foot = |v: Vec2, e: Vec2| v - e * (v.dot(e) / e.length_squared()).clamp(0.0, 1.0);
+    let (q0, q1, q2) = (foot(v0, e0), foot(v1, e1), foot(v2, e2));
+    let s = (e0.x * e2.y - e0.y * e2.x).signum();
+    let side = |v: Vec2, e: Vec2| s * (v.x * e.y - v.y * e.x);
+    let d = Vec2::new(q0.length_squared(), side(v0, e0)).min(Vec2::new(q1.length_squared(), side(v1, e1))).min(Vec2::new(q2.length_squared(), side(v2, e2)));
+    -d.x.sqrt() * d.y.signum()
+}
+
+/// The exact signed distance to the regular polygon of `sides` sides round the origin whose sides
+/// are `apothem` from its middle, one side facing straight down -Y (a prism's front, its section's
+/// Y being the piece's Z).
+fn regular_polygon(p: Vec2, apothem: f32, sides: u8) -> f32 {
+    let step = TAU / sides.max(3) as f32;
+    let half_side = apothem * (step * 0.5).tan();
+    // The side whose sector `p` is in: the nearest of the sides' outward directions.
+    let first = -FRAC_PI_2;
+    let k = ((p.y.atan2(p.x) - first) / step).round();
+    let (sin, cos) = (first + k * step).sin_cos();
+    // Turned so that side faces +X.
+    let local = Vec2::new(p.x * cos + p.y * sin, -p.x * sin + p.y * cos);
+    let d = (local - Vec2::new(apothem, local.y.clamp(-half_side, half_side))).length();
+    if local.x < apothem { -d } else { d }
 }
 
 /// A point in a piece's frame with its stretched X-Z section squeezed back to a circle of the
@@ -295,7 +452,7 @@ pub fn cut(a: f32, b: f32, k: f32, join: Join) -> f32 {
 }
 
 /// One piece as the field works with it: put in range, with its lengths worked out.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Part {
     piece: Piece,
     shape: Shape,
@@ -303,6 +460,10 @@ struct Part {
     source: usize,
     blend: f32,
     bounds: Aabb,
+    /// How far a raise, an inset or a groove reaches into the surface.
+    depth: f32,
+    /// Half a groove's width.
+    half_width: f32,
 }
 
 /// Whether a join of width `k` leaves `a` exactly as it is wherever `a <= a_high` and its other
@@ -324,16 +485,39 @@ enum Effect {
 
 impl Part {
     /// The piece acting on `d`, the distance of everything before it, given its own distance `s`.
+    ///
+    /// The three that press into the surface work on what came before as well as the piece:
+    ///   - a raise adds the part of the piece that is within `depth` of the surface, `max(s, d -
+    ///     depth)`: the surface inside the piece lifted by the depth, curve and all;
+    ///   - an inset cuts the part of the piece within `depth` under the surface, `max(s, -d -
+    ///     depth)`;
+    ///   - a groove cuts a slab `width` thick round the piece's own surface, to `depth` under the
+    ///     solid's: `max(|s| - width / 2, -d - depth)`.
+    ///
+    /// Each is a join of `d` with a value that changes no faster than distance, so the field keeps
+    /// its rate.
     #[inline]
     fn act(&self, d: f32, s: f32) -> f32 {
+        let (k, join) = (self.blend, self.piece.join);
         match self.piece.mode {
             Mode::Add if d >= FAR => s,
-            Mode::Add => union(d, s, self.blend, self.piece.join),
-            // Nothing to cut from or overlap with yet.
+            Mode::Add => union(d, s, k, join),
+            // Nothing to cut from, overlap with or press into yet.
             _ if d >= FAR => d,
-            Mode::Cut => cut(d, s, self.blend, self.piece.join),
-            Mode::Overlap => overlap(d, s, self.blend, self.piece.join),
+            Mode::Cut => cut(d, s, k, join),
+            Mode::Overlap => overlap(d, s, k, join),
+            Mode::Raise => union(d, s.max(d - self.depth), k, join),
+            Mode::Inset => cut(d, s.max(-d - self.depth), k, join),
+            Mode::Groove => cut(d, (s.abs() - self.half_width).max(-d - self.depth), k, join),
         }
+    }
+
+    /// The lowest and highest a groove's own value `|s| - width / 2` reads where `s` is between
+    /// `s.0` and `s.1`.
+    #[inline]
+    fn groove_range(&self, s: (f32, f32)) -> (f32, f32) {
+        let low = if s.0 <= 0.0 && s.1 >= 0.0 { 0.0 } else { s.0.abs().min(s.1.abs()) };
+        (low - self.half_width, s.0.abs().max(s.1.abs()) - self.half_width)
     }
 
     /// What the piece does over a region where everything before it reads between `d.0` and
@@ -342,7 +526,10 @@ impl Part {
     /// Every mode is a join of two values: adding joins `d` and `s`, cutting `-d` and `s`, and
     /// overlapping `-d` and `-s`, the result turned back over for the last two. A join gives back
     /// one input untouched once the other is far enough above it (see [`leaves_alone`]); given back
-    /// `d`, the piece changes nothing; given back its own, it decides alone.
+    /// `d`, the piece changes nothing; given back its own, it decides alone. A raise, an inset and
+    /// a groove join `d` with a value never below the piece's own (or the groove's), so they change
+    /// nothing wherever adding or cutting that would not; they never decide alone, their value
+    /// leaning on `d`.
     fn effect(&self, d: (f32, f32), s: (f32, f32)) -> Effect {
         let (k, join) = (self.blend, self.piece.join);
         let alone = |b_low: f32, a_high: f32| leaves_alone(b_low, a_high, k, join);
@@ -350,6 +537,11 @@ impl Part {
             Mode::Add => (alone(s.0, d.1), alone(d.0, s.1)),
             Mode::Cut => (alone(s.0, -d.0), alone(-d.1, s.1)),
             Mode::Overlap => (alone(-s.1, -d.0), alone(-d.1, -s.0)),
+            // Their own value is at least `s`, and at least `d - depth` (`-d - depth` cutting):
+            // a raise also changes nothing where it would lift less than nothing.
+            Mode::Raise => (alone(s.0, d.1), false),
+            Mode::Inset => (alone(s.0.max(-d.1 - self.depth), -d.0), false),
+            Mode::Groove => (alone(self.groove_range(s).0.max(-d.1 - self.depth), -d.0), false),
         };
         if none {
             Effect::None
@@ -361,10 +553,20 @@ impl Part {
     }
 
     /// The range the result reads over, from the ranges of what came before and of the piece.
-    /// Every join rises with both inputs, so a cut rises with `d` and falls with `s`.
+    /// Every join rises with both inputs, so a cut rises with `d` and falls with `s`; an inset and a
+    /// groove rise with `d` both ways it reaches them (through the join, and through `-d - depth`
+    /// under the cut).
     fn range(&self, d: (f32, f32), s: (f32, f32)) -> (f32, f32) {
         match self.piece.mode {
-            Mode::Cut => (self.act(d.0, s.1), self.act(d.1, s.0)),
+            Mode::Cut | Mode::Inset => (self.act(d.0, s.1), self.act(d.1, s.0)),
+            Mode::Groove => {
+                // `act` takes the piece's own distance; a groove reads only its size, so feed it the
+                // ends of that.
+                let (g0, g1) = self.groove_range(s);
+                let (k, join) = (self.blend, self.piece.join);
+                let at = |d: f32, g: f32| if d >= FAR { d } else { cut(d, g.max(-d - self.depth), k, join) };
+                (at(d.0, g1), at(d.1, g0))
+            }
             _ => (self.act(d.0, s.0), self.act(d.1, s.1)),
         }
     }
@@ -397,6 +599,8 @@ pub struct Field {
     /// How much faster than the distance to the surface the field can change. 1 unless chamfers
     /// make it more.
     lipschitz: f32,
+    /// The wall of [`Build::shell`], 0 for none.
+    shell: f32,
 }
 
 /// The pieces a region of space needs, as [`Field::prune`] leaves them.
@@ -424,34 +628,62 @@ impl Field {
     pub fn new(build: &Build) -> Field {
         let mut parts = Vec::new();
         for (source, piece) in build.pieces.iter().enumerate().filter(|(_, piece)| piece.shown) {
-            let piece = piece.sane();
-            // The piece, then its twin across every combination of the mirror planes, each doing
-            // what the piece does.
-            for mask in 0..8u8 {
-                let axes = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
-                if (0..3).any(|axis| axes[axis] && !build.mirror[axis]) {
-                    continue;
+            // The piece, its repeat's copies, each turned round the radial axis, and the twin of
+            // every one across every combination of the mirror planes, each doing what it does.
+            for piece in build.instances(&piece.sane()) {
+                if parts.len() >= MAX_PARTS {
+                    break;
                 }
-                let piece = piece.mirrored(axes);
                 let shape = Shape::new(&piece);
-                parts.push(Part { piece, shape, source, blend: piece.blend_length(), bounds: piece_bounds(&piece) });
+                parts.push(Part {
+                    piece,
+                    shape,
+                    source,
+                    blend: piece.blend_length(),
+                    bounds: piece_bounds(&piece),
+                    depth: piece.depth,
+                    half_width: piece.width * 0.5,
+                });
             }
         }
-        // Only what adds can reach further out. A soft join bulges past both shapes by a quarter
-        // of its width at most, a chamfer by half.
+        // Only what adds or raises can reach further out. A soft join bulges past both shapes by a
+        // quarter of its width at most, a chamfer by half; a raise reaches its depth past what came
+        // before it, and no further than its own box.
         let bulge = |part: &Part| if part.piece.join == Join::Chamfer { 0.55 } else { 0.3 } * part.blend;
-        let bounds = parts
-            .iter()
-            .filter(|part| part.piece.mode == Mode::Add)
-            .map(|part| part.bounds.expanded(bulge(part)))
-            .fold(Aabb::EMPTY, Aabb::union);
+        let mut bounds = Aabb::EMPTY;
+        for part in &parts {
+            match part.piece.mode {
+                Mode::Add => bounds = Aabb::union(bounds, part.bounds.expanded(bulge(part))),
+                Mode::Raise if !bounds.is_empty() => {
+                    let (own, reach) = (part.bounds.expanded(bulge(part)), bounds.expanded(part.depth + bulge(part)));
+                    let both = Aabb::new(own.min.max(reach.min), own.max.min(reach.max));
+                    if !both.is_empty() {
+                        bounds = Aabb::union(bounds, both);
+                    }
+                }
+                _ => {}
+            }
+        }
         // Each chamfer turns the rate r of what came before into at most (r + 1) / sqrt 2 along its
-        // bevel; every other join keeps the larger of its two inputs' rates, and each piece's is 1.
-        let lipschitz = parts
-            .iter()
-            .filter(|part| part.blend > 0.0 && part.piece.join == Join::Chamfer)
-            .fold(1.0f32, |rate, _| rate.max((rate + 1.0) * FRAC_1_SQRT_2));
-        Field { parts, bounds, mirror: build.mirror, lipschitz }
+        // bevel; a chamfered raise, inset or groove, whose own value leans on what came before too,
+        // into r sqrt 2. Every other join keeps the larger of its two inputs' rates, and each
+        // piece's is 1.
+        // A sculpt's sampled distance changes up to √3 as fast as distance: every join of things
+        // that change that fast changes that much faster too.
+        let fastest = parts.iter().map(|part| part.shape.rate).fold(1.0f32, f32::max);
+        let lipschitz = fastest
+            * parts.iter().filter(|part| part.blend > 0.0 && part.piece.join == Join::Chamfer).fold(1.0f32, |rate, part| {
+                if part.piece.mode.has_depth() { rate * std::f32::consts::SQRT_2 } else { rate.max((rate + 1.0) * FRAC_1_SQRT_2) }
+            });
+        let shell = if build.shell.is_finite() && build.shell > 0.0 { build.shell } else { 0.0 };
+        Field { parts, bounds, mirror: build.mirror, lipschitz, shell }
+    }
+
+    /// The solid's distance made a shell's: what lies deeper inside than the wall is outside
+    /// again. Changes no faster than `d` does, so the field's rate and its pruning hold.
+    #[inline]
+    fn shelled(&self, d: f32) -> f32 {
+        if self.shell > 0.0 { d.max(-d - self.shell) } else { d }
     }
 
     /// A box that holds the whole solid. Empty when nothing adds.
@@ -477,7 +709,7 @@ impl Field {
 
     /// The signed distance at `p`: each piece in turn acting on what came before it.
     pub fn distance(&self, p: Vec3) -> f32 {
-        self.parts.iter().fold(FAR, |d, part| part.act(d, part.shape.distance(p)))
+        self.shelled(self.parts.iter().fold(FAR, |d, part| part.act(d, part.shape.distance(p))))
     }
 
     /// Every part, as a list for [`Field::prune`] and [`Field::evaluate`] to start from.
@@ -493,7 +725,7 @@ impl Field {
             let part = &self.parts[i as usize];
             d = part.act(d, part.shape.distance(p));
         }
-        d
+        self.shelled(d)
     }
 
     /// The parts of `ops` (which start from `start`) that the field needs anywhere within `radius`
@@ -510,7 +742,8 @@ impl Field {
         let (mut kept, mut start, mut d) = (Vec::new(), start, (start, start));
         for (at, &value) in own.iter().enumerate() {
             let part = &self.parts[ops[at] as usize];
-            let s = (value - radius, value + radius);
+            let reach = radius * part.shape.rate;
+            let s = (value - reach, value + reach);
             match part.effect(d, s) {
                 Effect::None => continue,
                 Effect::Decides => {
@@ -523,7 +756,7 @@ impl Field {
             kept.push(at);
             d = part.range(d, s);
         }
-        let centre = kept.iter().fold(start, |d, &at| self.parts[ops[at] as usize].act(d, own[at]));
+        let centre = self.shelled(kept.iter().fold(start, |d, &at| self.parts[ops[at] as usize].act(d, own[at])));
         Pruned { ops: kept.iter().map(|&at| ops[at]).collect(), start, centre }
     }
 
@@ -583,7 +816,7 @@ pub fn piece_raycast(piece: &Piece, origin: Vec3, direction: Vec3) -> Option<f32
         if d < near {
             return Some(t);
         }
-        t += d;
+        t += d / shape.rate;
     }
     None
 }
@@ -628,7 +861,18 @@ mod tests {
     fn every_kind_is_inside_at_its_centre_and_outside_beyond_its_box() {
         for kind in Kind::ALL {
             let piece = Piece::new(kind).sized(Vec3::new(0.6, 0.4, 0.5)).turned(Quat::from_rotation_z(0.5)).at(Vec3::new(1.0, 2.0, 3.0));
-            let inside = if kind == Kind::Ring { piece.position + piece.rotation * Vec3::new(0.3, 0.0, 0.0) } else { piece.position };
+            let local = match kind {
+                Kind::Ring => Vec3::new(0.3, 0.0, 0.0),
+                // In the middle of its wall: the middle of a tube is open.
+                Kind::Tube => Vec3::new(piece.half.x - 0.5 * piece.hollow * piece.half.x.min(piece.half.z), 0.0, 0.0),
+                // The middle of a wedge is on its slope.
+                Kind::Wedge => Vec3::new(0.0, -0.1, -0.1),
+                // The corner of the L the outline starts as (its middle is the notch).
+                Kind::Outline => Vec3::new(-0.7 * piece.half.x, 0.0, 0.7 * piece.half.z),
+                Kind::Turned => Vec3::new(0.05, 0.0, 0.0),
+                _ => Vec3::ZERO,
+            };
+            let inside = piece.position + piece.rotation * local;
             assert!(piece_distance(&piece, inside) < 0.0, "{kind:?} is solid in the middle");
             let bounds = piece_bounds(&piece);
             for corner in 0..8 {
@@ -648,6 +892,65 @@ mod tests {
             Kind::Cone => vec![h * Vec3::Y, -h * Vec3::Y, Vec3::new(h.x, -h.y, 0.0), Vec3::new(0.0, -h.y, -h.z)],
             Kind::Capsule => vec![h * Vec3::X, h * Vec3::Z, Vec3::new(0.0, h.y.max(r), 0.0)],
             Kind::Ring => vec![h * Vec3::X, -h * Vec3::Z, Vec3::new(h.x - tube, tube, 0.0)],
+            // Its bottom, its back, its slope through the middle, and an end.
+            Kind::Wedge => vec![-h * Vec3::Y, -h * Vec3::Z, Vec3::ZERO, Vec3::new(h.x, -0.5 * h.y, -0.5 * h.z)],
+            // The middle of each side, the corners, and the ends' middles.
+            Kind::Prism => {
+                let (n, apothem) = (6.0f32, r * (PI / 6.0).cos());
+                let mut out = vec![h * Vec3::Y, -h * Vec3::Y];
+                for k in 0..6 {
+                    let side = -FRAC_PI_2 + k as f32 * TAU / n;
+                    let corner = side + PI / n;
+                    for (at, reach) in [(side, apothem), (corner, r)] {
+                        out.push(Vec3::new(at.cos() * reach * h.x / r, 0.3 * h.y, at.sin() * reach * h.z / r));
+                    }
+                }
+                out
+            }
+            // Its wall touches its box along X and Z; the ends are flat.
+            Kind::Tube => {
+                let wall = 0.25 * r;
+                vec![h * Vec3::X, -h * Vec3::Z, Vec3::new(h.x - wall * 0.5, h.y, 0.0), Vec3::new(0.0, -h.y, h.z - wall * 0.5)]
+            }
+            // Its ends along the longer side, its flat sides, its top.
+            Kind::Slot => {
+                let (long, short) = if h.x >= h.z { (Vec3::X, Vec3::Z) } else { (Vec3::Z, Vec3::X) };
+                let reach = (h.dot(long) - h.dot(short)).max(0.0);
+                vec![h * long, -h * long, h * short + long * reach * 0.7, h * Vec3::Y, -h * short - long * reach * 0.3]
+            }
+            // The middle of each edge of the outline, stood up a little off the middle height, and
+            // the top over the outline's corner.
+            Kind::Outline => {
+                let corners = Piece::new(kind).outline;
+                let p = corners.points();
+                let mut out: Vec<Vec3> = (0..p.len())
+                    .map(|i| {
+                        let m = (p[i] + p[(i + 1) % p.len()]) * 0.5;
+                        Vec3::new(m.x * h.x, 0.3 * h.y, -m.y * h.z)
+                    })
+                    .collect();
+                out.push(Vec3::new(-0.7 * h.x, h.y, 0.7 * h.z));
+                out
+            }
+            // The middle of each edge of the profile off the axis, turned to a few angles.
+            Kind::Turned => {
+                let corners = Piece::new(kind).outline;
+                let p = corners.points();
+                let mut out = Vec::new();
+                for i in 0..p.len() {
+                    let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                    if a.x <= 1e-6 && b.x <= 1e-6 {
+                        continue;
+                    }
+                    let m = (a + b) * 0.5;
+                    for t in [0.3f32, 2.0, 4.4] {
+                        out.push(Vec3::new(t.cos() * m.x * h.x, m.y * h.y, t.sin() * m.x * h.z));
+                    }
+                }
+                out
+            }
+            // A sculpt is no shape of its own: tested with a mesh of its own.
+            Kind::Sculpt => Vec::new(),
         };
         for a in 0..24 {
             let t = a as f32 / 24.0 * TAU;
@@ -676,6 +979,9 @@ mod tests {
                         let phi = (u - 0.5) * PI;
                         points.push(centre + (out * phi.cos() + Vec3::Y * phi.sin()) * tube);
                     }
+                    // Along the slope, from the top of the back to the bottom of the front.
+                    Kind::Wedge => points.push(Vec3::new(h.x * c * 0.9, h.y * (1.0 - 2.0 * u), h.z * (2.0 * u - 1.0))),
+                    Kind::Prism | Kind::Tube | Kind::Slot | Kind::Outline | Kind::Turned | Kind::Sculpt => {}
                 }
             }
         }
@@ -773,7 +1079,7 @@ mod tests {
     fn a_build_changes_no_faster_than_its_own_rate() {
         let build = crate::timing::crowd(40);
         let field = Field::new(&build);
-        assert!(field.lipschitz() > 1.0 && field.lipschitz() < 1.0 + std::f32::consts::SQRT_2 + 1e-4);
+        assert!(field.lipschitz() > 1.0 && field.lipschitz() < 4.0, "{}", field.lipschitz());
         let mut next = numbers(3);
         let mut worst = 0.0f32;
         for _ in 0..20000 {
@@ -856,7 +1162,7 @@ mod tests {
         other.join = Join::Chamfer;
         other.blend = 0.2;
         let k = other.blend_length();
-        for mode in Mode::ALL {
+        for mode in [Mode::Add, Mode::Cut, Mode::Overlap] {
             let field = Field::new(&Build::new().with(base).with(other.mode(mode)));
             // The second box's wall x = 0 meets the first's top y = 0.5 along z through (0, 0.5):
             // a hollow corner when adding (the second stands on the first), the rim of the notch
@@ -865,7 +1171,7 @@ mod tests {
             let (a, b) = match mode {
                 Mode::Add => (Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 + k, 0.0)),
                 Mode::Cut => (Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)),
-                Mode::Overlap => (Vec3::new(k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)),
+                _ => (Vec3::new(k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)),
             };
             for u in [0.1, 0.3, 0.5, 0.7, 0.9] {
                 let p = a.lerp(b, u) + Vec3::Z * 0.1;
@@ -904,9 +1210,114 @@ mod tests {
     }
 
     #[test]
+    fn a_shelled_build_is_hollow_with_an_even_wall_and_a_cut_opens_it() {
+        let block = piece(Kind::Box, Vec3::splat(0.5));
+        let mut build = Build::new().with(block);
+        build.shell = 0.1;
+        let field = Field::new(&build);
+        assert!(field.distance(Vec3::ZERO) > 0.0, "empty in the middle");
+        assert!(field.distance(Vec3::new(0.45, 0.0, 0.0)) < 0.0, "inside the wall");
+        assert!(field.distance(Vec3::new(0.4, 0.0, 0.0)).abs() < 1e-5, "the inner face a wall's width in");
+        assert!(field.distance(Vec3::new(0.0, 0.0, 0.5)).abs() < 1e-5, "the outer face where it was");
+        // A cutter through the top: the shell is open there, the hole goes through the wall only.
+        let mut hole = piece(Kind::Cylinder, Vec3::new(0.2, 0.3, 0.2));
+        hole.position = Vec3::new(0.0, 0.5, 0.0);
+        hole.mode = Mode::Cut;
+        build.pieces.push(hole);
+        let field = Field::new(&build);
+        assert!(field.distance(Vec3::new(0.0, 0.45, 0.0)) > 0.0, "the wall is gone under the cutter");
+        assert!(field.distance(Vec3::new(0.35, 0.45, 0.0)) < 0.0, "but not beside it");
+        // Pruning still agrees with the whole field everywhere.
+        let mut next = numbers(7);
+        for _ in 0..400 {
+            let c = Vec3::new(next(), next(), next()) * 0.7;
+            let r = next().abs() * 0.2;
+            let pruned = field.prune(&field.every_part(), FAR, c, r);
+            assert!((pruned.centre - field.distance(c)).abs() < 1e-5);
+            let q = c + Vec3::new(next(), next(), next()).normalize_or_zero() * r * 0.9;
+            assert!((field.evaluate(&pruned.ops, pruned.start, q) - field.distance(q)).abs() < 1e-5, "at {q}");
+        }
+    }
+
+    /// A flat slab with a box standing in its top, pressing in each of the three ways.
+    fn pressed(mode: Mode) -> Field {
+        let slab = piece(Kind::Box, Vec3::new(1.0, 0.2, 1.0)).blend(0.0);
+        let mut marker = piece(Kind::Box, Vec3::new(0.3, 0.5, 0.3)).mode(mode).blend(0.0);
+        (marker.depth, marker.width) = (0.05, 0.02);
+        Field::new(&Build::new().with(slab).with(marker))
+    }
+
+    #[test]
+    fn a_raise_lifts_and_an_inset_sinks_the_surface_inside_the_piece_only() {
+        let raised = pressed(Mode::Raise);
+        // The top was at y = 0.2: inside the marker it is now 0.25, outside still 0.2.
+        assert!(raised.distance(Vec3::new(0.0, 0.25, 0.0)).abs() < 1e-5);
+        assert!(raised.distance(Vec3::new(0.6, 0.2, 0.0)).abs() < 1e-5);
+        assert!(raised.distance(Vec3::new(0.6, 0.22, 0.0)) > 0.0);
+        // It reaches no further than its depth, whatever the marker's own height.
+        assert!(raised.distance(Vec3::new(0.0, 0.3, 0.0)) > 0.0);
+        let inset = pressed(Mode::Inset);
+        assert!(inset.distance(Vec3::new(0.0, 0.15, 0.0)).abs() < 1e-5);
+        assert!(inset.distance(Vec3::new(0.0, 0.1, 0.0)) < 0.0, "the pocket has a floor");
+        assert!(inset.distance(Vec3::new(0.6, 0.18, 0.0)) < 0.0);
+    }
+
+    #[test]
+    fn a_groove_runs_round_the_pieces_outline_and_no_deeper_than_its_depth() {
+        let grooved = pressed(Mode::Groove);
+        // On the marker's wall x = 0.3, just under the top: open. Either side of it: solid.
+        assert!(grooved.distance(Vec3::new(0.3, 0.18, 0.0)) > 0.0);
+        assert!(grooved.distance(Vec3::new(0.3 + 0.02, 0.18, 0.0)) < 0.0);
+        assert!(grooved.distance(Vec3::new(0.3 - 0.02, 0.18, 0.0)) < 0.0);
+        assert!(grooved.distance(Vec3::new(0.0, 0.18, 0.0)) < 0.0, "inside the outline is untouched");
+        // Its floor is the depth under the top.
+        assert!(grooved.distance(Vec3::new(0.3, 0.2 - 0.05, 0.0)).abs() < 1e-5);
+        assert!(grooved.distance(Vec3::new(0.3, 0.1, 0.0)) < 0.0);
+    }
+
+    #[test]
+    fn a_mirrored_wedge_is_its_true_reflection() {
+        // A wedge is not its own mirror image across its own Y or Z, so a twin across the build's
+        // Y or Z planes must be reflected, not only turned.
+        let wedge = Piece::new(Kind::Wedge).at(Vec3::new(0.3, 0.4, 0.5)).turned(Quat::from_rotation_y(0.3));
+        for axis in 0..3 {
+            let mut mirror = [false; 3];
+            mirror[axis] = true;
+            let field = Field::new(&Build { pieces: vec![wedge], mirror, ..Build::default() });
+            let mut next = numbers(5 + axis as u64);
+            for _ in 0..200 {
+                let p = Vec3::new(next(), next(), next()) * 2.0 - 1.0;
+                let mut q = p;
+                q[axis] = -q[axis];
+                assert!((field.distance(p) - field.distance(q)).abs() < 1e-5, "axis {axis} at {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeats_and_radial_copies_are_all_there() {
+        let mut stud = Piece::new(Kind::Ball).sized(Vec3::splat(0.05)).at(Vec3::new(0.5, 0.0, 0.0));
+        stud.repeat = crate::model::Repeat { count: 4, spacing: 0.2, ..Default::default() };
+        let field = Field::new(&Build::new().with(stud));
+        for i in 0..4 {
+            assert!(field.distance(Vec3::new(0.5 + 0.2 * i as f32, 0.0, 0.0)) < 0.0, "stud {i}");
+        }
+        assert!(field.distance(Vec3::new(0.6, 0.0, 0.0)) > 0.0);
+        stud.repeat.count = 1;
+        let mut build = Build::new().with(stud);
+        build.radial = crate::model::Radial { count: 6, axis: 1 };
+        let field = Field::new(&build);
+        for i in 0..6 {
+            let a = TAU * i as f32 / 6.0;
+            assert!(field.distance(Vec3::new(0.5 * a.cos(), 0.0, -0.5 * a.sin())) < 0.0, "spoke {i}");
+        }
+        assert!(field.bounds().min.x < -0.5 && field.bounds().max.z > 0.4);
+    }
+
+    #[test]
     fn a_mirrored_build_reads_the_same_on_both_sides() {
         let piece = Piece::new(Kind::Cone).at(Vec3::new(0.7, 0.1, -0.2)).turned(Quat::from_rotation_z(0.6));
-        let field = Field::new(&Build { pieces: vec![piece], mirror: [true, false, false] });
+        let field = Field::new(&Build { pieces: vec![piece], mirror: [true, false, false], ..Build::default() });
         for p in [Vec3::new(0.6, 0.2, -0.1), Vec3::new(1.1, 0.0, 0.3), Vec3::new(0.2, -0.3, 0.0)] {
             assert!((field.distance(p) - field.distance(Vec3::new(-p.x, p.y, p.z))).abs() < 1e-5);
         }

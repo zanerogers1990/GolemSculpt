@@ -371,7 +371,7 @@ fn a_new_build_still_being_made_is_scaffold_at_risk() {
 fn every_command_does_what_it_says() {
     let (mut bench, mut tool) = bench();
     let names: Vec<&str> = tool.commands().iter().map(|c| c.name).collect();
-    assert_eq!(names, ["list", "add", "set", "remove", "copy", "select", "settings", "new", "edit", "done", "undo"]);
+    assert_eq!(names, ["list", "add", "set", "remove", "copy", "select", "save_part", "add_part", "add_sculpt", "set_down", "settings", "new", "edit", "done", "undo"]);
 
     assert!(bench.command(&mut tool, "add", &Saved::fields([])).unwrap().is_err(), "kind is needed");
     let text = ok(bench.command(&mut tool, "add", &args([("kind", "box".into())])));
@@ -458,6 +458,10 @@ fn the_panel_draws_every_card() {
     sculpt(&mut bench, object);
     bench.enter(&mut tool);
     ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("hollow", 0.2f32.into()), ("mode", "Cut".into())])));
+    ok(bench.command(&mut tool, "settings", &args([("radial_count", 4.0f32.into()), ("fixed_edges", true.into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Prism".into()), ("mode", "Groove".into()), ("repeat", 3.0f32.into()), ("repeat_kind", "Circle".into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Tube".into()), ("mode", "Raise".into()), ("repeat", 2.0f32.into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Turned".into())])));
     tool.session.sculpted = true;
     tool.session.base = None;
     let ctx = egui::Context::default();
@@ -473,11 +477,231 @@ fn the_panel_draws_every_card() {
 
 #[test]
 fn the_demos_build_and_finish() {
-    for what in ["mug", "robot", "cut"] {
+    for what in ["mug", "robot", "cut", "hull", "casing"] {
         let (mut bench, mut tool) = bench();
         bench.call(|cx| tool.demo(cx, &format!("{what}+made")));
         assert!(bench.framed.is_some());
         assert_eq!(bench.doc.objects().len(), 1, "{what}: {:?}", bench.status);
         assert!(bench.doc.active_info().unwrap().triangles > 1000);
     }
+}
+
+#[test]
+fn hard_surface_settings_go_through_the_commands_and_set_down_rests_a_shape_on_another() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", Saved::numbers(&[2.0, 0.2, 2.0]))])));
+    ok(bench.command(
+        &mut tool,
+        "add",
+        &args([
+            ("kind", "Prism".into()),
+            ("position", Saved::numbers(&[0.3, 1.0, 0.2])),
+            ("size", Saved::numbers(&[0.3, 0.2, 0.3])),
+            ("sides", 6.0f32.into()),
+            ("repeat", 4.0f32.into()),
+            ("repeat_kind", "Line".into()),
+            ("repeat_axis", "X".into()),
+            ("repeat_gap", 0.4f32.into()),
+        ]),
+    ));
+    let text = ok(bench.command(&mut tool, "set_down", &args([("shape", 2.0f32.into())])));
+    assert!(text.contains("Set shape 2 down"), "{text}");
+    let prism = tool.shapes().build.pieces[1];
+    assert_eq!((prism.kind, prism.sides, prism.repeat.count, prism.repeat.axis), (Kind::Prism, 6, 4, 0));
+    let bottom = tool.space.to_world(prism.position).y - 0.1;
+    assert!((bottom - 0.1).abs() < 0.01, "the prism's bottom rests on the plate's top: {bottom}");
+    assert!((tool.space.length_to_world(prism.repeat.spacing) - 0.4).abs() < 1e-3);
+
+    ok(bench.command(
+        &mut tool,
+        "add",
+        &args([("kind", "Slot".into()), ("mode", "Groove".into()), ("depth", 0.05f32.into()), ("width", 0.02f32.into()), ("position", Saved::numbers(&[0.0, 0.1, 0.0]))]),
+    ));
+    let groove = tool.shapes().build.pieces[2];
+    assert_eq!(groove.mode, Mode::Groove);
+    assert!((tool.space.length_to_world(groove.depth) - 0.05).abs() < 1e-3);
+    assert!(bench.command(&mut tool, "add", &args([("kind", "Slot".into()), ("mode", "Bevel".into())])).unwrap().is_err());
+
+    // Fixed edges turn blend into a length and keep the look; radial copies are a build setting.
+    let blend_before = tool.shapes().build.pieces[1].blend_length();
+    ok(bench.command(&mut tool, "settings", &args([("fixed_edges", true.into()), ("radial_count", 6.0f32.into()), ("radial_axis", "Y".into())])));
+    let shapes = tool.shapes();
+    assert!(shapes.fixed_edges && shapes.build.pieces.iter().all(|p| p.fixed));
+    assert!((shapes.build.pieces[1].blend_length() - blend_before).abs() < 1e-4);
+    assert_eq!((shapes.build.radial.count, shapes.build.radial.axis), (6, 1));
+    ok(bench.command(&mut tool, "undo", &Saved::Null));
+    assert!(!tool.shapes().fixed_edges, "one undo step");
+
+    bench.leave(&mut tool);
+    settle(&mut bench, &mut tool);
+    assert_eq!(bench.doc.objects().len(), 1);
+}
+
+#[test]
+fn s_sets_the_picked_shape_down() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", Saved::numbers(&[2.0, 0.2, 2.0]))])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("position", Saved::numbers(&[0.0, 0.8, 0.0])), ("size", 0.4f32.into())])));
+    bench.key(&mut tool, Key::S);
+    let y = tool.space.to_world(tool.shapes().build.pieces[1].position).y;
+    assert!((y - 0.3).abs() < 0.01, "the ball rests on the plate: {y}");
+}
+
+#[test]
+fn drawn_shapes_take_a_preset_or_corners_and_refuse_nonsense() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Turned".into()), ("outline_preset", "bolt".into())])));
+    let bolt = tool.shapes().build.pieces[0];
+    assert_eq!(bolt.outline, sculpt_solid::Outline::from_corners(sculpt_solid::model::outline_presets(true)[1].1));
+    let corners = Saved::List(vec![Saved::numbers(&[-1.0, -1.0]), Saved::numbers(&[1.0, -1.0]), Saved::numbers(&[0.0, 1.0])]);
+    let text = ok(bench.command(&mut tool, "add", &args([("kind", "Outline".into()), ("outline", corners)])));
+    assert!(text.contains("outline"), "{text}");
+    assert_eq!(tool.shapes().build.pieces[1].outline.points().len(), 3);
+    // A turned profile is kept right of its axis.
+    let crossing = Saved::numbers(&[-0.5, -1.0, 0.5, -1.0, 0.5, 1.0]);
+    ok(bench.command(&mut tool, "set", &args([("shape", 1.0f32.into()), ("outline", crossing)])));
+    assert!(tool.shapes().build.pieces[0].outline.points().iter().all(|p| p.x >= 0.0));
+    assert!(bench.command(&mut tool, "add", &args([("kind", "Outline".into()), ("outline", Saved::numbers(&[0.0, 0.0, 1.0]))])).unwrap().is_err());
+    assert!(bench.command(&mut tool, "add", &args([("kind", "Outline".into()), ("outline_preset", "Teapot".into())])).unwrap().is_err());
+    bench.leave(&mut tool);
+    settle(&mut bench, &mut tool);
+    assert_eq!(bench.doc.objects().len(), 1);
+}
+
+#[test]
+fn a_build_saved_as_a_part_goes_into_another_build_at_its_size() {
+    let library = std::env::temp_dir().join(format!("sculpt-library-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&library);
+    let (mut bench, mut tool) = bench();
+    bench.env.library = Some(Box::leak(library.clone().into_boxed_path()));
+    bench.enter(&mut tool);
+    assert!(bench.command(&mut tool, "save_part", &args([("part_name", "Nut".into())])).unwrap().is_err(), "nothing to save yet");
+    ok(bench.command(&mut tool, "add", &args([("kind", "Prism".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", Saved::numbers(&[0.2, 0.1, 0.2]))])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Cylinder".into()), ("mode", "Cut".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", Saved::numbers(&[0.1, 0.2, 0.1]))])));
+    let text = ok(bench.command(&mut tool, "save_part", &args([("part_name", "Hex Nut".into())])));
+    assert!(text.contains("Hex Nut"), "{text}");
+    bench.leave(&mut tool);
+    settle(&mut bench, &mut tool);
+
+    ok(bench.command(&mut tool, "new", &Saved::Null));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[5.0, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    let text = ok(bench.command(&mut tool, "add_part", &args([("part_name", "hex nut".into()), ("position", Saved::numbers(&[5.0, 0.5, 0.0]))])));
+    assert!(text.contains("shapes 2 to 3"), "{text}");
+    let shapes = tool.shapes();
+    assert_eq!(shapes.names[1..], ["Prism 1".to_owned(), "Cylinder 1".to_owned()]);
+    assert_eq!(shapes.build.pieces[2].mode, Mode::Cut);
+    let nut = shapes.build.pieces[1];
+    let world = tool.space.piece_to_world(&nut);
+    assert!((world.position - Vec3::new(5.0, 0.55, 0.0)).length() < 1e-3, "its bottom on the box's top: {:?}", world.position);
+    assert!((world.scale - Vec3::new(0.2, 0.1, 0.2)).length() < 1e-3, "the size it was saved at: {:?}", world.scale);
+    ok(bench.command(&mut tool, "undo", &Saved::Null));
+    assert_eq!(tool.shapes().len(), 1, "one step");
+    assert!(bench.command(&mut tool, "add_part", &args([("part_name", "Teapot".into())])).unwrap().is_err());
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn picked_shapes_move_turn_copy_and_go_together() {
+    let (mut bench, mut tool) = bench();
+    for x in [0.0f32, 2.0, 5.0] {
+        ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[x, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    }
+    let text = ok(bench.command(&mut tool, "select", &args([("shape", 1.0f32.into()), ("also", Saved::List(vec![2.0f32.into()]))])));
+    assert!(text.contains("Picked with it: 2"), "{text}");
+    bench.frame(&mut tool);
+    // The gizmo sits on the first; turning it a quarter about Y carries the second round with it.
+    let to = Placement { position: Vec3::new(0.0, 1.0, 0.0), rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), scale: Vec3::splat(1.0) };
+    assert!(bench.gizmo(&mut tool, to));
+    let world = |tool: &ShapesTool, i: usize| tool.space.piece_to_world(&tool.shapes().build.pieces[i]);
+    assert!(world(&tool, 0).position.distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-3);
+    assert!(world(&tool, 1).position.distance(Vec3::new(0.0, 1.0, -2.0)) < 1e-3, "{:?}", world(&tool, 1).position);
+    assert!(world(&tool, 1).rotation.angle_between(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)) < 1e-3);
+    assert!(world(&tool, 2).position.distance(Vec3::new(5.0, 0.0, 0.0)) < 1e-3, "the third was not picked");
+    // C copies both, and the copies are what is picked.
+    assert!(bench.key(&mut tool, Key::C));
+    assert_eq!(tool.shapes().len(), 5);
+    assert_eq!(tool.session.group(), vec![3, 4]);
+    // Delete takes both copies, as one step.
+    assert!(bench.key(&mut tool, Key::Delete));
+    assert_eq!(tool.shapes().len(), 3);
+    assert!(bench.undo(&mut tool));
+    assert_eq!(tool.shapes().len(), 5);
+    assert_eq!(tool.session.group(), vec![3, 4], "undo gives the pick back too");
+    // Picking one shape on its own lets go of the others.
+    ok(bench.command(&mut tool, "select", &args([("shape", 3.0f32.into())])));
+    assert_eq!(tool.session.group(), vec![2]);
+}
+
+#[test]
+fn a_shift_click_adds_a_shape_to_the_pick_and_takes_it_out_again() {
+    let mut session = crate::session::Session::new_build(1, &crate::shapes::Shapes::default());
+    for _ in 0..3 {
+        session.shapes.push(sculpt_solid::Piece::new(Kind::Box), None);
+    }
+    session.selected = Some(1);
+    session.toggle(2);
+    assert_eq!(session.group(), vec![1, 2]);
+    session.toggle(1);
+    assert_eq!(session.group(), vec![2], "the next picked becomes the selected one");
+    session.toggle(0);
+    assert_eq!(session.group(), vec![2, 0]);
+    session.selected = Some(1);
+    assert_eq!(session.group(), vec![1], "choosing another shape plainly drops the others");
+}
+
+#[test]
+fn another_object_becomes_a_shape_where_it_stands_and_goes_to_a_file() {
+    let (mut bench, mut tool) = bench();
+    let ball = made_ball(&mut bench, &mut tool);
+    let name = bench.doc.active_info().unwrap().name.to_owned();
+    bench.enter(&mut tool);
+    ok(bench.command(&mut tool, "new", &Saved::Null));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[3.0, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    assert!(bench.command(&mut tool, "add_sculpt", &args([("object", "Nothing".into())])).unwrap().is_err());
+    let text = ok(bench.command(&mut tool, "add_sculpt", &args([("object", name.as_str().into())])));
+    assert!(text.contains("shape 2"), "{text}");
+    let shapes = tool.shapes().clone();
+    let piece = shapes.build.pieces[1];
+    assert_eq!(piece.kind, Kind::Sculpt);
+    let world = tool.space.piece_to_world(&piece);
+    assert!(world.position.length() < 0.02, "where the ball stands: {:?}", world.position);
+    assert!((world.scale.max_element() - 1.0).abs() < 0.05, "its size: {:?}", world.scale);
+    // The ball's own shape: solid in its middle, empty just past its surface.
+    let field = sculpt_solid::Field::new(&shapes.build);
+    let middle = tool.space.to_build(Vec3::ZERO);
+    assert!(field.distance(middle) < 0.0);
+    assert!(field.distance(tool.space.to_build(Vec3::new(0.0, 0.6, 0.0))) > 0.0);
+    // A file keeps the sculpt with it.
+    let kept = crate::saved::Kept { shapes: shapes.clone(), signature: None, pending: false };
+    let back = crate::saved::from_saved(&crate::saved::to_saved(&kept)).unwrap();
+    assert_eq!(back.shapes.build.pieces[1].sculpt, piece.sculpt);
+    assert_eq!(back.shapes.build.sculpts.len(), 1);
+    // The object is left as it was, and one undo takes the shape away.
+    assert!(bench.doc.objects().contains(&ball));
+    ok(bench.command(&mut tool, "undo", &Saved::Null));
+    assert_eq!(tool.shapes().len(), 1);
+}
+
+#[test]
+fn base64_goes_there_and_back() {
+    for n in 0..10usize {
+        let bytes: Vec<u8> = (0..n as u8).map(|b| b.wrapping_mul(37)).collect();
+        assert_eq!(crate::saved::unbase64(&crate::saved::base64(&bytes)), Some(bytes));
+    }
+    assert_eq!(crate::saved::base64(b"Man"), "TWFu");
+    assert!(crate::saved::unbase64("TW=u").is_none());
+}
+
+#[test]
+fn shell_makes_the_whole_object_hollow_and_zero_makes_it_solid() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    assert!(bench.command(&mut tool, "settings", &args([("shell", (-1.0f32).into())])).unwrap().is_err());
+    let text = ok(bench.command(&mut tool, "settings", &args([("shell", 0.1f32.into())])));
+    assert!(text.contains("shell"), "{text}");
+    let field = sculpt_solid::Field::new(&tool.shapes().build);
+    assert!(field.distance(tool.space.to_build(Vec3::ZERO)) > 0.0, "hollow");
+    ok(bench.command(&mut tool, "settings", &args([("shell", 0.0f32.into())])));
+    let field = sculpt_solid::Field::new(&tool.shapes().build);
+    assert!(field.distance(tool.space.to_build(Vec3::ZERO)) < 0.0, "solid again");
 }

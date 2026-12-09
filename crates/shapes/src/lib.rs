@@ -13,6 +13,8 @@
 //! | `gestures.rs` | Placing, picking, moving, copying and deleting shapes |
 //! | `bake.rs` | Building the shapes into their object off the interface thread, one scene step |
 //! | `panel.rs` | The left panel |
+//! | `parts.rs` | Saved parts: a build kept in a file of its own, to bring into others |
+//! | `outline.rs` | The board an Outline's outline or a Turned shape's profile is drawn on |
 //! | `commands.rs` | What an agent can do |
 //! | `saved.rs` | What a file keeps |
 //! | `demo.rs` | `--demo-tool shapes:mug`, `robot`, `cut`, `+made` |
@@ -23,8 +25,11 @@ mod demo;
 mod gestures;
 mod look;
 mod memory;
+mod outline;
 mod panel;
+mod parts;
 mod saved;
+mod sculpts;
 mod session;
 mod shapes;
 mod tool;

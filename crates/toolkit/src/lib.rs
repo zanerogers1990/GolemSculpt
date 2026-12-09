@@ -28,7 +28,7 @@ pub mod typed;
 pub mod view;
 
 pub use commands::{Args, CommandInfo};
-pub use ctx::{Ctx, Env, Outbox, RadialChange};
+pub use ctx::{Ctx, Env, Outbox, RadialChange, SnapSteps};
 pub use draw::{Draw, Label, Look, Overlay, Preview, PreviewData, PreviewDraw, Run, Shape, Style};
 pub use jobs::{Baker, Job, JobCtx, Jobs};
 pub use point_drop::{DROP_RADIUS, PointDrop};

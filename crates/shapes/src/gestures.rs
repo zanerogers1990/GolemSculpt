@@ -1,13 +1,14 @@
 //! The pointer, the keys and the gizmo while the tool is up, and the edits they share with the panel
 //! and the agent's commands: placing a shape, picking one, moving it, copying and deleting it.
 
-use glam::{Vec2, Vec3};
+use glam::{Quat, Vec2, Vec3};
 use sculpt_solid::field::piece_raycast;
 use sculpt_solid::{Kind, Mode, Piece};
 use sculpt_toolkit::{Ctx, GizmoPhase, Placement};
 
 use crate::session::Snapshot;
 use crate::shapes::{new_piece, unit_half};
+use sculpt_solid::Build;
 use crate::tool::{ShapesTool, reference_size, scene_bounds};
 
 /// How far (pixels) a press that places a shape must be dragged before the drag sizes it.
@@ -22,7 +23,7 @@ pub enum Gesture {
     Placing { index: usize, centre: Vec3, press: Vec2, before: Snapshot, sized: bool },
     /// A shape is being moved: the pointer grabbed it at `grab` on the plane facing the camera through
     /// its centre, which was at `from`.
-    Moving { index: usize, grab: Vec3, from: Vec3, before: Snapshot },
+    Moving { grab: Vec3, from: Vec3, before: Snapshot },
 }
 
 impl Gesture {
@@ -31,13 +32,10 @@ impl Gesture {
     }
 }
 
-/// A piece's mirror twins (itself first) across the build's planes, as the field makes them.
-pub(crate) fn twins(piece: &Piece, mirror: [bool; 3]) -> Vec<Piece> {
-    (0..8u8)
-        .map(|mask| [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0])
-        .filter(|axes| (0..3).all(|axis| !axes[axis] || mirror[axis]))
-        .map(|axes| piece.mirrored(axes))
-        .collect()
+/// Every copy of a piece the field makes (itself first): its repeats, its radial copies and its
+/// mirror twins.
+pub(crate) fn twins(piece: &Piece, build: &Build) -> Vec<Piece> {
+    build.instances(piece)
 }
 
 impl ShapesTool {
@@ -64,7 +62,7 @@ impl ShapesTool {
             if !ghost {
                 continue;
             }
-            for twin in twins(piece, shapes.build.mirror) {
+            for twin in twins(piece, &shapes.build) {
                 if let Some(t) = piece_raycast(&twin, origin, dir) {
                     consider(index, origin + dir * t);
                 }
@@ -77,20 +75,38 @@ impl ShapesTool {
     /// object's, else on a plane facing the camera through the build (or the scene, or the world's
     /// middle). There is always somewhere.
     pub(crate) fn spot(&self, cx: &Ctx, px: Vec2) -> Vec3 {
+        self.spot_on(cx, px).0
+    }
+
+    /// [`Self::spot`], and the way out of the surface there (in the world) when it is on one.
+    pub(crate) fn spot_on(&self, cx: &Ctx, px: Vec2) -> (Vec3, Option<Vec3>) {
         let ray = cx.view.ray(px);
         let shapes = &self.session.shapes;
         if shapes.build.has_solid() {
             let (origin, dir) = (self.space.to_build(ray.origin), self.space.direction_to_build(ray.dir));
             if let Some(pick) = shapes.build.field().pick(origin, dir) {
-                return self.space.to_world(pick.position);
+                let normal = self.space.matrix().inverse().transpose().transform_vector3(pick.normal).try_normalize();
+                return (self.space.to_world(pick.position), normal);
             }
         }
         // The object being edited is stale while the preview stands in for it: its surface is not one.
         if let Some(hit) = cx.pick(px).filter(|hit| Some(hit.object) != self.session.object()) {
-            return hit.position;
+            return (hit.position, hit.normal.try_normalize());
         }
         let through = self.middle(cx);
-        cx.view.on_facing_plane(px, through).unwrap_or(through)
+        (cx.view.on_facing_plane(px, through).unwrap_or(through), None)
+    }
+
+    /// The turn (in the build) a new shape gets on a surface whose way out is `normal` (in the world):
+    /// its own Y along the normal, when lining up is on. Upright otherwise.
+    pub(crate) fn standing_turn(&self, normal: Option<Vec3>) -> Quat {
+        let Some(normal) = normal.filter(|_| self.align) else { return Quat::IDENTITY };
+        let up = self.space.direction_to_build(normal);
+        // Near enough upright stays exactly upright, so a flat top gives square shapes.
+        if up.dot(Vec3::Y) > 0.9995 || !up.is_finite() || up == Vec3::ZERO {
+            return Quat::IDENTITY;
+        }
+        Quat::from_rotation_arc(Vec3::Y, up)
     }
 
     /// The middle of the build in the world, or of the scene when the build is empty.
@@ -154,9 +170,8 @@ impl ShapesTool {
     /// A new piece of `kind`, joining as the selected shape does, centred at `world`, of radius
     /// `radius` (build units).
     pub(crate) fn make_piece(&self, kind: Kind, world: Vec3, radius: f32) -> Piece {
-        let mut piece = new_piece(kind, self.session.selected_piece());
+        let mut piece = new_piece(kind, self.session.selected_piece(), radius, self.session.shapes.fixed_edges);
         piece.position = self.space.to_build(world);
-        piece.half = unit_half(kind) * radius;
         piece
     }
 
@@ -164,10 +179,19 @@ impl ShapesTool {
         if self.gesture.is_dragging() {
             return true;
         }
+        if let Some(name) = self.armed_part.take() {
+            let (centre, normal) = self.spot_on(cx, cx.pointer);
+            match self.place_part(cx, &name, centre, normal) {
+                Ok(_) => self.say(cx, format!("Placed the part {name}. Ctrl+Z takes it out again."), true),
+                Err(e) => self.say(cx, e, false),
+            }
+            return true;
+        }
         if let Some(kind) = self.armed {
-            let centre = self.spot(cx, cx.pointer);
+            let (centre, normal) = self.spot_on(cx, cx.pointer);
             let before = self.session.snapshot();
             let mut piece = self.make_piece(kind, centre, self.default_radius(cx));
+            piece.rotation = self.standing_turn(normal);
             self.centre_on_first(&mut piece);
             let index = self.session.shapes.push(piece, None);
             self.session.selected = Some(index);
@@ -178,10 +202,18 @@ impl ShapesTool {
             return true;
         }
         let Some(index) = self.pick_piece(cx, cx.pointer) else { return false };
-        self.session.selected = Some(index);
+        // Shift adds the shape to what is picked, or takes it out.
+        if cx.mods.shift {
+            self.session.toggle(index);
+            return true;
+        }
+        // A shape already picked keeps the others with it: they move together.
+        if !self.session.group().contains(&index) {
+            self.session.selected = Some(index);
+        }
         let from = self.space.to_world(self.session.shapes.build.pieces[index].position);
         let grab = cx.view.on_facing_plane(cx.pointer, from).unwrap_or(from);
-        self.gesture = Gesture::Moving { index, grab, from, before: self.session.snapshot() };
+        self.gesture = Gesture::Moving { grab, from, before: self.session.snapshot() };
         true
     }
 
@@ -194,17 +226,31 @@ impl ShapesTool {
                     return;
                 }
                 let at = cx.view.on_facing_plane(cx.pointer, *centre).unwrap_or(*centre);
-                let radius = self.space.length_to_build(at.distance(*centre)).max(1e-3);
+                let mut reach = at.distance(*centre);
+                // Snapping sizes the whole shape (twice the reach) in move steps.
+                if cx.snap.active(cx.mods) {
+                    reach = (cx.snap.length(reach * 2.0) * 0.5).max(cx.snap.step * 0.5);
+                }
+                let radius = self.space.length_to_build(reach).max(1e-3);
                 if let Some(piece) = self.session.shapes.build.pieces.get_mut(*index) {
                     piece.half = unit_half(piece.kind) * radius;
                 }
                 self.session.changed_at = cx.time;
             }
-            Gesture::Moving { index, grab, from, .. } => {
+            Gesture::Moving { grab, from, before, .. } => {
                 let at = cx.view.on_facing_plane(cx.pointer, *from).unwrap_or(*grab);
-                let to = self.space.to_build(*from + (at - *grab));
-                if let Some(piece) = self.session.shapes.build.pieces.get_mut(*index) {
-                    piece.position = to;
+                let mut by = at - *grab;
+                // In whole steps from where it began, as the gizmo snaps.
+                if cx.snap.active(cx.mods) {
+                    by = cx.snap.offset(by);
+                }
+                // Every picked shape goes the same way, from where it was when the drag began.
+                let space = self.space;
+                for i in self.session.group() {
+                    if let (Some(was), Some(piece)) = (before.shapes.build.pieces.get(i), self.session.shapes.build.pieces.get_mut(i)) {
+                        piece.position = space.to_build(space.to_world(was.position) + by);
+                        piece.repeat.centre = space.to_build(space.to_world(was.repeat.centre) + by);
+                    }
                 }
                 self.session.changed_at = cx.time;
             }
@@ -248,10 +294,18 @@ impl ShapesTool {
         if phase == GizmoPhase::Begin {
             self.session.gizmo_before = Some(self.session.snapshot());
         }
-        if let Some(index) = self.session.selected.filter(|&i| i < self.session.shapes.len()) {
-            let piece = self.session.shapes.build.pieces[index];
-            self.session.shapes.build.pieces[index] = self.space.piece_from_world(&piece, placement);
-            self.session.changed_at = cx.time;
+        let group = self.session.group();
+        if let (Some(&index), Some(before)) = (group.first(), self.session.gizmo_before.as_ref()) {
+            let start = &before.shapes.build.pieces;
+            if index < start.len() {
+                let from = self.space.piece_to_world(&start[index]);
+                for &i in &group {
+                    let Some(was) = start.get(i) else { continue };
+                    let moved = if i == index { self.space.piece_from_world(was, placement) } else { self.carried(was, from, placement) };
+                    self.session.shapes.build.pieces[i] = moved;
+                }
+                self.session.changed_at = cx.time;
+            }
         }
         if phase == GizmoPhase::End {
             if let Some(before) = self.session.gizmo_before.take() {
@@ -261,35 +315,101 @@ impl ShapesTool {
         }
     }
 
-    /// Deletes the selected shape, as one step. False if none is selected.
+    /// Where `piece` (as it was, standing at the world placement it had) goes when the shape it is
+    /// picked with goes from `from` to `to` under the gizmo: carried along as if fixed to it, turned
+    /// about it, and stretched as it is stretched, along that shape's own axes.
+    pub(crate) fn carried(&self, piece: &Piece, from: Placement, to: Placement) -> Piece {
+        let world = self.space.piece_to_world(piece);
+        let k = to.scale / from.scale.max(Vec3::splat(1e-9));
+        let back = from.rotation.inverse();
+        let turn = to.rotation * back;
+        let follow = |p: Vec3| to.position + to.rotation * ((back * (p - from.position)) * k);
+        // Each of the piece's own axes, stretched as much as the gizmo stretches it in the picked
+        // shape's frame.
+        let stretch = Vec3::from_array([Vec3::X, Vec3::Y, Vec3::Z].map(|axis| ((back * (world.rotation * axis)) * k).length()));
+        let placed = Placement { position: follow(world.position), rotation: turn * world.rotation, scale: world.scale * stretch };
+        let mut moved = self.space.piece_from_world(piece, placed);
+        moved.repeat.centre = self.space.to_build(follow(self.space.to_world(piece.repeat.centre)));
+        moved
+    }
+
+    /// Deletes the picked shapes, as one step. False if none is picked.
     pub(crate) fn delete_selected(&mut self, cx: &mut Ctx) -> bool {
-        let Some(index) = self.session.selected else { return false };
+        let mut group = self.session.group();
+        let Some(&index) = group.first() else { return false };
         let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
+        let count = group.len();
+        group.sort_unstable_by(|a, b| b.cmp(a));
         self.session.edit(cx.time, |shapes, selected| {
-            shapes.remove(index);
+            for &i in &group {
+                shapes.remove(i);
+            }
             *selected = None;
         });
-        self.say(cx, format!("Deleted {name}. Ctrl+Z brings it back."), true);
+        let what = if count == 1 { name } else { format!("{count} shapes") };
+        self.say(cx, format!("Deleted {what}. Ctrl+Z brings it back."), true);
         true
     }
 
     /// Copies a shape (the selected one), a little to one side or by `offset` (world), as one step, and
     /// selects the copy. Its index, or `None` if there was nothing to copy.
     pub(crate) fn copy_selected(&mut self, cx: &mut Ctx, offset: Option<Vec3>) -> Option<usize> {
-        let index = self.session.selected?;
+        let group = self.session.group();
+        let index = *group.first()?;
         let piece = *self.session.shapes.build.pieces.get(index)?;
+        if self.session.shapes.len() + group.len() > crate::shapes::MAX_SHAPES {
+            self.say(cx, "This object has as many shapes as it may have.", false);
+            return None;
+        }
         let world = self.space.piece_to_world(&piece);
         let step = offset.unwrap_or_else(|| cx.view.right * world.scale.max_element() * 0.35);
-        let mut copy = piece;
-        copy.position = self.space.to_build(world.position + step);
-        let mut made = 0;
-        self.session.edit(cx.time, |shapes, selected| {
-            made = shapes.push(copy, None);
-            *selected = Some(made);
-        });
-        let name = self.session.shapes.names[made].clone();
-        self.say(cx, format!("Copied it as {name}."), true);
-        Some(made)
+        let space = self.space;
+        let copies: Vec<(Piece, String)> = group
+            .iter()
+            .map(|&i| {
+                let mut copy = self.session.shapes.build.pieces[i];
+                copy.position = space.to_build(space.to_world(copy.position) + step);
+                copy.repeat.centre = space.to_build(space.to_world(copy.repeat.centre) + step);
+                (copy, self.session.shapes.names[i].clone())
+            })
+            .collect();
+        let before = self.session.snapshot();
+        let made: Vec<usize> = copies.into_iter().map(|(copy, _)| self.session.shapes.push(copy, None)).collect();
+        self.session.set_group(&made);
+        self.session.changed(before, cx.time, true);
+        let first = made[0];
+        let text = if made.len() == 1 { format!("Copied it as {}.", self.session.shapes.names[first]) } else { format!("Copied the {} shapes.", made.len()) };
+        self.say(cx, text, true);
+        Some(first)
+    }
+
+    /// Sets the selected shape down on what is under it: moved along its own -Y (its bottom, for a
+    /// cylinder, a prism, a wedge...) until its bottom touches the shapes before it in the list, or
+    /// any shape when it is first. One step. False if nothing is selected or nothing is below.
+    pub(crate) fn sit_selected(&mut self, cx: &mut Ctx) -> bool {
+        let Some(index) = self.session.selected else { return false };
+        let Some(piece) = self.session.shapes.build.pieces.get(index).copied() else { return false };
+        let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
+        match sit_on(&self.session.shapes.build, index) {
+            Some(to) => {
+                // The others picked with it go down with it.
+                let by = to - piece.position;
+                let group = self.session.group();
+                self.session.edit(cx.time, |shapes, _| {
+                    for &i in &group {
+                        shapes.build.pieces[i].position += by;
+                        shapes.build.pieces[i].repeat.centre += by;
+                    }
+                });
+                let moved = self.space.length_to_world(to.distance(piece.position));
+                self.say(cx, format!("Set {name} down on the surface below it ({}).", sculpt_geom::units::format(moved, cx.unit, true)), true);
+                true
+            }
+            None => {
+                self.say(cx, format!("There is nothing under {name} to set it down on: turn it so its bottom faces the surface."), false);
+                false
+            }
+        }
     }
 
     /// Ctrl+Z (or with `redo`, Ctrl+Shift+Z) on the tool's own history.
@@ -308,15 +428,80 @@ impl ShapesTool {
     pub(crate) fn refresh_placing(&mut self, cx: &Ctx) {
         self.placing_at = match self.armed {
             Some(_) if cx.hovering && !self.gesture.is_dragging() => {
-                let centre = self.space.to_build(self.spot(cx, cx.pointer));
-                Some((centre, self.default_radius(cx)))
+                let (centre, normal) = self.spot_on(cx, cx.pointer);
+                Some((self.space.to_build(centre), self.default_radius(cx), self.standing_turn(normal)))
             }
             _ => None,
         };
     }
 
+    /// The folder the saved parts are kept in, this run.
+    pub(crate) fn parts_folder(cx: &Ctx) -> Option<std::path::PathBuf> {
+        crate::parts::folder(cx.library)
+    }
+
+    /// Reads which parts there are again.
+    pub(crate) fn refresh_parts(&mut self, cx: &Ctx) {
+        self.parts = Self::parts_folder(cx).map(|f| crate::parts::list(&f)).unwrap_or_default();
+    }
+
+    /// Saves every shape of the build as the part `name`. What to say.
+    pub(crate) fn save_part(&mut self, cx: &Ctx, name: &str) -> Result<String, String> {
+        let folder = Self::parts_folder(cx).ok_or("Parts cannot be saved in this run: it keeps no files.")?;
+        let file = crate::parts::file_name(name).ok_or("Give the part a name.")?;
+        let shapes = &self.session.shapes;
+        let unit = self.space.length_to_world(1.0);
+        // The shapes picked, when more than one is; otherwise all of them.
+        let group = self.session.group();
+        let (build, names) = if group.len() > 1 {
+            let pieces = group.iter().map(|&i| shapes.build.pieces[i]).collect();
+            (sculpt_solid::Build { pieces, ..shapes.build.clone() }, group.iter().map(|&i| shapes.names[i].clone()).collect::<Vec<_>>())
+        } else {
+            (shapes.build.clone(), shapes.names.clone())
+        };
+        let part = crate::parts::part_of(&build, &names, unit).ok_or("There are no shapes to save as a part yet.")?;
+        let replaced = self.parts.iter().any(|p| p.eq_ignore_ascii_case(&file));
+        crate::parts::save(&folder, &file, &part, shapes.fixed_edges)?;
+        self.refresh_parts(cx);
+        Ok(if replaced { format!("Saved the part {file} over the one before.") } else { format!("Saved the part {file}: pick it in Parts to put it in any build.") })
+    }
+
+    /// Puts the saved part `name` into the build, the middle of its bottom at `world`, standing up
+    /// from a surface facing `normal`, as one step. The first of its shapes is selected.
+    pub(crate) fn place_part(&mut self, cx: &Ctx, name: &str, world: Vec3, normal: Option<Vec3>) -> Result<usize, String> {
+        let folder = Self::parts_folder(cx).ok_or("Parts cannot be read in this run.")?;
+        let part = crate::parts::load(&folder, name)?;
+        if self.session.shapes.len() + part.pieces.len() > crate::shapes::MAX_SHAPES {
+            return Err(format!("The part has {} shapes, more than this object has room for.", part.pieces.len()));
+        }
+        let before = self.session.snapshot();
+        let mut anchor = Piece::new(Kind::Ball).at(self.space.to_build(world));
+        self.centre_on_first(&mut anchor);
+        let scale = part.unit / self.space.length_to_world(1.0).max(1e-12);
+        let turn = if crate::parts::repeats(&part) { Quat::IDENTITY } else { self.standing_turn(normal) };
+        let first = self.session.shapes.len();
+        for (piece, piece_name) in part.pieces.iter().zip(&part.names) {
+            let piece = crate::parts::moved(piece, turn, anchor.position, scale);
+            self.session.shapes.push(piece, Some(piece_name.clone()).filter(|n| !n.is_empty()));
+        }
+        for sculpt in &part.sculpts {
+            let sculpts = &mut self.session.shapes.build.sculpts;
+            if !sculpts.iter().any(|s| s.key() == sculpt.key()) {
+                sculpts.push(sculpt.clone());
+            }
+        }
+        let placed: Vec<usize> = (first..self.session.shapes.len()).collect();
+        self.session.set_group(&placed);
+        self.session.changed(before, cx.time, true);
+        self.armed = None;
+        Ok(first)
+    }
+
     /// The line the panel shows when there is no message.
     pub(crate) fn hint(&self, _cx: &Ctx) -> String {
+        if let Some(name) = &self.armed_part {
+            return format!("Click where the part {name} goes: it stands on the surface there.");
+        }
         if let Some(kind) = self.armed {
             return format!("Click where the {} goes. Drag to size it.", kind.name().to_lowercase());
         }
@@ -324,8 +509,57 @@ impl ShapesTool {
             return "Pick a shape to start a new object.".to_owned();
         }
         if self.session.selected.is_some() {
-            return "Use the gizmo to move, turn or size it. Delete removes it, C copies it.".to_owned();
+            return "Use the gizmo to move, turn or size it. S sets it down on the surface, C copies it, Delete removes it.".to_owned();
         }
         "Click a shape to pick it, or pick a shape above to add one.".to_owned()
     }
+}
+
+/// Where piece `index` of `build` stands once set down on the shapes before it in the list (all the
+/// others when it is the first): moved along its own -Y until the lowest of its underside touches
+/// their surface, or up out of it until it just rests on it. `None` if nothing is under it.
+pub(crate) fn sit_on(build: &Build, index: usize) -> Option<Vec3> {
+    let piece = build.pieces.get(index)?.sane();
+    let mut others = build.clone();
+    others.pieces = if index == 0 { build.pieces[1..].to_vec() } else { build.pieces[..index].to_vec() };
+    if !others.has_solid() {
+        return None;
+    }
+    let field = others.field();
+    let size = field.bounds().size().max_element().max(1e-4);
+    let (up, down) = (piece.rotation * Vec3::Y, piece.rotation * Vec3::NEG_Y);
+    let h = piece.half;
+    // The underside: straight up through the piece from below its box, on a grid across it.
+    const ACROSS: usize = 7;
+    let mut travel: Option<f32> = None;
+    for i in 0..ACROSS {
+        for k in 0..ACROSS {
+            let at = |n: usize| n as f32 / (ACROSS - 1) as f32 * 2.0 - 1.0;
+            let below = piece.position + piece.rotation * Vec3::new(at(i) * h.x * 0.98, -h.y * 1.05 - size * 1e-3, at(k) * h.z * 0.98);
+            let Some(t) = piece_raycast(&piece, below, up) else { continue };
+            let foot = below + up * t;
+            let gap = field.distance(foot);
+            let s = if gap >= 0.0 {
+                match field.pick(foot, down) {
+                    Some(hit) => hit.distance,
+                    None => continue,
+                }
+            } else {
+                // Inside: back out along +Y until outside.
+                let mut t = 0.0;
+                let mut steps = 0;
+                loop {
+                    let d = field.distance(foot + up * t);
+                    if d >= 0.0 || steps > 512 {
+                        break;
+                    }
+                    t += (-d / field.lipschitz()).max(size * 1e-5);
+                    steps += 1;
+                }
+                -t
+            };
+            travel = Some(travel.map_or(s, |m: f32| m.min(s)));
+        }
+    }
+    travel.map(|t| piece.position + down * t)
 }

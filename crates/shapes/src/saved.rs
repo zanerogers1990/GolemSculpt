@@ -6,8 +6,15 @@
 //!             "pending": false, "signature": { "vertices": 5120, "triangles": 10236, "hash": "9c0e...", },
 //!             "pieces": [ { "name": "Ball 1", "kind": "Ball", "position": [0, 0, 0],
 //!                           "rotation": [0, 0, 0, 1], "half": [0.5, 0.5, 0.5], "mode": "Add",
-//!                           "blend": 0.25, "join": "Soft", "round": 0, "hollow": 0, "shown": true } ] }
+//!                           "blend": 0.25, "join": "Soft", "round": 0, "hollow": 0, "shown": true,
+//!                           "sides": 6, "depth": 0.06, "width": 0.03, "fixed": false,
+//!                           "repeat": { "count": 1, "kind": "Line", "axis": 0, "spacing": 0.5,
+//!                                       "span": 360, "centre": [0, 0, 0] } } ],
+//!             "radial": { "count": 1, "axis": 1 }, "fixed_edges": false, "shell": 0 }
 //! ```
+//!
+//! Version 1 had no sides, depth, width, fixed, repeat, radial, fixed_edges or shell: read as a new piece
+//! has them.
 //!
 //! Reading is lenient, as for any stranger's file: a piece of a kind this version does not know, or
 //! whose place is not three numbers, is skipped; a setting that is missing or damaged takes the value
@@ -15,13 +22,15 @@
 //! file from a later version (a higher `version`) is read the same way, for what it shares.
 
 use glam::{Quat, Vec3};
-use sculpt_solid::{Join, Kind, Mode, Piece};
+use std::sync::Arc;
+
+use sculpt_solid::{Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind, Sculpted};
 use sculpt_toolkit::Saved;
 
 use crate::memory::Signature;
 use crate::shapes::{MAX_SHAPES, Shapes};
 
-pub const VERSION: i32 = 1;
+pub const VERSION: i32 = 2;
 
 /// What the file keeps for one object.
 #[derive(Clone, Debug, PartialEq)]
@@ -53,10 +62,85 @@ pub fn to_saved(kept: &Kept) -> Saved {
         ("pending", kept.pending.into()),
         ("signature", signature),
         ("pieces", Saved::List(pieces)),
+        ("radial", Saved::fields([("count", (shapes.build.radial.count as i32).into()), ("axis", (shapes.build.radial.axis as i32).into())])),
+        ("fixed_edges", shapes.fixed_edges.into()),
+        ("shell", shapes.build.shell.into()),
+        ("sculpts", sculpts_to_saved(&shapes.build.pieces, &shapes.build.sculpts)),
     ])
 }
 
-fn piece_to_saved(piece: &Piece, name: &str) -> Saved {
+/// The sculpts `pieces` use, each its key and its mesh ([`Sculpted::bytes`] as base 64).
+pub(crate) fn sculpts_to_saved(pieces: &[Piece], sculpts: &[Arc<Sculpted>]) -> Saved {
+    let used = sculpts.iter().filter(|s| pieces.iter().any(|p| p.kind == Kind::Sculpt && p.sculpt == s.key()));
+    Saved::List(used.map(|s| Saved::fields([("key", key_text(s.key()).as_str().into()), ("mesh", base64(&s.bytes()).as_str().into())])).collect())
+}
+
+/// The sculpts a file kept, with `pieces` pointed at them as they are now (a key is worked out
+/// afresh from the mesh). A Sculpt piece whose sculpt is missing or damaged shapes nothing.
+pub(crate) fn sculpts_from_saved(saved: Option<&Saved>, pieces: &mut [Piece]) -> Vec<Arc<Sculpted>> {
+    let mut sculpts = Vec::new();
+    for item in saved.and_then(Saved::list).unwrap_or(&[]) {
+        let Some(old) = item.get("key").and_then(Saved::text).and_then(key_from_text) else { continue };
+        let Some(bytes) = item.get("mesh").and_then(Saved::text).and_then(unbase64) else { continue };
+        let Ok(sculpt) = Sculpted::from_bytes(&bytes) else { continue };
+        for piece in pieces.iter_mut().filter(|p| p.kind == Kind::Sculpt && p.sculpt == old) {
+            piece.sculpt = sculpt.key();
+        }
+        sculpts.push(sculpt);
+    }
+    sculpts
+}
+
+fn key_text(key: u64) -> String {
+    format!("{key:016x}")
+}
+
+fn key_from_text(text: &str) -> Option<u64> {
+    u64::from_str_radix(text.trim(), 16).ok().filter(|&k| k != 0)
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { BASE64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let digits: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if digits.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(digits.len() / 4 * 3);
+    for chunk in digits.chunks(4) {
+        let mut n = 0u32;
+        let mut pad = 0;
+        for &d in chunk {
+            let v = match d {
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ if pad > 0 => return None,
+                _ => BASE64.iter().position(|&c| c == d)? as u32,
+            };
+            n = n << 6 | v;
+        }
+        if pad > 2 {
+            return None;
+        }
+        out.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..3 - pad]);
+    }
+    Some(out)
+}
+
+pub(crate) fn piece_to_saved(piece: &Piece, name: &str) -> Saved {
     Saved::fields([
         ("name", name.into()),
         ("kind", piece.kind.name().into()),
@@ -69,7 +153,58 @@ fn piece_to_saved(piece: &Piece, name: &str) -> Saved {
         ("round", piece.round.into()),
         ("hollow", piece.hollow.into()),
         ("shown", piece.shown.into()),
+        ("sides", (piece.sides as i32).into()),
+        ("depth", piece.depth.into()),
+        ("width", piece.width.into()),
+        ("fixed", piece.fixed.into()),
+        ("repeat", repeat_to_saved(&piece.repeat)),
+        ("outline", outline_to_saved(&piece.outline)),
+        ("sculpt", if piece.kind == Kind::Sculpt { key_text(piece.sculpt).as_str().into() } else { Saved::Null }),
     ])
+}
+
+/// An outline's corners as one list of numbers, x and y in turn.
+fn outline_to_saved(outline: &Outline) -> Saved {
+    let flat: Vec<f32> = outline.points().iter().flat_map(|p| [p.x, p.y]).collect();
+    Saved::numbers(&flat)
+}
+
+/// An outline from a list of numbers, x and y in turn; `None` for anything else.
+pub(crate) fn outline_from_saved(saved: &Saved) -> Option<Outline> {
+    let Saved::List(items) = saved else { return None };
+    let numbers: Vec<f32> = items.iter().filter_map(Saved::number).map(|n| n as f32).collect();
+    let points: Vec<glam::Vec2> = numbers.chunks_exact(2).map(|c| glam::Vec2::new(c[0], c[1])).collect();
+    (points.len() >= 3).then(|| Outline::new(&points))
+}
+
+fn repeat_to_saved(repeat: &Repeat) -> Saved {
+    Saved::fields([
+        ("count", (repeat.count as i32).into()),
+        ("kind", repeat.kind.name().into()),
+        ("axis", (repeat.axis as i32).into()),
+        ("spacing", repeat.spacing.into()),
+        ("span", repeat.span.into()),
+        ("centre", Saved::numbers(&repeat.centre.to_array())),
+    ])
+}
+
+/// A whole number a file keeps, in `0..=255`, or `None`.
+fn small(saved: &Saved, name: &str) -> Option<u8> {
+    saved.get(name).and_then(Saved::number).filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, 255.0) as u8)
+}
+
+fn repeat_from_saved(saved: &Saved) -> Repeat {
+    let mut repeat = Repeat::default();
+    let number = |name: &str| saved.get(name).and_then(Saved::number).map(|n| n as f32);
+    repeat.count = small(saved, "count").unwrap_or(1);
+    repeat.kind = saved.get("kind").and_then(Saved::text).and_then(RepeatKind::from_name).unwrap_or(RepeatKind::Line);
+    repeat.axis = small(saved, "axis").unwrap_or(0);
+    repeat.spacing = number("spacing").unwrap_or(repeat.spacing);
+    repeat.span = number("span").unwrap_or(repeat.span);
+    if let Some(centre) = saved.get("centre").and_then(|c| c.array::<3>()) {
+        repeat.centre = Vec3::from(centre);
+    }
+    repeat
 }
 
 /// What a file kept, or `None` when it holds nothing that reads as shapes at all.
@@ -92,6 +227,12 @@ pub fn from_saved(saved: &Saved) -> Option<Kept> {
     if let Some(offset) = saved.get("offset").and_then(|o| o.array::<3>()) {
         shapes.offset = Vec3::from(offset);
     }
+    if let Some(radial) = saved.get("radial") {
+        shapes.build.radial = Radial { count: small(radial, "count").unwrap_or(1), axis: small(radial, "axis").unwrap_or(1) };
+    }
+    shapes.fixed_edges = saved.get("fixed_edges").and_then(Saved::bool).unwrap_or(false);
+    shapes.build.shell = saved.get("shell").and_then(Saved::number).filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v as f32);
+    shapes.build.sculpts = sculpts_from_saved(saved.get("sculpts"), &mut shapes.build.pieces);
     let signature = saved.get("signature").and_then(signature_from_saved);
     let pending = saved.get("pending").and_then(Saved::bool).unwrap_or(false);
     Some(Kept { shapes: shapes.sanitized(), signature, pending })
@@ -106,7 +247,7 @@ fn signature_from_saved(saved: &Saved) -> Option<Signature> {
     })
 }
 
-fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)> {
+pub(crate) fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)> {
     let kind = Kind::from_name(saved.get("kind")?.text()?)?;
     let position = Vec3::from(saved.get("position")?.array::<3>()?);
     let mut piece = Piece::new(kind).at(position);
@@ -124,6 +265,19 @@ fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)> {
     piece.round = number("round").unwrap_or(piece.round);
     piece.hollow = number("hollow").unwrap_or(piece.hollow);
     piece.shown = saved.get("shown").and_then(Saved::bool).unwrap_or(true);
+    piece.sides = small(saved, "sides").unwrap_or(piece.sides);
+    piece.depth = number("depth").unwrap_or(piece.depth);
+    piece.width = number("width").unwrap_or(piece.width);
+    piece.fixed = saved.get("fixed").and_then(Saved::bool).unwrap_or(false);
+    if let Some(repeat) = saved.get("repeat") {
+        piece.repeat = repeat_from_saved(repeat);
+    }
+    if let Some(outline) = saved.get("outline").and_then(outline_from_saved) {
+        piece.outline = outline;
+    }
+    if kind == Kind::Sculpt {
+        piece.sculpt = word("sculpt").and_then(key_from_text).unwrap_or(0);
+    }
     Some((piece.sane(), word("name").map(str::to_owned)))
 }
 
@@ -139,6 +293,16 @@ pub(crate) mod tests {
         cutter.hollow = 0.2;
         cutter.shown = false;
         shapes.push(cutter, Some("Handle".to_owned()));
+        let mut nut = Piece::new(Kind::Prism).mode(Mode::Groove).with_fixed(true);
+        (nut.sides, nut.depth, nut.width) = (8, 0.07, 0.015);
+        nut.repeat = Repeat { count: 5, kind: RepeatKind::Circle, axis: 2, spacing: -0.3, span: 120.0, centre: Vec3::new(0.1, 0.2, 0.3) };
+        shapes.push(nut, None);
+        let mut lathe = Piece::new(Kind::Turned);
+        lathe.outline = Outline::from_corners(&[[0.0, -1.0], [0.5, -0.9], [0.7, 0.2], [0.0, 1.0]]);
+        shapes.push(lathe, None);
+        shapes.build.radial = Radial { count: 6, axis: 0 };
+        shapes.build.shell = 0.05;
+        shapes.fixed_edges = true;
         shapes.build.mirror = [true, false, true];
         shapes.detail = 333.0;
         shapes.offset = Vec3::new(0.0, -1.5, 0.25);
@@ -147,7 +311,7 @@ pub(crate) mod tests {
 
     /// The same shapes, with turns allowed the last bit a renormalising may change.
     pub(crate) fn assert_same(a: &Shapes, b: &Shapes) {
-        assert_eq!((&a.names, a.detail, a.offset, a.build.mirror), (&b.names, b.detail, b.offset, b.build.mirror));
+        assert_eq!((&a.names, a.detail, a.offset, a.build.mirror, a.build.radial, a.fixed_edges, a.build.shell), (&b.names, b.detail, b.offset, b.build.mirror, b.build.radial, b.fixed_edges, b.build.shell));
         assert_eq!(a.len(), b.len());
         for (p, q) in a.build.pieces.iter().zip(&b.build.pieces) {
             assert!(p.rotation.angle_between(q.rotation) < 1e-5, "{p:?} {q:?}");
@@ -177,10 +341,10 @@ pub(crate) mod tests {
             fields.iter_mut().find(|(n, _)| n == "signature").unwrap().1 = Saved::fields([("vertices", (-3).into())]);
         }
         let read = from_saved(&saved).unwrap();
-        assert_eq!(read.shapes.len(), 3, "the teapot and the NaN are skipped");
-        let ball = read.shapes.build.pieces[2];
+        assert_eq!(read.shapes.len(), 5, "the teapot and the NaN are skipped");
+        let ball = read.shapes.build.pieces[4];
         assert_eq!((ball.blend, ball.mode), (Piece::new(Kind::Ball).blend, Mode::Add));
-        assert_eq!(read.shapes.names[2], "Ball 1");
+        assert_eq!(read.shapes.names[4], "Ball 1");
         assert_eq!(read.shapes.detail, crate::shapes::MAX_DETAIL);
         assert_eq!(read.signature, None);
     }

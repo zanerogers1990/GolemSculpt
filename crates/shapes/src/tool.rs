@@ -64,8 +64,21 @@ pub struct ShapesTool {
     pub(crate) fields: Fields,
     /// What the panel says for a few seconds instead of the hint: the words, good news or not, until.
     pub(crate) note: Option<(String, bool, f64)>,
-    /// Where the armed shape would go, under the pointer: its centre in the build and its radius.
-    pub(crate) placing_at: Option<(Vec3, f32)>,
+    /// Where the armed shape would go, under the pointer: its centre in the build, its radius and its
+    /// turn there.
+    pub(crate) placing_at: Option<(Vec3, f32, glam::Quat)>,
+    /// A new shape placed on a surface stands up from it (its own Y along the surface's normal).
+    pub(crate) align: bool,
+    /// The saved part armed in the Parts card: the next press puts it there.
+    pub(crate) armed_part: Option<String>,
+    /// The saved parts, by name, as last read from their folder.
+    pub(crate) parts: Vec<String>,
+    /// What the Parts card's name box holds.
+    pub(crate) part_name: String,
+    /// The part whose Delete was pressed once: a second press deletes it.
+    pub(crate) deleting_part: Option<String>,
+    /// An object on its way to being a shape (Use a Sculpt).
+    pub(crate) readying: Option<crate::sculpts::Readying>,
     /// The hint the status line was last given, so it is told again only when it changes: it keeps
     /// up with the build whoever changed it, a hand or an agent.
     told: String,
@@ -124,6 +137,12 @@ impl ShapesTool {
             fields: Fields::default(),
             note: None,
             placing_at: None,
+            align: true,
+            armed_part: None,
+            parts: Vec::new(),
+            part_name: String::new(),
+            deleting_part: None,
+            readying: None,
             told: String::new(),
         }
     }
@@ -276,6 +295,9 @@ impl ShapesTool {
     pub(crate) fn close_session(&mut self, cx: &mut Ctx) {
         self.end_gesture(cx);
         self.armed = None;
+        self.armed_part = None;
+        // A sculpt still being made ready belongs to this build: it is dropped with it.
+        self.readying = None;
         if self.session.needs_bake() {
             self.bake_session(cx, false);
         }
@@ -387,9 +409,9 @@ impl ShapesTool {
             }
         }
         if !cx.clean_view {
-            self.look.draw_ghosts(draw, &self.session.shapes.build, self.session.selected, matrix);
-            if let (Some(kind), Some((centre, radius))) = (self.armed, self.placing_at) {
-                self.look.draw_placing(draw, kind, centre, radius, matrix);
+            self.look.draw_ghosts(draw, &self.session.shapes.build, &self.session.group(), matrix);
+            if let (Some(kind), Some((centre, radius, turn))) = (self.armed, self.placing_at) {
+                self.look.draw_placing(draw, kind, centre, radius, turn, matrix);
             }
         }
         if moving {
@@ -433,6 +455,7 @@ impl Tool for ShapesTool {
     }
 
     fn enter(&mut self, cx: &mut Ctx) {
+        self.refresh_parts(cx);
         self.pick_up(cx);
         self.refresh_space(cx);
         let hint = self.hint(cx);
@@ -464,12 +487,14 @@ impl Tool for ShapesTool {
             }
             Event::KeyDown(Key::Delete | Key::Backspace) => self.delete_selected(cx),
             Event::KeyDown(Key::C) => self.copy_selected(cx, None).is_some(),
+            Event::KeyDown(Key::S) if !cx.mods.ctrl => self.sit_selected(cx),
             Event::KeyDown(Key::Enter) => {
                 cx.finish();
                 true
             }
-            Event::KeyDown(Key::Escape) if self.armed.is_some() => {
+            Event::KeyDown(Key::Escape) if self.armed.is_some() || self.armed_part.is_some() => {
                 self.armed = None;
+                self.armed_part = None;
                 true
             }
             Event::Undo => self.step(cx, false),
@@ -490,6 +515,7 @@ impl Tool for ShapesTool {
         }
         self.follow_selection(cx);
         self.refresh_space(cx);
+        self.land_sculpt(cx);
         self.refresh_placing(cx);
         self.draw_session(cx, draw);
         self.refresh_gizmo();

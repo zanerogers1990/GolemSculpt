@@ -26,7 +26,13 @@ pub(crate) fn crowd(count: usize) -> Build {
         let size = Vec3::new(0.06 + next() * 0.2, 0.06 + next() * 0.2, 0.06 + next() * 0.2);
         let turn = Quat::from_euler(glam::EulerRot::XYZ, next() * 3.0, next() * 3.0, next() * 3.0);
         let mut piece = Piece::new(kind).at(at).sized(size).turned(turn).blend(next() * 0.6);
-        piece.mode = if n % 4 == 3 { Mode::Cut } else { Mode::Add };
+        piece.mode = match n {
+            _ if n % 4 == 3 => Mode::Cut,
+            _ if n % 9 == 2 => Mode::Raise,
+            _ if n % 9 == 6 => Mode::Inset,
+            _ if n % 13 == 8 => Mode::Groove,
+            _ => Mode::Add,
+        };
         if n % 7 == 5 {
             piece.join = Join::Chamfer;
         }

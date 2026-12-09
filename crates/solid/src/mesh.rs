@@ -293,7 +293,7 @@ mod tests {
         step.join = Join::Chamfer;
         step.blend = 0.2;
         let k = step.blend_length();
-        for mode in Mode::ALL {
+        for mode in [Mode::Add, Mode::Cut, Mode::Overlap] {
             let build = Build::new().with(base).with(step.mode(mode));
             let cell = build.cell_for(60.0);
             let surface = build.surface(cell).unwrap();
@@ -307,7 +307,7 @@ mod tests {
             let ends = match mode {
                 Mode::Add => [Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 + k, 0.0)],
                 Mode::Cut => [Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)],
-                Mode::Overlap => [Vec3::new(k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)],
+                _ => [Vec3::new(k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)],
             };
             let along = (ends[1] - ends[0]).normalize();
             let across = Vec3::new(along.y, -along.x, 0.0);

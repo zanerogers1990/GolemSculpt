@@ -30,17 +30,19 @@ pub struct Shapes {
     pub detail: f32,
     /// Where the build's origin is in the object's own space.
     pub offset: Vec3,
+    /// New shapes keep their edge sizes (blend and round) as lengths: see `Piece::fixed`.
+    pub fixed_edges: bool,
 }
 
 impl Default for Shapes {
     fn default() -> Shapes {
-        Shapes { build: Build::new(), names: Vec::new(), detail: DEFAULT_DETAIL, offset: Vec3::ZERO }
+        Shapes { build: Build::new(), names: Vec::new(), detail: DEFAULT_DETAIL, offset: Vec3::ZERO, fixed_edges: false }
     }
 }
 
 /// Whether a kind has edges a Round slider can soften. A ball, a capsule and a ring are round already.
 pub fn has_round(kind: Kind) -> bool {
-    matches!(kind, Kind::Box | Kind::Cylinder | Kind::Cone)
+    kind.has_round()
 }
 
 /// The size a new piece of `kind` has for a "radius" of 1: the kind's own proportions with its
@@ -132,6 +134,10 @@ impl Shapes {
             self.offset = Vec3::ZERO;
         }
         self.offset = self.offset.clamp(Vec3::splat(-MAX_REACH), Vec3::splat(MAX_REACH));
+        self.build.radial = self.build.radial.sane();
+        if !(self.build.shell.is_finite() && self.build.shell > 0.0) {
+            self.build.shell = 0.0;
+        }
         self
     }
 
@@ -152,16 +158,26 @@ pub fn clean_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect::<String>().trim().to_owned()
 }
 
-/// A new piece of `kind` as the tool makes one: always adding, joining as `like` does (the shape that
-/// was selected), or softly.
-pub fn new_piece(kind: Kind, like: Option<&Piece>) -> Piece {
+/// A new piece of `kind` as the tool makes one, with largest half size `radius`: always adding,
+/// joining as `like` does (the shape that was selected), or softly; its edge sizes kept as lengths
+/// when `fixed`. Its depth and groove width go with its size.
+pub fn new_piece(kind: Kind, like: Option<&Piece>, radius: f32, fixed: bool) -> Piece {
     let mut piece = Piece::new(kind);
     piece.mode = Mode::Add;
-    if let Some(like) = like {
-        piece.blend = like.blend;
-        piece.join = like.join;
-    } else {
-        piece.join = Join::Soft;
+    piece.half = unit_half(kind) * radius;
+    let scale = radius / Piece::new(kind).half.max_element();
+    piece.depth *= scale;
+    piece.width *= scale;
+    piece = piece.with_fixed(fixed);
+    match like {
+        // Lengths from a fixed piece, fractions from one that is not: either way the new one's
+        // values mean what they meant there.
+        Some(like) if like.fixed == fixed => {
+            piece.blend = like.blend;
+            piece.join = like.join;
+        }
+        Some(like) => piece.join = like.join,
+        None => piece.join = Join::Soft,
     }
     piece
 }

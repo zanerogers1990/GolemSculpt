@@ -223,6 +223,8 @@ impl Tools {
         env.unit = doc.tools.unit;
         env.tips = doc.opts.tooltips;
         env.clean_view = doc.opts.clean_view;
+        let snap = doc.opts.snap;
+        env.snap = kit::SnapSteps { on: snap.on, step: snap.step, angle: snap.angle, size: snap.size };
 
         let mut out = Outbox::default();
         let (result, rebuilt) = {
@@ -241,6 +243,9 @@ impl Tools {
 
         if let Some(unit) = out.unit {
             doc.tools.unit = unit;
+        }
+        if let Some(snap) = out.snap {
+            doc.opts.snap = crate::gizmo::Snap { on: snap.on, step: snap.step, angle: snap.angle, size: snap.size }.sanitized();
         }
         take_symmetry(&mut doc.scene, &out);
         if let Some(bounds) = out.frame.filter(|b| !b.is_empty()) {
@@ -767,6 +772,8 @@ impl Running {
             radial_axis: glam::Vec3::Y,
             symmetry_world: None,
             unit: tools.unit,
+            snap: kit::SnapSteps::default(),
+            library: self.files.library,
             tips: true,
             clean_view: false,
         }
