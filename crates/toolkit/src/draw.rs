@@ -175,19 +175,28 @@ pub struct Style {
     /// Shaded by face instead of smoothly: for sharp-edged shapes whose
     /// vertices are shared across the edges.
     pub flat: bool,
+    /// Drawn in the hide-the-panels view too. That view leaves a tool's
+    /// previews out as working aids; this is for the one that is the model
+    /// itself, standing in for an object it has hidden with `Draw::hide`.
+    pub in_picture: bool,
 }
 
 impl Style {
     pub fn solid(color: Color32) -> Style {
-        Style { look: Look::Solid, color, on_top: false, flat: false }
+        Style { look: Look::Solid, color, on_top: false, flat: false, in_picture: false }
     }
 
     pub fn shell(color: Color32) -> Style {
-        Style { look: Look::Shell, color, on_top: false, flat: false }
+        Style { look: Look::Shell, color, on_top: false, flat: false, in_picture: false }
     }
 
     pub fn unlit(color: Color32) -> Style {
-        Style { look: Look::Unlit, color, on_top: false, flat: false }
+        Style { look: Look::Unlit, color, on_top: false, flat: false, in_picture: false }
+    }
+
+    pub fn in_picture(mut self) -> Style {
+        self.in_picture = true;
+        self
     }
 
     pub fn on_top(mut self) -> Style {

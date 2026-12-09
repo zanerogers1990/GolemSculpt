@@ -1,0 +1,13 @@
+[package]
+name = "sculpt-shapes"
+version = "0.1.0"
+edition = "2024"
+description = "The Shape Builder tool: objects built from simple shapes that add, cut and blend, and stay editable."
+
+[dependencies]
+glam = { workspace = true }
+egui = { workspace = true }
+sculpt-geom = { path = "../geom" }
+sculpt-solid = { path = "../solid" }
+sculpt-toolkit = { path = "../toolkit" }
+sculpt-volume = { path = "../volume" }

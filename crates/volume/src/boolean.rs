@@ -375,6 +375,7 @@ pub fn boolean_with(
         mirror: settings.mirror,
         max_vertices: settings.max_triangles / 4 * 3,
         planar_cosine: crate::qef::PLANAR_COSINE,
+        damping: crate::qef::DAMPING,
     };
     let mut surface = extract::extract(&source, &grid, &options).map_err(|error| {
         if !error.contains("no solid volume") {

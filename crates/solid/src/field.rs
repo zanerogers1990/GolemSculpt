@@ -1,0 +1,949 @@
+//! The distance a build stands for: each shape's formula, the ways two distances combine, and the
+//! whole build ready to be asked about any point.
+//!
+//! Distances are negative inside. Every piece's distance changes no faster than the distance to
+//! its surface does (it is 1-Lipschitz), and its zero set is exactly the shape, stretched or not:
+//! the ball, the cylinder and the ring are exact distances whatever their three sizes, and the cone
+//! and the capsule, whose stretched sections are squeezed back to circles, are safe underestimates
+//! that never read less than the distance to the piece's own box. Joins keep that rate, except the
+//! chamfer, whose bevel can change faster where two surfaces meet almost tangent; [`Field`] works
+//! out how much faster the whole build can be, which is what lets meshing skip the space the
+//! surface cannot reach and ray marching step without passing through it.
+
+use std::f32::consts::FRAC_1_SQRT_2;
+
+use glam::{Mat3, Vec2, Vec3};
+use sculpt_geom::Aabb;
+
+use crate::model::{Build, Join, Kind, Mode, Piece};
+
+/// Stands in for "nothing here". Safe to negate.
+pub const FAR: f32 = 1e6;
+
+/// The distance from `p` (in the build's space) to one piece on its own, whatever its mode.
+pub fn piece_distance(piece: &Piece, p: Vec3) -> f32 {
+    Shape::new(piece).distance(p)
+}
+
+/// A piece ready to be asked its distance many times: turned into its own frame once, its lengths
+/// worked out once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    kind: Kind,
+    position: Vec3,
+    to_local: Mat3,
+    half: Vec3,
+    round: f32,
+    wall: Option<f32>,
+}
+
+impl Shape {
+    pub(crate) fn new(piece: &Piece) -> Shape {
+        Shape {
+            kind: piece.kind,
+            position: piece.position,
+            to_local: Mat3::from_quat(piece.rotation.inverse()),
+            half: piece.half,
+            round: piece.round_length(),
+            wall: piece.wall(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn distance(&self, p: Vec3) -> f32 {
+        let d = self.solid(self.to_local * (p - self.position));
+        match self.wall {
+            Some(wall) => d.max(-(d + wall)),
+            None => d,
+        }
+    }
+
+    /// The distance to the solid shape, in its own frame.
+    fn solid(&self, q: Vec3) -> f32 {
+        let h = self.half;
+        let r = h.x.min(h.z);
+        match self.kind {
+            Kind::Ball => ellipsoid(q, h),
+            Kind::Box => {
+                let e = q.abs() - (h - Vec3::splat(self.round));
+                e.max(Vec3::ZERO).length() + e.max_element().min(0.0) - self.round
+            }
+            Kind::Cylinder => {
+                let round = self.round.min(r).min(h.y);
+                let section = ellipse(Vec2::new(q.x, q.z), Vec2::new(h.x - round, h.z - round));
+                let e = Vec2::new(section, q.y.abs() - h.y + round);
+                e.max(Vec2::ZERO).length() + e.max_element().min(0.0) - round
+            }
+            Kind::Cone => {
+                let round = self.round.min(r * 0.5).min(h.y * 0.5);
+                let d = capped_cone(squeezed(q, h, r), h.y - round, r - round, 0.0) - round;
+                d.max(box_gap(q, h))
+            }
+            Kind::Capsule => {
+                let s = squeezed(q, h, r);
+                let reach = (h.y - r).max(0.0);
+                let d = (s - Vec3::new(0.0, s.y.clamp(-reach, reach), 0.0)).length() - r;
+                d.max(box_gap(q, Vec3::new(h.x, h.y.max(r), h.z)))
+            }
+            Kind::Ring => {
+                let tube = h.y.min(r * 0.5);
+                let centre_line = ellipse(Vec2::new(q.x, q.z), Vec2::new(h.x - tube, h.z - tube));
+                Vec2::new(centre_line, q.y).length() - tube
+            }
+        }
+    }
+}
+
+/// A point in a piece's frame with its stretched X-Z section squeezed back to a circle of the
+/// smaller radius `r`. Squeezing only ever shortens, so a distance taken afterwards underestimates
+/// and keeps its rate; the zero set is still exactly the stretched shape.
+#[inline]
+fn squeezed(q: Vec3, h: Vec3, r: f32) -> Vec3 {
+    Vec3::new(q.x * r / h.x, q.y, q.z * r / h.z)
+}
+
+/// The exact distance to the box of half sizes `reach`: a floor under a squeezed distance, which
+/// would otherwise read as near as the squeezing makes it, far out along the stretched axis. The
+/// shape is inside its box, so the box's distance is never above the shape's own.
+#[inline]
+fn box_gap(q: Vec3, reach: Vec3) -> f32 {
+    let e = q.abs() - reach;
+    e.max(Vec3::ZERO).length() + e.max_element().min(0.0)
+}
+
+/// The exact signed distance to the ellipse round the origin with semi-axes `axes`. A semi-axis of
+/// nothing makes it a line segment, which has no inside.
+fn ellipse(p: Vec2, axes: Vec2) -> f32 {
+    let (y, e) = if axes.x >= axes.y { (p.abs(), axes) } else { (Vec2::new(p.y.abs(), p.x.abs()), Vec2::new(axes.y, axes.x)) };
+    if e.x - e.y <= e.x * 1e-6 {
+        return y.length() - e.x;
+    }
+    if e.y <= e.x * 1e-6 {
+        return Vec2::new((y.x - e.x).max(0.0), y.y).length();
+    }
+    let [y0, y1, e0, e1] = [y.x, y.y, e.x, e.y].map(f64::from);
+    let gap = ellipse_gap(y0, y1, e0, e1) as f32;
+    if (y0 / e0).powi(2) + (y1 / e1).powi(2) < 1.0 { -gap } else { gap }
+}
+
+/// The exact signed distance to the ellipsoid round the origin with semi-axes `radii`.
+fn ellipsoid(p: Vec3, radii: Vec3) -> f32 {
+    let (a, b, c) = (radii.x, radii.y, radii.z);
+    // A sphere, and a spheroid (two sizes alike), are the usual eggs, and simpler.
+    if a == b && b == c {
+        return p.length() - a;
+    }
+    if a == b {
+        return ellipse(Vec2::new(Vec2::new(p.x, p.y).length(), p.z), Vec2::new(a, c));
+    }
+    if b == c {
+        return ellipse(Vec2::new(p.x, Vec2::new(p.y, p.z).length()), Vec2::new(a, b));
+    }
+    if a == c {
+        return ellipse(Vec2::new(p.y, Vec2::new(p.x, p.z).length()), Vec2::new(b, a));
+    }
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| radii[j].total_cmp(&radii[i]));
+    let e = order.map(|i| radii[i] as f64);
+    let y = order.map(|i| p[i].abs() as f64);
+    let gap = ellipsoid_gap(y, e) as f32;
+    if (0..3).map(|i| (y[i] / e[i]).powi(2)).sum::<f64>() < 1.0 { -gap } else { gap }
+}
+
+/// Unsigned distance from `(y0, y1)`, both at least zero, to the ellipse of semi-axes
+/// `e0 >= e1 > 0` (after Eberly, "Distance from a Point to an Ellipse, an Ellipsoid, or a
+/// Hyperellipsoid").
+fn ellipse_gap(y0: f64, y1: f64, e0: f64, e1: f64) -> f64 {
+    if y1 > 0.0 {
+        if y0 <= 0.0 {
+            return (y1 - e1).abs();
+        }
+        let (z0, z1) = (y0 / e0, y1 / e1);
+        let g = z0 * z0 + z1 * z1 - 1.0;
+        if g == 0.0 {
+            return 0.0;
+        }
+        let r0 = (e0 / e1) * (e0 / e1);
+        let hi = if g < 0.0 { 0.0 } else { (r0 * z0).hypot(z1) - 1.0 };
+        let s = nearest_root([r0, 1.0, 1.0], [z0, z1, 0.0], z1 - 1.0, hi);
+        return (r0 * y0 / (s + r0) - y0).hypot(y1 / (s + 1.0) - y1);
+    }
+    // On the major axis: inside the evolute the nearest point is off the axis.
+    let (numer, denom) = (e0 * y0, e0 * e0 - e1 * e1);
+    if numer < denom {
+        let x = numer / denom;
+        (e0 * x - y0).hypot(e1 * (1.0 - x * x).sqrt())
+    } else {
+        (y0 - e0).abs()
+    }
+}
+
+/// Unsigned distance from `y`, every part at least zero, to the ellipsoid of semi-axes
+/// `e0 >= e1 >= e2 > 0`, by the same reasoning as [`ellipse_gap`] a dimension up.
+fn ellipsoid_gap(y: [f64; 3], e: [f64; 3]) -> f64 {
+    let ([y0, y1, y2], [e0, e1, e2]) = (y, e);
+    if y2 > 0.0 {
+        if y1 <= 0.0 {
+            return if y0 > 0.0 { ellipse_gap(y0, y2, e0, e2) } else { (y2 - e2).abs() };
+        }
+        if y0 <= 0.0 {
+            return ellipse_gap(y1, y2, e1, e2);
+        }
+        let z = [y0 / e0, y1 / e1, y2 / e2];
+        let g = z.iter().map(|z| z * z).sum::<f64>() - 1.0;
+        if g == 0.0 {
+            return 0.0;
+        }
+        let r = [(e0 / e2) * (e0 / e2), (e1 / e2) * (e1 / e2), 1.0];
+        let hi = if g < 0.0 { 0.0 } else { (0..3).map(|i| (r[i] * z[i]).powi(2)).sum::<f64>().sqrt() - 1.0 };
+        let s = nearest_root(r, z, z[2] - 1.0, hi);
+        return (0..3).map(|i| (r[i] * y[i] / (s + r[i]) - y[i]).powi(2)).sum::<f64>().sqrt();
+    }
+    let (d0, d1) = (e0 * e0 - e2 * e2, e1 * e1 - e2 * e2);
+    let (n0, n1) = (e0 * y0, e1 * y1);
+    if n0 < d0 && n1 < d1 {
+        let (x0, x1) = (n0 / d0, n1 / d1);
+        let rest = 1.0 - x0 * x0 - x1 * x1;
+        if rest > 0.0 {
+            return ((e0 * x0 - y0).powi(2) + (e1 * x1 - y1).powi(2) + e2 * e2 * rest).sqrt();
+        }
+    }
+    ellipse_gap(y0, y1, e0, e1)
+}
+
+/// The root of `F(s) = sum (r_i z_i / (s + r_i))^2 - 1` between `lo`, where `F >= 0`, and `hi`,
+/// where `F <= 0`: the equation the nearest point on an ellipse or ellipsoid satisfies. `F` falls
+/// and is convex there. Newton's method, falling back to halving the bracket whenever a step would
+/// leave it or is not halving itself, as `rtsafe` does: Newton alone crawls away from the pole at
+/// `-1`, which is where a point near the shortest axis's plane starts it.
+fn nearest_root(r: [f64; 3], z: [f64; 3], mut lo: f64, mut hi: f64) -> f64 {
+    let f = |s: f64| {
+        let (mut value, mut slope) = (-1.0, 0.0);
+        for i in 0..3 {
+            let q = r[i] * z[i] / (s + r[i]);
+            value += q * q;
+            slope -= 2.0 * q * q / (s + r[i]);
+        }
+        (value, slope)
+    };
+    if hi <= lo {
+        return lo;
+    }
+    let mut s = 0.5 * (lo + hi);
+    let (mut step, mut last) = (hi - lo, hi - lo);
+    let (mut value, mut slope) = f(s);
+    for _ in 0..100 {
+        let leaves = ((s - lo) * slope - value) * ((s - hi) * slope - value) > 0.0;
+        let slow = (2.0 * value).abs() > (last * slope).abs();
+        last = step;
+        if leaves || slow {
+            step = 0.5 * (hi - lo);
+            s = lo + step;
+        } else {
+            step = value / slope;
+            s -= step;
+        }
+        if step.abs() <= 1e-14 * s.abs().max(1.0) {
+            break;
+        }
+        (value, slope) = f(s);
+        if value == 0.0 {
+            break;
+        }
+        if value > 0.0 {
+            lo = s;
+        } else {
+            hi = s;
+        }
+    }
+    s
+}
+
+/// Exact distance to a cone along Y from radius `r1` at `-h` to `r2` at `+h` (after Inigo Quilez).
+fn capped_cone(p: Vec3, h: f32, r1: f32, r2: f32) -> f32 {
+    let q = Vec2::new(Vec2::new(p.x, p.z).length(), p.y);
+    let k1 = Vec2::new(r2, h);
+    let k2 = Vec2::new(r2 - r1, 2.0 * h);
+    let ca = Vec2::new(q.x - q.x.min(if q.y < 0.0 { r1 } else { r2 }), q.y.abs() - h);
+    let cb = q - k1 + k2 * ((k1 - q).dot(k2) / k2.length_squared()).clamp(0.0, 1.0);
+    let sign = if cb.x < 0.0 && ca.y < 0.0 { -1.0 } else { 1.0 };
+    sign * ca.length_squared().min(cb.length_squared()).sqrt()
+}
+
+/// The lower of two distances, with a join of width `k` between them where they are close.
+pub fn union(a: f32, b: f32, k: f32, join: Join) -> f32 {
+    if k <= 0.0 {
+        return a.min(b);
+    }
+    match join {
+        Join::Soft => {
+            let h = (k - (a - b).abs()).max(0.0) / k;
+            a.min(b) - h * h * k * 0.25
+        }
+        Join::Chamfer => a.min(b).min((a - k + b) * FRAC_1_SQRT_2),
+    }
+}
+
+/// What is inside both, with the same join along the edge they make.
+pub fn overlap(a: f32, b: f32, k: f32, join: Join) -> f32 {
+    -union(-a, -b, k, join)
+}
+
+/// `a` with `b` taken out of it. The hole is the cutter's own size; the join eases its rim.
+pub fn cut(a: f32, b: f32, k: f32, join: Join) -> f32 {
+    overlap(a, -b, k, join)
+}
+
+/// One piece as the field works with it: put in range, with its lengths worked out.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    piece: Piece,
+    shape: Shape,
+    /// Which piece of the build it is, or is the mirror twin of.
+    source: usize,
+    blend: f32,
+    bounds: Aabb,
+}
+
+/// Whether a join of width `k` leaves `a` exactly as it is wherever `a <= a_high` and its other
+/// input `b >= b_low`. A soft join (or none) does once `b` is `k` above `a`; a chamfer's bevel
+/// `(a + b - k) / sqrt 2` also needs `b` to be `k` above zero.
+#[inline]
+fn leaves_alone(b_low: f32, a_high: f32, k: f32, join: Join) -> bool {
+    if k > 0.0 && join == Join::Chamfer { b_low >= a_high.max(0.0) + k } else { b_low >= a_high + k.max(0.0) }
+}
+
+/// What one piece does over a whole region of space.
+enum Effect {
+    /// Nothing at all: it can be left out.
+    None,
+    /// Decides the value alone: whatever came before can be left out.
+    Decides,
+    Some,
+}
+
+impl Part {
+    /// The piece acting on `d`, the distance of everything before it, given its own distance `s`.
+    #[inline]
+    fn act(&self, d: f32, s: f32) -> f32 {
+        match self.piece.mode {
+            Mode::Add if d >= FAR => s,
+            Mode::Add => union(d, s, self.blend, self.piece.join),
+            // Nothing to cut from or overlap with yet.
+            _ if d >= FAR => d,
+            Mode::Cut => cut(d, s, self.blend, self.piece.join),
+            Mode::Overlap => overlap(d, s, self.blend, self.piece.join),
+        }
+    }
+
+    /// What the piece does over a region where everything before it reads between `d.0` and
+    /// `d.1` and the piece's own distance between `s.0` and `s.1`.
+    ///
+    /// Every mode is a join of two values: adding joins `d` and `s`, cutting `-d` and `s`, and
+    /// overlapping `-d` and `-s`, the result turned back over for the last two. A join gives back
+    /// one input untouched once the other is far enough above it (see [`leaves_alone`]); given back
+    /// `d`, the piece changes nothing; given back its own, it decides alone.
+    fn effect(&self, d: (f32, f32), s: (f32, f32)) -> Effect {
+        let (k, join) = (self.blend, self.piece.join);
+        let alone = |b_low: f32, a_high: f32| leaves_alone(b_low, a_high, k, join);
+        let (none, decides) = match self.piece.mode {
+            Mode::Add => (alone(s.0, d.1), alone(d.0, s.1)),
+            Mode::Cut => (alone(s.0, -d.0), alone(-d.1, s.1)),
+            Mode::Overlap => (alone(-s.1, -d.0), alone(-d.1, -s.0)),
+        };
+        if none {
+            Effect::None
+        } else if decides {
+            Effect::Decides
+        } else {
+            Effect::Some
+        }
+    }
+
+    /// The range the result reads over, from the ranges of what came before and of the piece.
+    /// Every join rises with both inputs, so a cut rises with `d` and falls with `s`.
+    fn range(&self, d: (f32, f32), s: (f32, f32)) -> (f32, f32) {
+        match self.piece.mode {
+            Mode::Cut => (self.act(d.0, s.1), self.act(d.1, s.0)),
+            _ => (self.act(d.0, s.0), self.act(d.1, s.1)),
+        }
+    }
+
+    /// The value to start from in place of everything before a piece that decides alone: one the
+    /// piece's own join gives back its own distance from.
+    fn fresh_start(&self) -> f32 {
+        if self.piece.mode == Mode::Add { FAR } else { -FAR }
+    }
+}
+
+/// What a ray met.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pick {
+    /// The piece of the build whose surface is there: the cutter, inside a cut.
+    pub piece: usize,
+    pub position: Vec3,
+    /// Out of the solid.
+    pub normal: Vec3,
+    /// Along the ray from its origin.
+    pub distance: f32,
+}
+
+/// A build ready to be asked about any point.
+#[derive(Clone, Debug)]
+pub struct Field {
+    parts: Vec<Part>,
+    bounds: Aabb,
+    mirror: [bool; 3],
+    /// How much faster than the distance to the surface the field can change. 1 unless chamfers
+    /// make it more.
+    lipschitz: f32,
+}
+
+/// The pieces a region of space needs, as [`Field::prune`] leaves them.
+pub(crate) struct Pruned {
+    /// Indices of the parts, in build order.
+    pub ops: Vec<u32>,
+    /// The value to start from in place of whatever was dropped from the front.
+    pub start: f32,
+    /// The field at the region's centre.
+    pub centre: f32,
+}
+
+/// The box round a piece standing on its own.
+pub fn piece_bounds(piece: &Piece) -> Aabb {
+    let mut h = piece.half;
+    if piece.kind == Kind::Capsule {
+        h.y = h.y.max(h.x.min(h.z));
+    }
+    let axes = glam::Mat3::from_quat(piece.rotation);
+    let reach = axes.x_axis.abs() * h.x + axes.y_axis.abs() * h.y + axes.z_axis.abs() * h.z;
+    Aabb::new(piece.position - reach, piece.position + reach)
+}
+
+impl Field {
+    pub fn new(build: &Build) -> Field {
+        let mut parts = Vec::new();
+        for (source, piece) in build.pieces.iter().enumerate().filter(|(_, piece)| piece.shown) {
+            let piece = piece.sane();
+            // The piece, then its twin across every combination of the mirror planes, each doing
+            // what the piece does.
+            for mask in 0..8u8 {
+                let axes = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+                if (0..3).any(|axis| axes[axis] && !build.mirror[axis]) {
+                    continue;
+                }
+                let piece = piece.mirrored(axes);
+                let shape = Shape::new(&piece);
+                parts.push(Part { piece, shape, source, blend: piece.blend_length(), bounds: piece_bounds(&piece) });
+            }
+        }
+        // Only what adds can reach further out. A soft join bulges past both shapes by a quarter
+        // of its width at most, a chamfer by half.
+        let bulge = |part: &Part| if part.piece.join == Join::Chamfer { 0.55 } else { 0.3 } * part.blend;
+        let bounds = parts
+            .iter()
+            .filter(|part| part.piece.mode == Mode::Add)
+            .map(|part| part.bounds.expanded(bulge(part)))
+            .fold(Aabb::EMPTY, Aabb::union);
+        // Each chamfer turns the rate r of what came before into at most (r + 1) / sqrt 2 along its
+        // bevel; every other join keeps the larger of its two inputs' rates, and each piece's is 1.
+        let lipschitz = parts
+            .iter()
+            .filter(|part| part.blend > 0.0 && part.piece.join == Join::Chamfer)
+            .fold(1.0f32, |rate, _| rate.max((rate + 1.0) * FRAC_1_SQRT_2));
+        Field { parts, bounds, mirror: build.mirror, lipschitz }
+    }
+
+    /// A box that holds the whole solid. Empty when nothing adds.
+    pub fn bounds(&self) -> Aabb {
+        self.bounds
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bounds.is_empty()
+    }
+
+    /// The mirror planes of the build the field was made from.
+    pub fn mirror(&self) -> [bool; 3] {
+        self.mirror
+    }
+
+    /// How many times faster than the distance to its surface the field can change: 1, or up to
+    /// about 2.4 with chamfered joins. A step of the field's value divided by this never passes
+    /// through the surface.
+    pub fn lipschitz(&self) -> f32 {
+        self.lipschitz
+    }
+
+    /// The signed distance at `p`: each piece in turn acting on what came before it.
+    pub fn distance(&self, p: Vec3) -> f32 {
+        self.parts.iter().fold(FAR, |d, part| part.act(d, part.shape.distance(p)))
+    }
+
+    /// Every part, as a list for [`Field::prune`] and [`Field::evaluate`] to start from.
+    pub(crate) fn every_part(&self) -> Vec<u32> {
+        (0..self.parts.len() as u32).collect()
+    }
+
+    /// The field at `p` from only the parts `ops`, starting from `start`.
+    #[inline]
+    pub(crate) fn evaluate(&self, ops: &[u32], start: f32, p: Vec3) -> f32 {
+        let mut d = start;
+        for &i in ops {
+            let part = &self.parts[i as usize];
+            d = part.act(d, part.shape.distance(p));
+        }
+        d
+    }
+
+    /// The parts of `ops` (which start from `start`) that the field needs anywhere within `radius`
+    /// of `centre`. Those dropped change nothing anywhere there: either their join gives back what
+    /// came before untouched, or a later part's join gives back its own distance whatever came
+    /// before, and the list then starts afresh from that part.
+    ///
+    /// Each piece's distance changes no faster than distance, so over the ball it reads within
+    /// `radius` of its value at the centre; the range of everything before it is carried along
+    /// from those. Nothing depends on how near zero the field is, so what one region keeps it
+    /// keeps for any part of itself, and a crowd of pieces does not make the next region keep more.
+    pub(crate) fn prune(&self, ops: &[u32], start: f32, centre: Vec3, radius: f32) -> Pruned {
+        let own: Vec<f32> = ops.iter().map(|&i| self.parts[i as usize].shape.distance(centre)).collect();
+        let (mut kept, mut start, mut d) = (Vec::new(), start, (start, start));
+        for (at, &value) in own.iter().enumerate() {
+            let part = &self.parts[ops[at] as usize];
+            let s = (value - radius, value + radius);
+            match part.effect(d, s) {
+                Effect::None => continue,
+                Effect::Decides => {
+                    kept.clear();
+                    start = part.fresh_start();
+                    d = (start, start);
+                }
+                Effect::Some => {}
+            }
+            kept.push(at);
+            d = part.range(d, s);
+        }
+        let centre = kept.iter().fold(start, |d, &at| self.parts[ops[at] as usize].act(d, own[at]));
+        Pruned { ops: kept.iter().map(|&at| ops[at]).collect(), start, centre }
+    }
+
+    /// Which way is out at `p`, from the field's slope over a step of `h`.
+    pub fn normal(&self, p: Vec3, h: f32) -> Vec3 {
+        let d = |offset: Vec3| self.distance(p + offset);
+        Vec3::new(d(Vec3::X * h) - d(-Vec3::X * h), d(Vec3::Y * h) - d(-Vec3::Y * h), d(Vec3::Z * h) - d(-Vec3::Z * h)).normalize_or_zero()
+    }
+
+    /// The piece of the build whose own surface is nearest `p`.
+    pub fn nearest_piece(&self, p: Vec3) -> Option<usize> {
+        self.parts
+            .iter()
+            .map(|part| (part.source, part.shape.distance(p).abs()))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(source, _)| source)
+    }
+
+    /// Where a ray first meets the solid, and which piece's surface that is. `direction` need not
+    /// be a unit vector; the distance is in its lengths' units after normalising.
+    pub fn pick(&self, origin: Vec3, direction: Vec3) -> Option<Pick> {
+        let direction = direction.try_normalize()?;
+        let (enter, leave) = ray_box(&self.bounds, origin, direction)?;
+        let size = self.bounds.size().max_element();
+        let near = size * 1e-4;
+        let mut t = enter.max(0.0);
+        for _ in 0..512 {
+            if t > leave {
+                return None;
+            }
+            let p = origin + direction * t;
+            let d = self.distance(p);
+            if d < near {
+                return Some(Pick { piece: self.nearest_piece(p)?, position: p, normal: self.normal(p, size * 1e-3), distance: t });
+            }
+            t += d / self.lipschitz;
+        }
+        None
+    }
+}
+
+/// Where a ray first meets one piece standing on its own (a cutter shown as a ghost, say), as a
+/// distance along the unit `direction`.
+pub fn piece_raycast(piece: &Piece, origin: Vec3, direction: Vec3) -> Option<f32> {
+    let piece = piece.sane();
+    let shape = Shape::new(&piece);
+    let direction = direction.try_normalize()?;
+    let bounds = piece_bounds(&piece);
+    let (enter, leave) = ray_box(&bounds, origin, direction)?;
+    let near = bounds.size().max_element() * 1e-4;
+    let mut t = enter.max(0.0);
+    for _ in 0..256 {
+        if t > leave {
+            return None;
+        }
+        let d = shape.distance(origin + direction * t);
+        if d < near {
+            return Some(t);
+        }
+        t += d;
+    }
+    None
+}
+
+/// Where a ray enters and leaves a box, as distances along a unit direction; `None` if it misses
+/// or the box is wholly behind it.
+fn ray_box(bounds: &Aabb, origin: Vec3, direction: Vec3) -> Option<(f32, f32)> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let inverse = direction.recip();
+    let (a, b) = ((bounds.min - origin) * inverse, (bounds.max - origin) * inverse);
+    let (enter, leave) = (a.min(b).max_element(), a.max(b).min_element());
+    (leave >= enter.max(0.0)).then_some((enter, leave))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f32::consts::{PI, TAU};
+
+    use glam::Quat;
+
+    use super::*;
+
+    /// A small generator of the same numbers every run.
+    fn numbers(mut seed: u64) -> impl FnMut() -> f32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        }
+    }
+
+    fn piece(kind: Kind, half: Vec3) -> Piece {
+        let mut piece = Piece::new(kind).sized(half);
+        piece.round = 0.0;
+        piece
+    }
+
+    #[test]
+    fn every_kind_is_inside_at_its_centre_and_outside_beyond_its_box() {
+        for kind in Kind::ALL {
+            let piece = Piece::new(kind).sized(Vec3::new(0.6, 0.4, 0.5)).turned(Quat::from_rotation_z(0.5)).at(Vec3::new(1.0, 2.0, 3.0));
+            let inside = if kind == Kind::Ring { piece.position + piece.rotation * Vec3::new(0.3, 0.0, 0.0) } else { piece.position };
+            assert!(piece_distance(&piece, inside) < 0.0, "{kind:?} is solid in the middle");
+            let bounds = piece_bounds(&piece);
+            for corner in 0..8 {
+                let pick = |axis: usize| if corner >> axis & 1 == 0 { bounds.min[axis] - 0.05 } else { bounds.max[axis] + 0.05 };
+                assert!(piece_distance(&piece, Vec3::new(pick(0), pick(1), pick(2))) > 0.0, "{kind:?} stays in its box");
+            }
+        }
+    }
+
+    /// Points on the shape each kind is meant to be, stretched along every axis differently: where
+    /// it touches its box, then all over.
+    fn surface_points(kind: Kind, h: Vec3) -> Vec<Vec3> {
+        let r = h.x.min(h.z);
+        let tube = h.y.min(r * 0.5);
+        let mut points = match kind {
+            Kind::Ball | Kind::Box | Kind::Cylinder => vec![h * Vec3::X, -h * Vec3::Y, h * Vec3::Z],
+            Kind::Cone => vec![h * Vec3::Y, -h * Vec3::Y, Vec3::new(h.x, -h.y, 0.0), Vec3::new(0.0, -h.y, -h.z)],
+            Kind::Capsule => vec![h * Vec3::X, h * Vec3::Z, Vec3::new(0.0, h.y.max(r), 0.0)],
+            Kind::Ring => vec![h * Vec3::X, -h * Vec3::Z, Vec3::new(h.x - tube, tube, 0.0)],
+        };
+        for a in 0..24 {
+            let t = a as f32 / 24.0 * TAU;
+            for b in 1..12 {
+                let u = b as f32 / 12.0;
+                let (c, s) = (t.cos(), t.sin());
+                match kind {
+                    Kind::Ball => {
+                        let phi = u * PI;
+                        points.push(Vec3::new(h.x * c * phi.sin(), h.y * phi.cos(), h.z * s * phi.sin()));
+                    }
+                    Kind::Box => points.push(Vec3::new(h.x, h.y * (2.0 * u - 1.0), h.z * c * 0.9)),
+                    Kind::Cylinder => points.push(Vec3::new(h.x * c, h.y * (2.0 * u - 1.0), h.z * s)),
+                    // The section shrinks evenly from the base to the point.
+                    Kind::Cone => points.push(Vec3::new(h.x * c * (1.0 - u), h.y * (2.0 * u - 1.0), h.z * s * (1.0 - u))),
+                    Kind::Capsule => {
+                        let reach = (h.y - r).max(0.0);
+                        points.push(Vec3::new(h.x * c, reach * (2.0 * u - 1.0), h.z * s));
+                    }
+                    Kind::Ring => {
+                        // A tube of even thickness round an oval centre line: its outer half,
+                        // since inside a tight oval the tube overlaps itself.
+                        let (a0, a1) = (h.x - tube, h.z - tube);
+                        let centre = Vec3::new(a0 * c, 0.0, a1 * s);
+                        let out = Vec3::new(a1 * c, 0.0, a0 * s).normalize();
+                        let phi = (u - 0.5) * PI;
+                        points.push(centre + (out * phi.cos() + Vec3::Y * phi.sin()) * tube);
+                    }
+                }
+            }
+        }
+        points
+    }
+
+    #[test]
+    fn a_stretched_shape_is_exactly_the_stretched_shape() {
+        for h in [Vec3::new(0.9, 0.3, 0.5), Vec3::new(0.2, 0.7, 0.45), Vec3::new(0.5, 0.15, 1.3)] {
+            for kind in Kind::ALL {
+                let piece = piece(kind, h);
+                for p in surface_points(kind, h) {
+                    let d = piece_distance(&piece, p);
+                    assert!(d.abs() < 2e-5, "{kind:?} {h}: {p} reads {d}");
+                }
+            }
+        }
+    }
+
+    /// The distance from `p` to a fine sampling of the oval of semi-axes `a` and `b`.
+    fn oval_gap(p: Vec2, a: f32, b: f32) -> f32 {
+        (0..40000)
+            .map(|i| {
+                let t = i as f32 / 40000.0 * TAU;
+                p.distance(Vec2::new(a * t.cos(), b * t.sin()))
+            })
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn eggs_oval_cylinders_and_oval_rings_have_their_true_distances() {
+        let mut next = numbers(7);
+        // An egg of three sizes, and one of two: stepping back along the slope by the distance
+        // lands on the surface, where the slope is the surface's normal. That is what an exact
+        // distance is.
+        for h in [Vec3::new(0.9, 0.35, 0.55), Vec3::new(0.3, 0.8, 0.3)] {
+            let egg = piece(Kind::Ball, h);
+            let mut checked = 0;
+            for _ in 0..400 {
+                let p = Vec3::new(next() * 2.4 - 1.2, next() * 2.0 - 1.0, next() * 1.8 - 0.9);
+                let d = piece_distance(&egg, p);
+                let e = 1e-3;
+                let slope = Vec3::new(
+                    piece_distance(&egg, p + Vec3::X * e) - piece_distance(&egg, p - Vec3::X * e),
+                    piece_distance(&egg, p + Vec3::Y * e) - piece_distance(&egg, p - Vec3::Y * e),
+                    piece_distance(&egg, p + Vec3::Z * e) - piece_distance(&egg, p - Vec3::Z * e),
+                ) / (2.0 * e);
+                // Where the nearest point is not unique the slope is not 1; skip those.
+                if (slope.length() - 1.0).abs() > 1e-2 {
+                    continue;
+                }
+                checked += 1;
+                let foot = p - slope.normalize() * d;
+                assert!(((foot / h).length() - 1.0).abs() < 2e-3, "{h}: {p} steps back to {foot}");
+                assert!(slope.normalize().dot((foot / (h * h)).normalize()) > 0.999, "{h}: slope at {p}");
+            }
+            assert!(checked > 300);
+        }
+        // The oval cylinder's side and the oval ring by brute force on their oval sections.
+        let h = Vec3::new(0.9, 0.35, 0.55);
+        let cylinder = piece(Kind::Cylinder, h);
+        let tube = 0.2;
+        let ring = piece(Kind::Ring, Vec3::new(h.x, tube, h.z));
+        for _ in 0..60 {
+            let p = Vec3::new(next() * 2.4 - 1.2, next() * 0.4 - 0.2, next() * 1.8 - 0.9);
+            let side = oval_gap(Vec2::new(p.x, p.z), h.x, h.z);
+            let within = (p.x / h.x).powi(2) + (p.z / h.z).powi(2) < 1.0;
+            let want = if within { -side.min(h.y - p.y.abs()) } else { side };
+            assert!((piece_distance(&cylinder, p) - want).abs() < 1e-4, "cylinder at {p}");
+            let line = oval_gap(Vec2::new(p.x, p.z), h.x - tube, h.z - tube);
+            assert!((piece_distance(&ring, p) - (Vec2::new(line, p.y).length() - tube)).abs() < 1e-4, "ring at {p}");
+        }
+    }
+
+    #[test]
+    fn every_piece_changes_no_faster_than_distance() {
+        let mut next = numbers(99);
+        for kind in Kind::ALL {
+            for _ in 0..12 {
+                let mut piece = Piece::new(kind).sized(Vec3::new(0.05 + next(), 0.05 + next(), 0.05 + next()));
+                piece.round = next();
+                piece.hollow = if next() < 0.3 { next() } else { 0.0 };
+                piece = piece.turned(Quat::from_euler(glam::EulerRot::XYZ, next() * 3.0, next() * 3.0, next() * 3.0));
+                for _ in 0..400 {
+                    let a = Vec3::new(next(), next(), next()) * 3.0 - 1.5;
+                    let b = a + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * 0.2;
+                    let rate = (piece_distance(&piece, a) - piece_distance(&piece, b)).abs() / a.distance(b);
+                    assert!(rate <= 1.0 + 1e-3, "{kind:?} changes at {rate}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_build_changes_no_faster_than_its_own_rate() {
+        let build = crate::timing::crowd(40);
+        let field = Field::new(&build);
+        assert!(field.lipschitz() > 1.0 && field.lipschitz() < 1.0 + std::f32::consts::SQRT_2 + 1e-4);
+        let mut next = numbers(3);
+        let mut worst = 0.0f32;
+        for _ in 0..20000 {
+            let a = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+            let b = a + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * 0.05;
+            worst = worst.max((field.distance(a) - field.distance(b)).abs() / a.distance(b));
+        }
+        assert!(worst <= field.lipschitz() * 1.001, "changes at {worst}, said {}", field.lipschitz());
+    }
+
+    #[test]
+    fn rounding_and_hollow_walls_are_even() {
+        // A rounded box's corner is a ball of the rounding's size.
+        let mut rounded = piece(Kind::Box, Vec3::new(0.5, 0.3, 0.4));
+        rounded.round = 0.5;
+        let corner = Vec3::new(0.35, 0.15, 0.25);
+        let out = Vec3::ONE.normalize();
+        assert!(piece_distance(&rounded, corner + out * 0.15).abs() < 1e-5);
+        // A hollow egg's wall is the same thickness along every axis.
+        let mut egg = piece(Kind::Ball, Vec3::new(0.6, 0.5, 0.45));
+        egg.hollow = 0.2;
+        let wall = egg.wall().unwrap();
+        for axis in 0..3 {
+            let mut inner = Vec3::ZERO;
+            inner[axis] = egg.half[axis] - wall;
+            assert!(piece_distance(&egg, inner).abs() < 1e-4, "axis {axis}");
+            assert!(piece_distance(&egg, inner * 0.97) > 0.0);
+        }
+        // So is an oval cylinder's.
+        let mut tube = piece(Kind::Cylinder, Vec3::new(0.7, 0.5, 0.4));
+        tube.hollow = 0.25;
+        let wall = tube.wall().unwrap();
+        assert!(piece_distance(&tube, Vec3::new(0.7 - wall, 0.0, 0.0)).abs() < 1e-5);
+        assert!(piece_distance(&tube, Vec3::new(0.0, 0.0, 0.4 - wall)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_lowest_inputs_give_numbers() {
+        // Every size at its least, rounding and walls at both ends: never a value that is not a
+        // number, and still inside at the middle.
+        for kind in Kind::ALL {
+            for round in [0.0, 1.0] {
+                for hollow in [0.0, 1e-6, 1.0] {
+                    let mut piece = Piece::new(kind).sized(Vec3::splat(0.0));
+                    piece.round = round;
+                    piece.hollow = hollow;
+                    let piece = piece.sane();
+                    for p in [Vec3::ZERO, Vec3::splat(1e-5), Vec3::X] {
+                        assert!(piece_distance(&piece, p).is_finite(), "{kind:?} {round} {hollow} at {p}");
+                    }
+                }
+            }
+        }
+        assert!(ellipse(Vec2::new(0.3, 0.0), Vec2::new(1.0, 0.0)) == 0.0);
+        assert!((ellipse(Vec2::new(0.0, 0.2), Vec2::new(0.0, 0.0)) - 0.2).abs() < 1e-7);
+        assert!(ellipsoid(Vec3::ZERO, Vec3::new(0.3, 0.2, 0.1)).is_finite());
+        assert!((ellipsoid(Vec3::ZERO, Vec3::new(0.3, 0.2, 0.1)) + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_cut_takes_away_and_an_overlap_keeps_the_middle() {
+        let ball = Piece::new(Kind::Ball).blend(0.0);
+        let other = Piece::new(Kind::Ball).at(Vec3::new(0.5, 0.0, 0.0)).blend(0.0);
+        let cut = Field::new(&Build::new().with(ball).with(other.mode(Mode::Cut)));
+        assert!(cut.distance(Vec3::new(-0.3, 0.0, 0.0)) < 0.0);
+        assert!(cut.distance(Vec3::new(0.3, 0.0, 0.0)) > 0.0);
+        let overlap = Field::new(&Build::new().with(ball).with(other.mode(Mode::Overlap)));
+        assert!(overlap.distance(Vec3::new(0.25, 0.0, 0.0)) < 0.0);
+        assert!(overlap.distance(Vec3::new(-0.3, 0.0, 0.0)) > 0.0);
+        assert!(overlap.distance(Vec3::new(0.8, 0.0, 0.0)) > 0.0);
+    }
+
+    /// Two boxes meeting at a right angle, chamfered: the bevel is the plane whose legs along each
+    /// face are the join's width, for adding, cutting and overlapping alike.
+    #[test]
+    fn a_chamfer_is_a_flat_bevel_for_every_mode() {
+        let mut base = piece(Kind::Box, Vec3::splat(0.5));
+        base.blend = 0.0;
+        let mut other = piece(Kind::Box, Vec3::splat(0.5)).at(Vec3::new(0.5, 0.5, 0.0));
+        other.join = Join::Chamfer;
+        other.blend = 0.2;
+        let k = other.blend_length();
+        for mode in Mode::ALL {
+            let field = Field::new(&Build::new().with(base).with(other.mode(mode)));
+            // The second box's wall x = 0 meets the first's top y = 0.5 along z through (0, 0.5):
+            // a hollow corner when adding (the second stands on the first), the rim of the notch
+            // when cutting, and an edge of what both hold when overlapping. The bevel runs between
+            // the points `k` from the corner along each face.
+            let (a, b) = match mode {
+                Mode::Add => (Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 + k, 0.0)),
+                Mode::Cut => (Vec3::new(-k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)),
+                Mode::Overlap => (Vec3::new(k, 0.5, 0.0), Vec3::new(0.0, 0.5 - k, 0.0)),
+            };
+            for u in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                let p = a.lerp(b, u) + Vec3::Z * 0.1;
+                assert!(field.distance(p).abs() < 1e-5, "{mode:?}: the bevel at {p} reads {}", field.distance(p));
+            }
+        }
+    }
+
+    #[test]
+    fn a_soft_join_fills_the_crease_and_a_crisp_one_does_not() {
+        let crease = Vec3::new(0.5, 0.3, 0.0);
+        let two = |blend: f32| {
+            Field::new(&Build::new().with(Piece::new(Kind::Ball)).with(Piece::new(Kind::Ball).at(Vec3::X).blend(blend)))
+        };
+        assert!(two(0.0).distance(crease) > 0.0);
+        assert!(two(1.0).distance(crease) < 0.0);
+    }
+
+    #[test]
+    fn a_soft_cut_leaves_the_hole_the_cutters_size() {
+        let block = piece(Kind::Box, Vec3::splat(0.5));
+        let drill = piece(Kind::Cylinder, Vec3::new(0.2, 0.8, 0.2)).mode(Mode::Cut).blend(0.5);
+        let field = Field::new(&Build::new().with(block).with(drill));
+        // Deep in the hole, away from either rim, its wall is the cutter's own.
+        assert!(field.distance(Vec3::new(0.2, 0.0, 0.0)).abs() < 1e-5);
+        assert!(field.distance(Vec3::new(0.0, 0.0, 0.0)) > 0.0);
+    }
+
+    #[test]
+    fn a_hollow_ball_is_empty_in_the_middle() {
+        let mut ball = Piece::new(Kind::Ball);
+        ball.hollow = 0.2;
+        let field = Field::new(&Build::new().with(ball));
+        assert!(field.distance(Vec3::ZERO) > 0.0);
+        assert!(field.distance(Vec3::new(0.45, 0.0, 0.0)) < 0.0);
+    }
+
+    #[test]
+    fn a_mirrored_build_reads_the_same_on_both_sides() {
+        let piece = Piece::new(Kind::Cone).at(Vec3::new(0.7, 0.1, -0.2)).turned(Quat::from_rotation_z(0.6));
+        let field = Field::new(&Build { pieces: vec![piece], mirror: [true, false, false] });
+        for p in [Vec3::new(0.6, 0.2, -0.1), Vec3::new(1.1, 0.0, 0.3), Vec3::new(0.2, -0.3, 0.0)] {
+            assert!((field.distance(p) - field.distance(Vec3::new(-p.x, p.y, p.z))).abs() < 1e-5);
+        }
+        assert!(field.bounds().min.x < -0.7);
+    }
+
+    #[test]
+    fn pruning_changes_nothing() {
+        let field = Field::new(&crate::timing::crowd(60));
+        let all = field.every_part();
+        let mut next = numbers(11);
+        let mut dropped = 0;
+        for _ in 0..300 {
+            let centre = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+            let radius = 0.02 + next() * 0.2;
+            let pruned = field.prune(&all, FAR, centre, radius);
+            dropped += all.len() - pruned.ops.len();
+            let same = |a: f32, b: f32| (a - b).abs() <= 1e-5 * a.abs().max(1.0);
+            assert!(same(pruned.centre, field.distance(centre)));
+            for _ in 0..40 {
+                let p = centre + (Vec3::new(next(), next(), next()) * 2.0 - 1.0).clamp_length_max(1.0) * radius;
+                let (full, part) = (field.distance(p), field.evaluate(&pruned.ops, pruned.start, p));
+                assert!(same(full, part), "{full} vs {part}");
+            }
+        }
+        assert!(dropped > 300 * all.len() / 2, "pruning hardly drops anything: {dropped}");
+    }
+
+    #[test]
+    fn a_ray_finds_the_piece_it_lands_on() {
+        let build = Build::new().with(Piece::new(Kind::Ball)).with(Piece::new(Kind::Box).at(Vec3::new(2.0, 0.0, 0.0)).blend(0.0));
+        let field = Field::new(&build);
+        let pick = field.pick(Vec3::new(2.0, 0.0, 5.0), -Vec3::Z).unwrap();
+        assert_eq!(pick.piece, 1);
+        assert!((pick.position.z - 0.5).abs() < 0.01 && pick.normal.z > 0.9);
+        assert_eq!(field.pick(Vec3::new(0.0, 0.0, 5.0), -Vec3::Z).unwrap().piece, 0);
+        assert!(field.pick(Vec3::new(0.0, 5.0, 5.0), -Vec3::Z).is_none());
+        assert!((piece_raycast(&build.pieces[0], Vec3::new(0.0, 0.0, 5.0), -Vec3::Z).unwrap() - 4.5).abs() < 0.01);
+    }
+}

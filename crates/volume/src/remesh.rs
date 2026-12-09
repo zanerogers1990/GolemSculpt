@@ -230,6 +230,7 @@ pub fn remesh_with(positions: &[Vec3], indices: &[u32], settings: &RemeshSetting
         mirror: settings.mirror,
         max_vertices: settings.max_triangles / 4 * 3,
         planar_cosine: settings.planar_cosine,
+        damping: crate::qef::DAMPING,
     };
     let surface = extract::extract(&scan, &grid, &options).map_err(|error| {
         if scan.open_fraction() > 0.5 {

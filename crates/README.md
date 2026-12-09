@@ -17,6 +17,8 @@ else's build.
 | `toolkit` | `sculpt-toolkit` | What a tool sees of the app: the interface tool crates are written against. |
 | `measure` | `sculpt-measure` | The Measure tool: the first tool written against the toolkit. |
 | `tube` | `sculpt-tube` | The Tube tool: tubes drawn along curves and fused into the model. |
+| `solid` | `sculpt-solid` | Solids built from simple shapes that add, cut and blend. |
+| `shapes` | `sculpt-shapes` | The Shape Builder tool: an object built from simple shapes that add, cut and blend, and stays editable. |
 | `hands` | `sculpt-hands` | The Hand & Foot tool: hands and feet built from sliders and poses, accepted as a base to sculpt. |
 | `maskfit` | `sculpt-maskfit` | The Mask Fit tool: a mask to wear checked against the head it goes on (thin walls, an inside too close to the face) and its inside refitted to the head after sculpting. |
 | `keys` | `sculpt-keys` | The Keys tool: joints that register the pieces of a split model. |

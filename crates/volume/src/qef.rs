@@ -33,7 +33,13 @@ const CLAMP_MARGIN: f32 = 0.25;
 /// and near that step a change of 1e-5 in a normal moved the answer by half a
 /// cell. Damping is continuous, so neighbouring cells on one smooth surface
 /// agree, and the two halves of a symmetric model do too.
-const DAMPING: f32 = 0.03;
+///
+/// The price is that a vertex stops a little short of a crease only a few of
+/// its cell's crossings speak for: by about a tenth of the way on a 45 degree
+/// bevel seen by one crossing in six. That is nothing beside what a scanned
+/// mesh's own normals are out by; a source whose normals are exact can ask
+/// for less ([`solve_damped`]).
+pub const DAMPING: f32 = 0.03;
 
 /// How aligned the normals must be for the cell to count as locally flat:
 /// cos 5.7 degrees. Not delicate; a real crease is far beyond it. The
@@ -71,6 +77,11 @@ pub fn solve(points: &[Vec3], normals: &[Vec3]) -> (Vec3, u8) {
 /// cells can carry. An edge that turns more than that is still solved for as
 /// sharp, so a box stays a box.
 pub fn solve_with(points: &[Vec3], normals: &[Vec3], planar_cosine: f32) -> (Vec3, u8) {
+    solve_damped(points, normals, planar_cosine, DAMPING)
+}
+
+/// [`solve_with`] with `damping` in place of [`DAMPING`].
+pub fn solve_damped(points: &[Vec3], normals: &[Vec3], planar_cosine: f32, damping: f32) -> (Vec3, u8) {
     let count = points.len().min(normals.len());
     if count == 0 {
         return (Vec3::splat(0.5), 0);
@@ -90,7 +101,7 @@ pub fn solve_with(points: &[Vec3], normals: &[Vec3], planar_cosine: f32) -> (Vec
         let along: f32 = points.iter().map(|&p| axis.dot(p - mass)).sum();
         // The same damping the general path gives its dominant direction, so
         // the two agree where they meet.
-        return (clamp(mass + axis * (along * scale / (1.0 + DAMPING * DAMPING))), 1);
+        return (clamp(mass + axis * (along * scale / (1.0 + damping * damping))), 1);
     }
 
     // Normal equations about the mass point rather than the origin: same
@@ -115,7 +126,7 @@ pub fn solve_with(points: &[Vec3], normals: &[Vec3], planar_cosine: f32) -> (Vec
     let cut = largest * FEATURE_FRACTION;
     let rank = values.iter().filter(|v| v.abs() > cut).count() as u8;
 
-    let eps = largest * DAMPING;
+    let eps = largest * damping;
     let eps_sq = eps * eps;
     let mut offset = Vec3::ZERO;
     for (e, l) in vectors.into_iter().zip(values) {

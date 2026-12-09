@@ -87,11 +87,16 @@ pub struct ExtractOptions {
     /// [`qef::solve_with`]): the sharpest, [`qef::PLANAR_COSINE`], unless
     /// asked otherwise.
     pub planar_cosine: f32,
+    /// How strongly the solve holds a vertex back from a crease its cell's
+    /// crossings only weakly describe: [`qef::DAMPING`] unless asked
+    /// otherwise. A source with exact normals can ask for less, and gets its
+    /// shallow creases (a chamfer's edges) true to a finer fraction of a cell.
+    pub damping: f32,
 }
 
 impl Default for ExtractOptions {
     fn default() -> ExtractOptions {
-        ExtractOptions { mirror: [false; 3], max_vertices: 60_000_000, planar_cosine: qef::PLANAR_COSINE }
+        ExtractOptions { mirror: [false; 3], max_vertices: 60_000_000, planar_cosine: qef::PLANAR_COSINE, damping: qef::DAMPING }
     }
 }
 
@@ -360,14 +365,15 @@ fn corner(c: usize) -> Vec3 {
 }
 
 /// Solves one patch of a cell (or the whole cell when `patch` is `None`):
-/// position, normal and feature rank. `planar_cosine` is
-/// [`ExtractOptions::planar_cosine`].
+/// position, normal and feature rank. `planar_cosine` and `damping` are
+/// [`ExtractOptions`]' own.
 fn solve_patch(
     grid: &Grid,
     cell: Cell,
     hermite: &Hermite,
     patch: Option<(u32, usize)>,
     planar_cosine: f32,
+    damping: f32,
 ) -> (Vec3, Vec3, u8) {
     let mut points = [Vec3::ZERO; 12];
     let mut normals = [Vec3::ZERO; 12];
@@ -383,7 +389,7 @@ fn solve_patch(
         normals[count] = hermite.normal[e];
         count += 1;
     }
-    let (local, rank) = qef::solve_with(&points[..count], &normals[..count], planar_cosine);
+    let (local, rank) = qef::solve_damped(&points[..count], &normals[..count], planar_cosine, damping);
     let [i, j, k] = cell.at();
     let normal = normals[..count].iter().copied().sum::<Vec3>();
     let normal = normal.try_normalize().unwrap_or_else(|| way_out(cell.mask));
@@ -447,7 +453,7 @@ impl Lattice<'_> {
     }
 }
 
-fn solve_vertices<S: CellSource>(source: &S, lattice: &Lattice, planar_cosine: f32) -> Vertices {
+fn solve_vertices<S: CellSource>(source: &S, lattice: &Lattice, planar_cosine: f32, damping: f32) -> Vertices {
     let cells = &lattice.cells.cells;
     let (positions, normals, ranks, _) = parallel::build3(&lattice.vertex_ends(), |c, positions, normals, ranks| {
         let mut hermite = Hermite::default();
@@ -458,7 +464,7 @@ fn solve_vertices<S: CellSource>(source: &S, lattice: &Lattice, planar_cosine: f
             let patches = if simple { 0 } else { lattice.creases.patches_of(ci) };
             for p in 0..lattice.vertices_of(ci).len() {
                 let patch = (!simple).then_some((patches, p));
-                let (position, normal, rank) = solve_patch(lattice.grid, cell, &hermite, patch, planar_cosine);
+                let (position, normal, rank) = solve_patch(lattice.grid, cell, &hermite, patch, planar_cosine, damping);
                 positions.push(position);
                 normals.push(normal);
                 ranks.push(rank);
@@ -753,7 +759,7 @@ fn extract_as_is<S: CellSource>(source: &S, grid: &Grid, options: &ExtractOption
     let creases = resolve_creases(source, &cells);
     let base = vertex_bases(&cells, &creases);
     let lattice = Lattice { grid, cells: &cells, creases: &creases, base: &base };
-    let mut vertices = solve_vertices(source, &lattice, options.planar_cosine);
+    let mut vertices = solve_vertices(source, &lattice, options.planar_cosine, options.damping);
 
     let mut stats = Stats {
         cells: cells.cells.len(),

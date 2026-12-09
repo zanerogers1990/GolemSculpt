@@ -1,0 +1,11 @@
+[package]
+name = "sculpt-solid"
+version = "0.1.0"
+edition = "2024"
+description = "Solids built from simple shapes that add, cut and blend: the geometry under the Shape Builder tool."
+
+[dependencies]
+glam = { workspace = true }
+rayon = { workspace = true }
+sculpt-geom = { path = "../geom" }
+sculpt-volume = { path = "../volume" }

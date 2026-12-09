@@ -18,7 +18,7 @@ const PER_ROW: usize = 3;
 /// each under a heading that folds it away. A tool in none of them (one
 /// added later, say) goes under the last.
 const GROUPS: [(&str, &[&str]); 3] = [
-    ("Make", &["tube", "muscle", "strap", "lathe", "hands", "array", "extract"]),
+    ("Make", &["shapes", "tube", "muscle", "strap", "lathe", "hands", "array", "extract"]),
     ("Mask, Hide & Cut", &["mask", "hide", "trim", "split"]),
     ("Print & Measure", &["measure", "keys"]),
 ];
@@ -307,7 +307,7 @@ mod tests {
     /// buttons in the Sculpt panel at every interface size.
     #[test]
     fn every_tool_name_fits_its_button() {
-        let names = ["Tube", "Muscle", "Strap", "Array", "Lathe", "Hand & Foot", "Extract"];
+        let names = ["Shape Builder", "Tube", "Muscle", "Strap", "Array", "Lathe", "Hand & Foot", "Extract"];
         for zoom in [0.75, 1.0, 1.25, 1.5, 2.0] {
             let ctx = egui::Context::default();
             theme::install(&ctx);

@@ -1,0 +1,28 @@
+//! Solids built from simple shapes that add to, cut from and blend into each other: the geometry
+//! under the Shape Builder tool.
+//!
+//! A [`Build`] is an ordered list of [`Piece`]s. Each piece is one simple shape (a ball, a box, a
+//! cylinder...) standing somewhere, and says how it joins what the pieces before it have made: it
+//! adds to it, cuts out of it, or keeps only where the two overlap, with an edge between them that
+//! is crisp, softly filleted or chamfered. Nothing here is a mesh until one is asked for: the build
+//! is a signed distance (negative inside), so a piece can be moved, resized or taken out again at
+//! any time and the whole is simply worked out afresh.
+//!
+//!   - [`model`] is the plain data: what a piece is and what a build holds.
+//!   - [`field`] is the distance itself: each shape's formula, the ways two distances combine, and
+//!     the build ready to be asked about any point ([`Field`]), including what a ray hits.
+//!   - [`mesh`] turns a build into a closed triangle mesh at a chosen cell size.
+//!
+//! No app types and no I/O: plain data in, plain data out (see `crates/README.md`).
+
+mod creases;
+pub mod field;
+mod lattice;
+pub mod mesh;
+pub mod model;
+
+#[cfg(test)]
+mod timing;
+
+pub use field::{Field, Pick};
+pub use model::{Build, Join, Kind, Mode, Piece};

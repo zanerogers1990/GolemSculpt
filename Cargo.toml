@@ -33,6 +33,7 @@ sculpt-lathe = { path = "crates/lathe" }
 sculpt-measure = { path = "crates/measure" }
 sculpt-multires = { path = "crates/multires" }
 sculpt-region = { path = "crates/region" }
+sculpt-shapes = { path = "crates/shapes" }
 sculpt-symmetry = { path = "crates/symmetry" }
 sculpt-toolkit = { path = "crates/toolkit" }
 sculpt-tube = { path = "crates/tube" }
@@ -104,6 +105,8 @@ members = [
     "crates/hands",
     "crates/maskfit",
     "crates/uv",
+    "crates/solid",
+    "crates/shapes",
 ]
 
 [workspace.dependencies]

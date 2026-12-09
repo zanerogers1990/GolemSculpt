@@ -488,9 +488,17 @@ impl Running {
     pub(super) fn recording_before_draw(&mut self) {
         let clean = self.doc.opts.clean_view;
         self.renderer.overlays = !clean;
+        self.renderer.picture_previews = false;
         if clean {
             let view = self.view;
             self.show_skin_only(&view);
+            // A preview that stands in for an object (a Shape Builder build
+            // not yet made) is the model, not a working aid: it stays.
+            let kept: Vec<_> = self.doc.tools.draw.previews().iter().filter(|p| p.style.in_picture).cloned().collect();
+            if !kept.is_empty() {
+                self.renderer.previews.show(&self.gpu, &view, &kept);
+                self.renderer.picture_previews = true;
+            }
         }
     }
 
