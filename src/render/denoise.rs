@@ -92,6 +92,7 @@ impl Denoise {
                 storage(3, compute, false),
                 storage(4, compute, true),
                 storage(5, compute, false),
+                storage(6, compute, true),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -175,12 +176,15 @@ impl Denoise {
     }
 
     /// Denoises the picture whose sums (path.wgsl's `pt_sums`, `samples` of
-    /// them) are in `sums`, into `target`'s colour.
+    /// them, or as many as `areas` says an area stopped at) are in `sums`,
+    /// into `target`'s colour.
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         sums: &wgpu::Buffer,
+        areas: &wgpu::Buffer,
         size: (u32, u32),
         samples: u32,
         target: &wgpu::TextureView,
@@ -205,6 +209,7 @@ impl Denoise {
                     wgpu::BindGroupEntry { binding: 3, resource: buffers.colours.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 4, resource: src.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: dst.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: areas.as_entire_binding() },
                 ],
             })
         };

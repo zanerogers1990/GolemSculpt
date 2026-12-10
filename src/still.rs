@@ -174,6 +174,9 @@ pub struct Progress {
     pub saving: bool,
     /// Every sample is in and Intel's denoiser is at work on them.
     pub denoising: bool,
+    /// Stop When Clean, once it has looked: the share of the picture's
+    /// areas found clean so far, which take no more samples.
+    pub clean: Option<f32>,
 }
 
 /// What the card's buttons ask the app to do; it picks these up each frame.
@@ -433,7 +436,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                 if s.lighting() == Lighting::PathTraced {
                     tip(
                         theme::checkbox(ui, &mut s.stop_clean, "Stop When Clean", ACCENT()),
-                        "Stops as soon as the picture is clean enough, before the samples above if it gets there sooner: they become the most it takes. A simple scene finishes in a fraction of the time; a hard one (glass, fog, dark corners) still takes them all.",
+                        "Works through the picture area by area: each part stops taking samples as soon as it is clean enough, and the time goes to the parts that still need it. The samples above become the most any part takes. Simple parts finish in a fraction of the time; hard ones (glass, fog, dark corners) keep going.",
                     );
                     tip(
                         theme::checkbox(ui, &mut s.denoise, "Denoise", ACCENT()),
@@ -470,7 +473,10 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             let line = match (p.denoising, p.saving) {
                 (true, _) => "Denoising...".to_owned(),
                 (false, true) => "Saving the picture...".to_owned(),
-                _ => format!("Rendering {} / {}", p.samples, p.total),
+                _ => match p.clean {
+                    Some(clean) => format!("Rendering {} / {}, {:.0}% of the picture clean", p.samples, p.total, clean * 100.0),
+                    None => format!("Rendering {} / {}", p.samples, p.total),
+                },
             };
             theme::line(ui, &line, theme::HINT());
         } else if !still.status.is_empty() {

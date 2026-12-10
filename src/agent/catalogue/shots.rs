@@ -91,7 +91,7 @@ pub static COMMANDS: &[Command] = &[
             flag("path_traced", "Trace all the light, every bounce (slowest, most real; implies ray_traced). Default: the card's setting."),
             flag("denoise", "With path_traced: smooth away the grain left once the samples are in. Default: the card's setting (on)."),
             flag("intel_denoiser", "With denoise: use Intel's Open Image Denoise where its files are beside the app. Default: the card's setting (on)."),
-            flag("stop_when_clean", "With path_traced: stop each picture before samples once it is clean enough. Default: the card's setting (on)."),
+            flag("stop_when_clean", "With path_traced: each part of a picture takes samples only until it is clean enough (samples are then the most any part takes). Default: the card's setting (on)."),
             flag("wait", "Answer only when every picture is written (or after about 100 seconds, with how far it has got). Default: true. False answers as soon as the first has started."),
             flag("cancel", "Stop rendering the shots now. The pictures already written stay."),
         ],

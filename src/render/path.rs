@@ -41,6 +41,74 @@ const REACH: f32 = 1.0e6;
 /// What the camera sees through each pixel, before refinement folds it in.
 const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Stop When Clean works area by area: the side, in pixels, of the squares
+/// a picture is judged and stopped by (`PT_AREA` in path.wgsl, `DN_AREA` in
+/// denoise.wgsl). Sixteen: four of the pass's groups of pixels, which then
+/// all end at once, and enough pixels that a few lucky ones never stop an
+/// area early.
+pub const AREA: u32 = 16;
+
+/// How many areas a picture of `size` has, across and down.
+pub fn areas_in(size: (u32, u32)) -> (u32, u32) {
+    (size.0.div_ceil(AREA).max(1), size.1.div_ceil(AREA).max(1))
+}
+
+/// What `Path::noise` found of a picture part-way through its samples.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NoiseLeft {
+    /// Of the picture's pixels, the share still noisier than the limit.
+    pub noisy: f32,
+    /// How many of its areas still take samples, of how many.
+    pub open: u32,
+    pub areas: u32,
+}
+
+/// How many samples a picture's areas took (`Path::taken`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplesTaken {
+    pub least: u32,
+    pub most: u32,
+    pub average: f32,
+}
+
+/// `SamplesTaken` of a picture of `samples` samples from its areas' counts
+/// (`pt_areas`: 0 for an area that took them all).
+pub fn taken(areas: &[u32], samples: u32) -> SamplesTaken {
+    let of = |a: &u32| if *a == 0 { samples } else { (*a).min(samples) };
+    let (mut least, mut most, mut sum) = (samples, 0, 0u64);
+    for a in areas {
+        let n = of(a);
+        (least, most, sum) = (least.min(n), most.max(n), sum + n as u64);
+    }
+    if areas.is_empty() {
+        return SamplesTaken { least: samples, most: samples, average: samples as f32 };
+    }
+    SamplesTaken { least, most, average: sum as f32 / areas.len() as f32 }
+}
+
+/// Brings the sums of a picture of `size` (twelve floats a pixel) whose
+/// areas stopped at different counts (`areas`) to what they would be had
+/// every area taken `samples`: an area that stopped at fewer is scaled up,
+/// so its averages are the same and whoever reads the sums divides them all
+/// by one number.
+pub fn level(sums: &mut [f32], areas: &[u32], size: (u32, u32), samples: u32) {
+    let (across, _) = areas_in(size);
+    for (a, &had) in areas.iter().enumerate() {
+        if had == 0 || had == samples {
+            continue;
+        }
+        let scale = samples as f32 / had as f32;
+        let (ax, ay) = (a as u32 % across * AREA, a as u32 / across * AREA);
+        for y in ay..(ay + AREA).min(size.1) {
+            let row = (y as usize * size.0 as usize + ax as usize) * 12;
+            let end = (y as usize * size.0 as usize + (ax + AREA).min(size.0) as usize) * 12;
+            if let Some(pixels) = sums.get_mut(row..end) {
+                pixels.iter_mut().for_each(|v| *v *= scale);
+            }
+        }
+    }
+}
+
 /// The pass's shader: the surface shader's inputs and finishes, then
 /// path.wgsl, with the ray query extensions enabled ahead of them all.
 pub fn shader_source() -> String {
@@ -152,6 +220,9 @@ pub struct PathParams {
     /// z how far behind the eye the camera is parked (orthographic views),
     /// w 1 while it is on.
     pub lens: [f32; 4],
+    /// A burst: x how many samples the pass takes (1 as a rule), y and z
+    /// how far `unproject`'s view is moved, in pixels across and down.
+    pub burst: [f32; 4],
 }
 
 /// Whether glowing triangles are picked as lights (path.wgsl's
@@ -178,6 +249,10 @@ const MOST_GROUPS: u64 = 65535;
 /// `transparent` no backdrop, `denoise` the samples summed for the denoiser,
 /// `env` the HDRI's ambient strength while its own lights are picked (0
 /// while they are not) and the level of it their table is made from.
+/// `burst` is how many samples the pass takes, numbered from `sample` (1 as
+/// a rule), and `shift` how far `view_proj` was moved, in pixels: each
+/// sample of a burst moves the view its own way in place of that.
+#[allow(clippy::too_many_arguments)]
 pub fn params(
     view_proj: &[[f32; 4]; 4],
     sample: u32,
@@ -185,6 +260,8 @@ pub fn params(
     denoise: bool,
     lens: [f32; 4],
     env: [f32; 2],
+    burst: u32,
+    shift: [f32; 2],
 ) -> PathParams {
     // Inverted in double precision: with the near plane close the matrix is
     // far from even, and in single precision the rays it gives wander.
@@ -195,6 +272,7 @@ pub fn params(
         more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, env[0], env[1]],
         glow: [0; 4],
         lens,
+        burst: [burst.max(1) as f32, shift[0], shift[1], 0.0],
     }
 }
 
@@ -299,6 +377,9 @@ pub struct Variant {
     /// The palette the paint's code is made for (a hash of paint.rs's
     /// `ModuleKey`), 0 for a build with no paint.
     pub paint: u64,
+    /// Several samples to a pass (`PT_BURST`): its own build, since the
+    /// one-sample pass runs faster without the room for them.
+    pub burst: bool,
 }
 
 impl Variant {
@@ -308,6 +389,7 @@ impl Variant {
             glow: look.glow.v[2][0] > 0.5,
             fog: look.fog[3] > 0.5 && look.fog[0] > 0.0,
             paint: 0,
+            burst: false,
         }
     }
 }
@@ -343,13 +425,20 @@ pub struct Path {
     /// The samples summed for the denoiser (`pt_sums` in path.wgsl), at the
     /// picture's size, and the denoiser.
     sums: Option<(wgpu::Buffer, (u32, u32))>,
+    /// For each area of the picture (`AREA` pixels a side, row by row): 0
+    /// while it takes samples, else how many it had when `noise` found it
+    /// clean (`pt_areas` in path.wgsl). All 0 unless Stop When Clean is on.
+    areas: Option<(wgpu::Buffer, (u32, u32))>,
     denoise: super::denoise::Denoise,
     /// What measures how much noise is left (`noise`), made the first time.
     noise: Option<Noise>,
 }
 
-/// The pass that counts a picture's pixels still noisier than a limit
-/// (`NOISE`), its inputs, and where its two counts are read back from.
+/// Bytes of the noise pass's counts: four numbers.
+const COUNTS: u64 = 16;
+
+/// The pass that looks at a picture's noise area by area (`NOISE`), its
+/// inputs, and where its counts are read back from.
 struct Noise {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
@@ -375,6 +464,7 @@ impl Noise {
             entries: &[
                 storage(0, true),
                 storage(1, false),
+                storage(3, false),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -410,9 +500,9 @@ impl Noise {
         Noise {
             pipeline,
             layout,
-            params: buffer("path noise params", 16, U::UNIFORM | U::COPY_DST),
-            counts: buffer("path noise counts", 8, U::STORAGE | U::COPY_SRC | U::COPY_DST),
-            read: buffer("path noise read", 8, U::MAP_READ | U::COPY_DST),
+            params: buffer("path noise params", 32, U::UNIFORM | U::COPY_DST),
+            counts: buffer("path noise counts", COUNTS, U::STORAGE | U::COPY_SRC | U::COPY_DST),
+            read: buffer("path noise read", COUNTS, U::MAP_READ | U::COPY_DST),
         }
     }
 }
@@ -478,6 +568,7 @@ impl Path {
                 buffer_entry(11, storage),
                 buffer_entry(12, wgpu::BufferBindingType::Uniform),
                 buffer_entry(13, storage),
+                buffer_entry(15, storage),
                 wgpu::BindGroupLayoutEntry {
                     binding: 14,
                     visibility: compute,
@@ -598,6 +689,7 @@ impl Path {
             copy,
             copy_layout,
             sums: None,
+            areas: None,
             denoise: super::denoise::Denoise::new(device),
             noise: None,
         })
@@ -646,6 +738,7 @@ impl Path {
             ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 }),
             ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
             ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
+            ("PT_BURST", if variant.burst { 1.0 } else { 0.0 }),
         ];
         if variant.paint != 0 {
             // The Look's own finish under the paint, as the painted
@@ -933,6 +1026,20 @@ impl Path {
             self.sums = Some((buffer, size));
         }
         let sums = &self.sums.as_ref().unwrap().0;
+        if self.areas.as_ref().is_none_or(|(_, s)| *s != size) {
+            let (across, down) = areas_in(size);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("path areas"),
+                size: across as u64 * down as u64 * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.areas = Some((buffer, size));
+        } else if params.params[0] == 0.0 {
+            // A picture drawn afresh: every area takes samples again.
+            encoder.clear_buffer(&self.areas.as_ref().unwrap().0, 0, None);
+        }
+        let areas = &self.areas.as_ref().unwrap().0;
         let params = PathParams { glow, ..*params };
         gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let shared: Vec<wgpu::BindGroupEntry> = SHARED
@@ -991,6 +1098,7 @@ impl Path {
                     resource: pool.paint.as_ref().unwrap_or(&self.paint_token).as_entire_binding(),
                 },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(inputs.env_pick) },
+                wgpu::BindGroupEntry { binding: 15, resource: areas.as_entire_binding() },
             ],
         });
         if make_glow
@@ -1052,55 +1160,64 @@ impl Path {
         size: (u32, u32),
         samples: u32,
     ) {
-        if let Some((sums, at)) = &self.sums
+        if let (Some((sums, at)), Some((areas, of))) = (&self.sums, &self.areas)
             && *at == size
+            && *of == size
         {
-            self.denoise.run(gpu, encoder, sums, size, samples, target);
+            self.denoise.run(gpu, encoder, sums, areas, size, samples, target);
         }
     }
 
-    /// The sums of a picture of `size` (path.wgsl's `pt_sums`: twelve floats
-    /// a pixel), read back from the card, for Intel's denoiser (oidn.rs).
-    /// Waits for the card.
-    pub fn read_sums(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<f32>> {
+    /// The sums of a picture of `size` and `samples` samples (path.wgsl's
+    /// `pt_sums`: twelve floats a pixel), read back from the card, for
+    /// Intel's denoiser (oidn.rs). Where areas stopped early (Stop When
+    /// Clean), theirs are brought to `samples` (`level`), so each pixel's
+    /// averages are its sums over `samples`. Waits for the card.
+    pub fn read_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<Vec<f32>> {
         let (sums, at) = self.sums.as_ref()?;
         if *at != size || !Self::can_denoise(&gpu.device, size) {
             return None;
         }
-        let bytes = size.0 as u64 * size.1 as u64 * super::denoise::SUMS;
-        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("path sums read"),
-            size: bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(sums, 0, &staging, 0, bytes);
-        gpu.queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        let (send, mapped) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = send.send(r);
-        });
-        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
-        mapped.recv().ok()?.ok()?;
-        let data = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().ok()?).to_vec();
-        staging.unmap();
+        let mut data: Vec<f32> = read_back(gpu, sums, size.0 as u64 * size.1 as u64 * super::denoise::SUMS)?;
+        if let Some(areas) = self.read_areas(gpu, size)
+            && areas.iter().any(|a| *a != 0)
+        {
+            level(&mut data, &areas, size, samples);
+        }
         Some(data)
     }
 
-    /// How much of a picture of `size` and `samples` samples is still noisy:
-    /// of its pixels that show something, the share whose brightness the
-    /// samples so far leave less sure than `limit` (`NOISE`). Needs the
-    /// samples summed (`params`' denoise), as for the denoiser. Waits for
-    /// the card, which has only two numbers to give back.
-    pub fn noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32) -> Option<f32> {
+    /// Each area's count (`pt_areas`), read back from the card.
+    fn read_areas(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<u32>> {
+        let (areas, of) = self.areas.as_ref()?;
+        if *of != size {
+            return None;
+        }
+        read_back(gpu, areas, areas.size())
+    }
+
+    /// Each area's count for a picture of `size` (`pt_areas`: 0 for one
+    /// still taking samples, else how many it had when it was found clean),
+    /// row by row (`areas_in`). Waits for the card.
+    pub fn areas(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<u32>> {
+        self.read_areas(gpu, size)
+    }
+
+    /// Looks at how much noise is left in a picture of `size` after
+    /// `samples` samples, area by area (`NOISE`), and has each area that is
+    /// clean take no more: one where no more than `share` of the pixels are
+    /// still less sure of their brightness than `limit`. Gives back what is
+    /// left. Needs the samples summed (`params`' denoise), as for the
+    /// denoiser. Waits for the card, which has only a few numbers to give
+    /// back.
+    pub fn noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32, share: f32) -> Option<NoiseLeft> {
         let (sums, at) = self.sums.as_ref()?;
-        if *at != size || samples < 2 || !Self::can_denoise(&gpu.device, size) {
+        let (areas, of) = self.areas.as_ref()?;
+        if *at != size || *of != size || samples < 2 || !Self::can_denoise(&gpu.device, size) {
             return None;
         }
         let noise = self.noise.get_or_insert_with(|| Noise::new(&gpu.device));
-        let params: [u32; 4] = [size.0, size.1, samples, limit.to_bits()];
+        let params: [u32; 8] = [size.0, size.1, samples, limit.to_bits(), AREA, share.to_bits(), 0, 0];
         gpu.queue.write_buffer(&noise.params, 0, bytemuck::cast_slice(&params));
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("path noise"),
@@ -1109,17 +1226,19 @@ impl Path {
                 wgpu::BindGroupEntry { binding: 0, resource: sums.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: noise.counts.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: noise.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: areas.as_entire_binding() },
             ],
         });
+        let (across, down) = areas_in(size);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&noise.counts, 0, None);
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&noise.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(8), 1);
         }
-        encoder.copy_buffer_to_buffer(&noise.counts, 0, &noise.read, 0, 8);
+        encoder.copy_buffer_to_buffer(&noise.counts, 0, &noise.read, 0, COUNTS);
         gpu.queue.submit([encoder.finish()]);
         let slice = noise.read.slice(..);
         let (send, mapped) = std::sync::mpsc::channel();
@@ -1128,9 +1247,10 @@ impl Path {
         });
         gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
         mapped.recv().ok()?.ok()?;
-        let counts: [u32; 2] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().ok()?);
+        let counts: [u32; 4] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().ok()?);
         noise.read.unmap();
-        Some(counts[0] as f32 / counts[1].max(1) as f32)
+        let pixels = (size.0 as f32 * size.1 as f32).max(1.0);
+        Some(NoiseLeft { noisy: counts[0] as f32 / pixels, open: counts[1], areas: across * down })
     }
 
     /// Puts `light`, denoised by Intel's denoiser, into `target`'s colour.
@@ -1150,46 +1270,71 @@ impl Path {
         self.pool = None;
         self.out = None;
         self.sums = None;
+        self.areas = None;
         self.denoise.release();
     }
 }
 
-/// Counts a picture's noisy pixels from the sums the pass keeps
-/// (`pt_sum`): of each pixel that shows something (its first hits' distances
-/// add up to more than nothing), whether its brightness is still unsure by
-/// more than the limit. Unsure is the standard error of its mean (how far
-/// the samples' average may yet be from where they settle), against the
-/// square root of that average, as Cycles' noise threshold measures it: a
-/// grain in the dark shows as much as a larger one in the light.
+/// Looks at a picture's noise area by area, from the sums the pass keeps
+/// (`pt_sum`), one area to each of its workers. A pixel is noisy while its
+/// brightness is still unsure by more than the limit. Unsure is the standard
+/// error of its mean (how far the samples' average may yet be from where
+/// they settle), against the square root of that average, as Cycles' noise
+/// threshold measures it: a grain in the dark shows as much as a larger one
+/// in the light. An area with no more than its share of noisy pixels is
+/// clean: its count is set to the samples it has had, and the path pass
+/// traces it no more. Counted over the areas still open: their noisy pixels,
+/// and how many stay open.
 const NOISE: &str = r#"
 struct NoiseParams {
     size: vec2<u32>,
     samples: u32,
     limit: u32,
+    // x an area's side in pixels; y (a float's bits) the share of an area's
+    // pixels that may still be noisy when it is found clean.
+    area: vec4<u32>,
 };
 
 @group(0) @binding(0) var<storage, read> sums: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 2>;
+@group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 4>;
 @group(0) @binding(2) var<uniform> p: NoiseParams;
+@group(0) @binding(3) var<storage, read_write> areas: array<u32>;
 
 @compute @workgroup_size(8, 8)
 fn cs_noise(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x >= p.size.x || id.y >= p.size.y) {
+    let side = p.area.x;
+    let across = (p.size.x + side - 1u) / side;
+    let down = (p.size.y + side - 1u) / side;
+    if (id.x >= across || id.y >= down) {
         return;
     }
-    let i = (id.y * p.size.x + id.x) * 3u;
-    if (sums[i + 1u].w <= 0.0) {
+    let a = id.y * across + id.x;
+    if (areas[a] > 0u) {
         return;
     }
-    atomicAdd(&counts[1], 1u);
-    let light = sums[i];
+    let first = id.xy * side;
+    let last = min(first + vec2<u32>(side), p.size);
     let n = f32(p.samples);
-    let mean = dot(light.xyz, vec3<f32>(0.2126729, 0.7151522, 0.0721750)) / n;
-    let spread = max(light.w / n - mean * mean, 0.0);
-    let unsure = sqrt(spread / n) / sqrt(max(mean, 0.0) + 1e-3);
-    if (unsure > bitcast<f32>(p.limit)) {
-        atomicAdd(&counts[0], 1u);
+    let limit = bitcast<f32>(p.limit);
+    var noisy = 0u;
+    for (var y = first.y; y < last.y; y++) {
+        for (var x = first.x; x < last.x; x++) {
+            let light = sums[(y * p.size.x + x) * 3u];
+            let mean = dot(light.xyz, vec3<f32>(0.2126729, 0.7151522, 0.0721750)) / n;
+            let spread = max(light.w / n - mean * mean, 0.0);
+            let unsure = sqrt(spread / n) / sqrt(max(mean, 0.0) + 1e-3);
+            if (unsure > limit) {
+                noisy++;
+            }
+        }
     }
+    let pixels = (last.x - first.x) * (last.y - first.y);
+    if (f32(noisy) <= bitcast<f32>(p.area.y) * f32(pixels)) {
+        areas[a] = p.samples;
+        return;
+    }
+    atomicAdd(&counts[0], noisy);
+    atomicAdd(&counts[1], 1u);
 }
 "#;
 
@@ -1207,6 +1352,29 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return textureLoad(traced, vec2<i32>(pos.xy), 0);
 }
 "#;
+
+/// The first `bytes` of `buffer`, read back from the card. Waits for it.
+fn read_back<T: Pod>(gpu: &Gpu, buffer: &wgpu::Buffer, bytes: u64) -> Option<Vec<T>> {
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("path read"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+    gpu.queue.submit([encoder.finish()]);
+    let slice = staging.slice(..);
+    let (send, mapped) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = send.send(r);
+    });
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
+    mapped.recv().ok()?.ok()?;
+    let data = bytemuck::cast_slice::<u8, T>(&slice.get_mapped_range().ok()?).to_vec();
+    staging.unmap();
+    Some(data)
+}
 
 /// Checks the path tracing shader with naga as the card would, without the card.
 pub fn validate(source: &str) -> Result<naga::valid::ModuleInfo, String> {
@@ -1266,14 +1434,63 @@ mod tests {
     #[test]
     fn params_carry_the_sample_and_the_backdrop() {
         let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
-        let p = params(&identity, 7, true, true, [0.0; 4], [0.0; 2]);
+        let p = params(&identity, 7, true, true, [0.0; 4], [0.0; 2], 1, [0.0; 2]);
+        assert_eq!(p.burst, [1.0, 0.0, 0.0, 0.0]);
+        // A burst: so many samples from this one on, and the view's shift.
+        let b = params(&identity, 40, false, true, [0.0; 4], [0.0; 2], 8, [0.25, -0.5]);
+        assert_eq!((b.params[0], b.burst), (40.0, [8.0, 0.25, -0.5, 0.0]));
+        assert_eq!(params(&identity, 3, false, false, [0.0; 4], [0.0; 2], 0, [0.0; 2]).burst[0], 1.0);
         assert_eq!(p.more[1], 1.0);
         assert_eq!(p.params[0], 7.0);
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
-        assert_eq!(params(&identity, 0, false, false, [0.0; 4], [0.0; 2]).params[2], 0.0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 128);
+        assert_eq!(params(&identity, 0, false, false, [0.0; 4], [0.0; 2], 1, [0.0; 2]).params[2], 0.0);
+        assert_eq!(std::mem::size_of::<PathParams>(), 144);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 80);
+    }
+
+    #[test]
+    fn a_picture_is_cut_into_areas_the_shaders_agree_on() {
+        assert_eq!(areas_in((1920, 1009)), (120, 64));
+        assert_eq!(areas_in((16, 16)), (1, 1));
+        assert_eq!(areas_in((17, 1)), (2, 1));
+        // The path pass, the denoiser and the noise pass all number the
+        // areas alike: the same side, row by row.
+        let side = format!("u32 = {AREA}u;");
+        assert!(include_str!("path.wgsl").contains(&format!("const PT_AREA: {side}")));
+        assert!(include_str!("denoise.wgsl").contains(&format!("const DN_AREA: {side}")));
+    }
+
+    #[test]
+    fn an_open_area_counts_as_having_taken_every_sample() {
+        let t = taken(&[0, 32, 64, 0], 100);
+        assert_eq!((t.least, t.most), (32, 100));
+        assert!((t.average - 74.0).abs() < 1e-4);
+        // Nothing stopped early: every area took them all.
+        assert_eq!(taken(&[0, 0], 48), SamplesTaken { least: 48, most: 48, average: 48.0 });
+        assert_eq!(taken(&[], 48), SamplesTaken { least: 48, most: 48, average: 48.0 });
+    }
+
+    #[test]
+    fn levelling_scales_only_the_areas_that_stopped_early() {
+        // 20 by 18 pixels: two areas across and two down, the right and
+        // bottom ones cut short by the picture's edge.
+        let size = (20, 18);
+        assert_eq!(areas_in(size), (2, 2));
+        let mut sums = vec![1.0f32; 20 * 18 * 12];
+        level(&mut sums, &[0, 50, 100, 25], size, 100);
+        let at = |x: usize, y: usize| sums[(y * 20 + x) * 12];
+        assert_eq!(at(0, 0), 1.0, "still open: as it was");
+        assert_eq!(at(15, 15), 1.0);
+        assert_eq!(at(16, 0), 2.0, "stopped at half: doubled");
+        assert_eq!(at(19, 15), 2.0);
+        assert_eq!(at(0, 16), 1.0, "stopped at the last sample: as it was");
+        assert_eq!(at(16, 16), 4.0, "stopped at a quarter");
+        assert_eq!(at(19, 17), 4.0);
+        // Every one of a pixel's twelve numbers, and no pixel twice.
+        assert!(sums[(16 * 20 + 16) * 12..(16 * 20 + 17) * 12].iter().all(|v| *v == 4.0));
+        assert_eq!(sums.iter().filter(|v| **v == 2.0).count(), 4 * 16 * 12);
+        assert_eq!(sums.iter().filter(|v| **v == 4.0).count(), 4 * 2 * 12);
     }
 
     /// Whether the pass is made on this card: the shader compiles for it and
@@ -1304,6 +1521,13 @@ mod tests {
         }))
         .expect("device");
         let mut path = Path::new(&device).expect("the path tracing pass was refused");
+        // The pass that looks at the noise area by area is made the first
+        // time a picture is measured: here, so the card's word on it is known.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _noise = Noise::new(&device);
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            panic!("the noise pass was refused: {e}");
+        }
         // Every finish (resin is 6), with the glow and without, with fog
         // and without.
         // And with paint of every kind of material.
@@ -1314,11 +1538,20 @@ mod tests {
             for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
                 for paint in [0, 7] {
                     let started = std::time::Instant::now();
-                    let variant = Variant { finish, glow, fog, paint };
+                    let variant = Variant { finish, glow, fog, paint, burst: false };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
             }
+        }
+        // The builds that take several samples to a pass: each finish, and
+        // one with everything else on as well.
+        let plain = (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true };
+        for variant in plain.chain([full]) {
+            let started = std::time::Instant::now();
+            assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
+            println!("{variant:?}: made in {:.0?}", started.elapsed());
         }
     }
 }

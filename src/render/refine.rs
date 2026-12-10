@@ -210,19 +210,35 @@ impl Refine {
     /// result into `scene` for the post effects. On the first sample the
     /// picture already in `scene` starts the average. Each call must go to
     /// the graphics card in a submission of its own (the weight is shared).
-    pub fn fold(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, buffers: &mut Buffers, scene: &wgpu::TextureView) {
+    /// `samples` is how many samples what was drawn is the average of: one,
+    /// or a path-traced burst's count (path.wgsl), which weighs as that many.
+    pub fn fold(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &mut Buffers,
+        scene: &wgpu::TextureView,
+        samples: u32,
+    ) {
         if buffers.count == 0 {
             let front = buffers.front;
             Self::pass(encoder, &[&buffers.averages[front]], &self.pipe_seed, &buffers.seed[front]);
             buffers.count = 1;
         }
-        let weight = 1.0 / (buffers.count as f32 + 1.0);
+        let weight = fold_weight(buffers.count, samples);
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[weight, 0.0, 0.0, 0.0]));
         let (front, back) = (buffers.front, 1 - buffers.front);
         Self::pass(encoder, &[&buffers.averages[back], scene], &self.pipe_fold, &buffers.fold[front]);
         buffers.front = back;
-        buffers.count += 1;
+        buffers.count += samples.max(1);
     }
+}
+
+/// How much of the new average is what was just drawn: the average of
+/// `samples` samples, folded into one of `count`.
+fn fold_weight(count: u32, samples: u32) -> f32 {
+    let samples = samples.max(1) as f32;
+    samples / (count as f32 + samples)
 }
 
 #[cfg(test)]
@@ -248,6 +264,22 @@ mod tests {
         }
         let mean = points.iter().fold([0.0f32; 2], |m, p| [m[0] + p[0] / 64.0, m[1] + p[1] / 64.0]);
         assert!(mean[0].abs() < 0.03 && mean[1].abs() < 0.03, "{mean:?}");
+    }
+
+    #[test]
+    fn a_burst_weighs_as_the_samples_it_holds() {
+        // One sample into an average of three: a quarter of the new one.
+        assert_eq!(fold_weight(3, 1), 0.25);
+        assert_eq!(fold_weight(1, 1), 0.5);
+        // Eight at once into an average of 24 is the same as one by one.
+        assert_eq!(fold_weight(24, 8), 0.25);
+        let mut one_by_one = 10.0f32;
+        for count in 24..32 {
+            one_by_one += (2.0 - one_by_one) * fold_weight(count, 1);
+        }
+        let at_once = 10.0 + (2.0 - 10.0) * fold_weight(24, 8);
+        assert!((one_by_one - at_once).abs() < 1e-5, "{one_by_one} {at_once}");
+        assert_eq!(fold_weight(5, 0), fold_weight(5, 1));
     }
 
     #[test]

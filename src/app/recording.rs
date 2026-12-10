@@ -713,6 +713,18 @@ impl Running {
         // one is made ready, and never stands idle between them.
         let mut previous: Option<wgpu::SubmissionIndex> = None;
         while !done && drawn < draws.max(1) {
+            // Only the last sample of this call is finished into a picture
+            // (bloom, the tone curve, the copy into the target): the ones
+            // before it are only added in, which costs a good deal less.
+            // Which one is the last is judged from how long a sample has
+            // been taking; the renderer finishes the picture's own last
+            // sample whatever is asked here.
+            let each = match drawn {
+                0 => target.sample_took,
+                _ => started.elapsed() / drawn,
+            };
+            let last = drawn + 1 >= draws.max(1) || (budget != Duration::MAX && started.elapsed() + each >= budget);
+            self.renderer.accumulate_only = !last;
             // Each sample goes out as its own batch of work: the renderer's
             // settings are shared with the window's frame, and each batch
             // reads them as they were last written.
@@ -730,16 +742,25 @@ impl Running {
             let sent = self.gpu.queue.submit([encoder.finish()]);
             drawn += 1;
             done = !self.renderer.refining();
+            // Waited for (the one before this, so the card always has the
+            // next to start on), so the budget is the graphics card's time
+            // and not only the time to hand it the work.
+            let before = previous.replace(sent);
+            if last {
+                break;
+            }
             if !done && budget != Duration::MAX {
-                // Waited for, so the budget is the graphics card's time and
-                // not only the time to hand it the work.
-                if let Some(before) = previous.replace(sent) {
+                if let Some(before) = before {
                     let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(before), timeout: None });
                 }
-                if started.elapsed() >= budget {
-                    break;
-                }
             }
+        }
+        self.renderer.accumulate_only = false;
+        if budget != Duration::MAX && drawn > 0 {
+            // Near enough: the last sample is still with the graphics card
+            // (not waited for, so the card works on while the window's own
+            // frame is made ready).
+            target.sample_took = started.elapsed() / drawn;
         }
         let shown = self.renderer.samples_shown();
         self.renderer.swap_side(&mut target.side);
@@ -1011,7 +1032,7 @@ impl Running {
         // (app/still.rs), here and now: the next picture waits for this one.
         if run.traced && run.intel && shown >= crate::render::DENOISE_LEAST_SAMPLES {
             let size = run.target.size;
-            let Some(sums) = self.renderer.read_path_sums(&self.gpu, size) else { return };
+            let Some(sums) = self.renderer.read_path_sums(&self.gpu, size, shown.max(1)) else { return };
             match super::still::intel_denoise(&sums, size, shown.max(1) as f32) {
                 Ok((light, _)) => {
                     let look = &self.doc.opts.look;

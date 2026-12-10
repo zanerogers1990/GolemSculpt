@@ -200,6 +200,8 @@ pub struct Args {
     pub render_quick_denoise: bool,
     /// With `render_path`: stop once the picture is clean (`still.rs`).
     pub render_stop_clean: bool,
+    /// With `render_stop_clean`: where to write the picture's sample map.
+    pub render_sample_map: Option<PathBuf>,
     /// Import this picture as a matcap and shade with it, by the routine
     /// under Import Matcap (for visual checks; no file box is opened).
     pub demo_matcap: Option<PathBuf>,

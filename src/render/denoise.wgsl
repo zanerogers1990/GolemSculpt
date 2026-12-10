@@ -10,8 +10,9 @@
 // only the light falling on it is.
 
 struct Params {
-    // x, y the picture's size; z the samples summed; w how far apart the
-    // pixels this pass reads are (1, 2, 4, 8, 16).
+    // x, y the picture's size; z the samples summed (where an area has no
+    // count of its own, `areas`); w how far apart the pixels this pass
+    // reads are (1, 2, 4, 8, 16).
     size: vec4<u32>,
 };
 
@@ -26,6 +27,11 @@ struct Params {
 // variance), read by this pass and written for the next.
 @group(0) @binding(4) var<storage, read> src: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> dst: array<vec4<f32>>;
+// Stop When Clean, area by area (path.rs's `AREA`): for each square of
+// `DN_AREA` pixels a side, row by row, 0 where every sample was summed, else
+// how many were before the area was found clean and traced no more.
+@group(0) @binding(6) var<storage, read> areas: array<u32>;
+const DN_AREA: u32 = 16u;
 
 fn dn_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -39,6 +45,13 @@ fn dn_inside(p: vec2<i32>) -> bool {
     return p.x >= 0 && p.y >= 0 && p.x < i32(dn.size.x) && p.y < i32(dn.size.y);
 }
 
+// How many samples pixel `i`'s sums hold.
+fn dn_samples(i: u32) -> f32 {
+    let p = vec2<u32>(i % dn.size.x, i / dn.size.x);
+    let had = areas[(p.y / DN_AREA) * ((dn.size.x + DN_AREA - 1u) / DN_AREA) + p.x / DN_AREA];
+    return f32(max(select(dn.size.z, had, had > 0u), 1u));
+}
+
 // The average light, colour, normal and distance of a pixel from the sums.
 struct Summed {
     light: vec3<f32>,
@@ -50,7 +63,7 @@ struct Summed {
 
 fn dn_summed(i: u32) -> Summed {
     var out: Summed;
-    let n = f32(max(dn.size.z, 1u));
+    let n = dn_samples(i);
     let s = sums[i * 3u];
     let met = sums[i * 3u + 1u] / n;
     let normal = sums[i * 3u + 2u].xyz;
@@ -85,7 +98,7 @@ fn cs_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
             let o = vec2<i32>(select(0, select(-1, 1, k == 1), k < 2), select(0, select(-1, 1, k == 3), k >= 2));
             let q = p + o;
             if (dn_inside(q)) {
-                let d = sums[dn_index(q) * 3u + 1u].w / f32(max(dn.size.z, 1u));
+                let d = sums[dn_index(q) * 3u + 1u].w / dn_samples(dn_index(q));
                 if (d > 0.0) {
                     slope = max(slope, abs(d - me.depth));
                 }

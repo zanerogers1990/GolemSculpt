@@ -280,6 +280,37 @@ For an agent: `shots` (the list and the move), `save_shot`, `go_to_shot`, `renam
 
 Checked on Oni: three shots rendered path traced at 1080 x 1080 and 48 samples in 1.0 s; a 55-picture traced move with pauses in 2.2 s, the held frames identical and each leg easing in and out; shots and the move's settings come back from a saved file and count as unsaved work; every button of both cards pressed in a test window.
 
+### Stage 2o: Stop When Clean, area by area (2026-12-10)
+
+Stage 2i judged the whole picture at once, so every pixel took samples until the worst part was clean. Now the picture is cut into 16-pixel squares (`AREA` in path.rs) and each is judged on its own. From 64 samples, and then at every quarter more, `NOISE` runs once per area and marks it clean when no more than two of its 256 pixels are over the limit (0.07 with a denoiser to come, 0.02 without: `CLEAN_*` in app/still.rs). The mark is the sample count the area stopped at, kept in a buffer the tracer, the built-in denoiser and the read-back for Intel's all read (`pt_areas`, binding 15). A clean area's pixels leave `cs_path` at once with the average they already hold. The picture is finished when no area is left open (one more sample, so the built-in denoiser still runs) or at the sample count, which is now the most any area takes. The card's progress line says what share of the picture is clean, and the saved line reads "83 samples on average, 64 to 1024 by area".
+
+Two things came with it, because a pass over a mostly clean picture is nearly all overhead (setting a pass going costs 0.1 to 0.25 ms whatever it holds):
+
+- **Accumulate-only samples.** Of a frame's samples only the last is finished with bloom, the tone curve and the copy (`accumulate_only` in `draw_capture`, app/recording.rs); the completing sample is always finished.
+- **Bursts.** Several samples in one pass when one is quick: `PT_BURST` in path.wgsl, a build of its own (a looped body made one-sample passes up to 24% slower, so those keep the old build), with the body in `pt_take`. `Pace` in app/still.rs settles how many, 6 to 128, aiming at 8 ms a pass; with Stop When Clean it times the samples from one look at the noise to the next (a look waits for the card, so that time is the samples' own), otherwise frame by frame. A burst never runs past the next look. Each sample of a burst takes the sub-pixel shift its own number has (`pt_jitter`, the same Halton points as refine.rs's `jitter`: the two must agree), so a burst render is the same picture as a one-sample render: on Oni 0.2% of pixels differed, nearly all by one level, and the error against the reference was the same.
+
+Measured on Oni at 1920 x 1080 with 1024 samples asked for, against the build before, each the best of three; the error is RMSE in 8-bit levels against a 16384-sample render, and "worst" is the worst 16-pixel area.
+
+| View | Before | Now |
+|---|---|---|
+| Close metal, built-in denoiser | 0.39 s, 135 samples, error 1.52, worst 12.8 | 0.47 s, 100 on average, error 1.40, worst 6.9 |
+| Whole metal, built-in denoiser | 0.21 s, 115 samples, error 1.38, worst 20.7 | 0.28 s, 83 on average, error 1.10, worst 16.3 |
+| Whole clay, built-in denoiser | 0.17 s, 85 samples, error 1.48, worst 27.5 | 0.27 s, 84 on average, error 0.94, worst 12.8 |
+| Whole metal in fog, built-in denoiser | 3.97 s, 870 samples, error 1.51, worst 7.4 | 1.69 s, 341 on average, error 2.18, worst 7.3 |
+| Close metal, Intel's denoiser | 0.58 s, error 1.22 | 0.61 s, error 1.17 |
+| Whole metal in fog, Intel's denoiser | 4.09 s, error 1.13 | 1.83 s, error 1.42 |
+| Close metal, no denoiser | 2.94 s, all 1024, error 0.79 | 1.78 s, 374 on average, error 0.92 |
+| Whole metal, no denoiser | 1.52 s, all 1024, error 0.53 | 0.64 s, 162 on average, error 0.60 |
+| Whole clay, no denoiser | 1.54 s, all 1024, error 0.55 | 0.55 s, 140 on average, error 0.64 |
+| Whole metal in fog, no denoiser | 4.63 s, all 1024 | 4.69 s, all 1024 (no area gets clean) |
+| Plain 1024 samples, Stop When Clean off | 2.85, 1.43, 1.44, 4.55 s | 2.90, 1.37, 1.38, 4.62 s, the same pictures |
+
+So where the old test already stopped early (a studio view with a denoiser) the new one takes about a tenth of a second longer and is cleaner, most of all in its worst areas. Where the old one ran on (fog, and anything without a denoiser) it is 1.6 to 2.8 times quicker. Fog with a denoiser is the one case that comes out a little grainier than before: the old test took 870 samples everywhere, the new one stops the easy areas at 64 to 100, and the limit was set where the grain in the fog only shows when the picture is blown up (0.10 showed at full size; 0.05 took 2.8 s). A 3840 x 2160 fog picture with the built-in denoiser took 7.2 s. No seams show where areas that stopped at different counts meet, raw or denoised either way. A render that starts again partway (something in the scene changed) opens every area again and starts its looks over.
+
+For an agent: `stop_when_clean` on `render_picture` and `render_shots` as before; `sample_map` on `render_picture` also saves a grey picture of what each area took, as "<name> samples.png" (black few, white all); `look_info`'s `render_picture.progress` gives `samples`, `of` and `clean_share` while a render runs (it can be asked over a second connection); scripted, `--render-sample-map <path>`.
+
+Not done: an area is still judged by the fixed allowance for the denoiser and not by what the denoiser makes of it; Rendered View and the recordings take no areas or bursts (recordings do get the accumulate-only samples).
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.

@@ -203,6 +203,9 @@ pub struct Target {
     pub view: wgpu::TextureView,
     /// The renderer's working textures at this size.
     pub side: Side,
+    /// How long each sample of the picture drawn into it took the last time
+    /// some were drawn (app/recording.rs `draw_capture`): nothing at first.
+    pub sample_took: std::time::Duration,
 }
 
 impl Target {
@@ -218,7 +221,7 @@ impl Target {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        Target { size, texture, view, side: Side::new(gpu) }
+        Target { size, texture, view, side: Side::new(gpu), sample_took: std::time::Duration::ZERO }
     }
 }
 

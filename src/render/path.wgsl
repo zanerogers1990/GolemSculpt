@@ -44,6 +44,11 @@ struct PathParams {
     // eye, z how far behind the eye the camera is parked (orthographic
     // views), w 1 while it is on.
     lens: vec4<f32>,
+    // Several samples in one pass (a burst, `cs_path`): x how many (1: one,
+    // as ever), y and z the fraction of a pixel this pass's view is moved
+    // across and down (`unproject` holds it), so that each sample of a
+    // burst can move the view its own way instead.
+    burst: vec4<f32>,
 };
 
 // Where an object's mesh starts among the shared vertices and corners, where
@@ -77,8 +82,15 @@ struct ObjectRef {
 @group(1) @binding(6) var pt_out: texture_storage_2d<rgba16float, write>;
 // For the denoiser (denoise.wgsl), three to a pixel, summed over the
 // samples so far: the light (rgb) and its brightness squared; what the
-// camera's ray first met: its colour and its distance; its normal.
+// camera's ray first met: its colour and its distance; its normal, and how
+// much of the pixel is the model (`pt_out`'s a).
 @group(1) @binding(7) var<storage, read_write> pt_sums: array<vec4<f32>>;
+// Stop When Clean, area by area (path.rs's `Areas`): for each square of
+// `PT_AREA` pixels a side, row by row, 0 while it still takes samples, else
+// how many it had when it was found clean. A clean area is traced no more:
+// its pixels give their average again, which leaves the picture's as it is.
+@group(1) @binding(15) var<storage, read> pt_areas: array<u32>;
+const PT_AREA: u32 = 16u;
 // Every traced mesh's corner positions (three floats a vertex), as `pt_normals`.
 @group(1) @binding(8) var<storage, read> pt_positions: array<f32>;
 // The glowing triangles, to pick lights among: for each triangle of every
@@ -106,12 +118,12 @@ struct PtGuide {
 
 // Adds the sample's light and first hit to the pixel's sums (the first
 // sample starts them).
-fn pt_sum(pixel: vec2<u32>, width: u32, sample: u32, light: vec3<f32>, guide: PtGuide) {
+fn pt_sum(pixel: vec2<u32>, width: u32, sample: u32, light: vec3<f32>, alpha: f32, guide: PtGuide) {
     let i = (pixel.y * width + pixel.x) * 3u;
     let l = luminance(light);
     var light_sum = vec4<f32>(light, l * l);
     var met = vec4<f32>(guide.albedo, guide.depth);
-    var normal = vec4<f32>(guide.normal, 0.0);
+    var normal = vec4<f32>(guide.normal, alpha);
     if (sample > 0u) {
         light_sum += pt_sums[i];
         met += pt_sums[i + 1u];
@@ -134,6 +146,10 @@ override PT_GLOW: bool = false;
 override PT_GLOW_LIGHTS: bool = false;
 // Fog round the model (look.fog).
 override PT_FOG: bool = false;
+// Several samples to a pass (a burst, `cs_path`). A build of its own: a pass
+// that takes one sample then holds nothing for the others, and runs as fast
+// as it did before there were bursts.
+override PT_BURST: bool = false;
 // Paint on some object (`pt_painted`, made for the scene's palette by
 // path.rs); only in a build with the paint's code.
 override PT_PAINT: bool = false;
@@ -157,6 +173,27 @@ var<private> pt_dim: u32;
 // How many dimensions each bounce may use: more than any uses (3 lights,
 // a glowing triangle and a point on it, a lobe, a direction, an ending), so one bounce's never take another's.
 const PT_DIMS_PER_BOUNCE: u32 = 24u;
+
+// How far sample `sample` moves the view, in pixels across and down
+// (-0.5..0.5 each way): render/refine.rs's `jitter`, which the two must
+// agree on, so a burst's samples land where passes of one sample each
+// would have put them and the picture comes out the same either way.
+fn pt_jitter(sample: u32) -> vec2<f32> {
+    if (sample == 0u) {
+        return vec2<f32>(0.0);
+    }
+    // The Halton points of 2 and 3 (`halton`): for 2 the bits mirrored.
+    let across = f32(reverseBits(sample) >> 8u) / 16777216.0;
+    var down = 0.0;
+    var fraction = 1.0;
+    var index = sample;
+    while (index > 0u) {
+        fraction /= 3.0;
+        down += fraction * f32(index % 3u);
+        index /= 3u;
+    }
+    return vec2<f32>(across, down) - vec2<f32>(0.5);
+}
 
 // The least roughness (GGX alpha) of a highlight seen past a matte bounce.
 const PT_SOFTEN: f32 = 0.3;
@@ -834,7 +871,7 @@ fn pt_environment(dir: vec3<f32>, pdf: f32) -> vec3<f32> {
         return environment(dir, 0.0);
     }
     let size = vec2<f32>(textureDimensions(hdri_tex));
-    let samples = max(pt.params.x + 1.0, 1.0);
+    let samples = f32(pt_index) + 1.0;
     // The patch of sky this sample stands for, over one texel's (on average).
     let footprint = 1.0 / (samples * pdf);
     let texel = 4.0 * PT_PI / (size.x * size.y);
@@ -1651,7 +1688,38 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let pixel = id.xy;
-    pt_seed(pixel, u32(pt.params.x));
+    if (pt.more.y > 0.5) {
+        // An area found clean (`pt_areas`): the average of the samples it had.
+        let had = pt_areas[(pixel.y / PT_AREA) * ((size.x + PT_AREA - 1u) / PT_AREA) + pixel.x / PT_AREA];
+        if (had > 0u) {
+            let i = (pixel.y * size.x + pixel.x) * 3u;
+            textureStore(pt_out, pixel, vec4<f32>(pt_sums[i].rgb, pt_sums[i + 2u].w) / f32(had));
+            return;
+        }
+    }
+    // One sample of the pixel, or a burst of them in this one pass: where
+    // few areas still take samples, a pass costs more to set going than to
+    // trace, so each does the work of several. Their average goes out, and
+    // is folded into the picture as that many samples (refine.rs).
+    let first = u32(pt.params.x);
+    if (!PT_BURST) {
+        textureStore(pt_out, pixel, pt_take(pixel, size, first, false));
+        return;
+    }
+    let burst = u32(max(pt.burst.x, 1.0));
+    var total = vec4<f32>(0.0);
+    for (var k = 0u; k < burst; k++) {
+        total += pt_take(pixel, size, first + k, burst > 1u);
+    }
+    textureStore(pt_out, pixel, total / f32(burst));
+}
+
+// One sample of `pixel`, numbered `sample`: its light, and whether it met
+// anything (the picture's alpha); added to the pixel's sums while they are
+// kept. With `own_shift` the sample moves the view its own fraction of a
+// pixel (a burst's samples); otherwise the pass's shift is every pixel's.
+fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> vec4<f32> {
+    pt_seed(pixel, sample);
     let transparent = pt.params.z > 0.5;
     let reach = pt.params.w;
     let most = u32(pt.params.y);
@@ -1660,7 +1728,12 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // The pixel's line of sight (the view is moved a fraction of a pixel
     // each sample, which smooths the edges as the samples add up).
-    let ndc = vec2<f32>((f32(pixel.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) / f32(size.y) * 2.0);
+    var ndc = vec2<f32>((f32(pixel.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) / f32(size.y) * 2.0);
+    if (own_shift) {
+        // The pass's shift taken back out and the sample's own put in.
+        let moved = pt.burst.yz - pt_jitter(sample);
+        ndc += vec2<f32>(moved.x * 2.0 / f32(size.x), -moved.y * 2.0 / f32(size.y));
+    }
     let near = pt.unproject * vec4<f32>(ndc, 1.0, 1.0);
     var origin = near.xyz / near.w;
     // The direction without taking one point from another: two points on
@@ -2067,7 +2140,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     light = max(light, vec3<f32>(0.0));
     if (pt.more.y > 0.5) {
-        pt_sum(pixel, size.x, u32(pt.params.x), light, guide);
+        pt_sum(pixel, size.x, sample, light, alpha, guide);
     }
-    textureStore(pt_out, pixel, vec4<f32>(light, alpha));
+    return vec4<f32>(light, alpha);
 }

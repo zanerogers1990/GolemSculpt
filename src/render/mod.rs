@@ -30,6 +30,7 @@ pub mod paint;
 mod denoise;
 pub mod oidn;
 mod path;
+pub use path::{AREA, NoiseLeft, SamplesTaken, areas_in, taken as samples_taken};
 
 /// The fewest samples a path-traced render is denoised from.
 pub const DENOISE_LEAST_SAMPLES: u32 = denoise::LEAST_SAMPLES;
@@ -538,8 +539,17 @@ pub struct Renderer {
     pub measure_noise: bool,
     /// Set for a draw that only adds its sample to a picture being refined:
     /// nothing is finished or shown, the draw after it does that (Rendered
-    /// View's extra samples in a frame, app/still.rs).
+    /// View's extra samples in a frame, app/still.rs; a render's samples
+    /// between the ones it shows, app/recording.rs). The sample that
+    /// completes the picture is finished all the same.
     pub accumulate_only: bool,
+    /// How many samples each pass of a path-traced picture being refined
+    /// takes (a burst, path.wgsl): 1 as a rule. A render sets more while a
+    /// pass costs more to set going than to trace (app/still.rs). Never
+    /// past the samples asked for, nor past `burst_to` (a sample count, 0
+    /// for none): where the render next looks at the noise.
+    pub burst: u32,
+    pub burst_to: u32,
     /// Whether the last draw's picture was path traced.
     path_drew: bool,
     /// The ray pass, made the first time a render asks for it, and whether
@@ -910,6 +920,8 @@ impl Renderer {
             denoise: false,
             measure_noise: false,
             accumulate_only: false,
+            burst: 1,
+            burst_to: 0,
             path_drew: false,
             rays: None,
             rays_tried: false,
@@ -1071,12 +1083,12 @@ impl Renderer {
         }
     }
 
-    /// The path tracer's sums for the picture just drawn into `side` at
-    /// `size` (twelve floats a pixel: light and its brightness squared,
-    /// surface colour and distance, normal), for Intel's denoiser. Before
-    /// `release_rays`. Waits for the card.
-    pub fn read_path_sums(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<f32>> {
-        self.path.as_ref()?.read_sums(gpu, size)
+    /// The path tracer's sums for the picture of `samples` samples just
+    /// drawn into `side` at `size` (twelve floats a pixel: light and its
+    /// brightness squared, surface colour and distance, normal), for Intel's
+    /// denoiser. Before `release_rays`. Waits for the card.
+    pub fn read_path_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<Vec<f32>> {
+        self.path.as_ref()?.read_sums(gpu, size, samples)
     }
 
     /// Puts `light` (three floats a pixel), denoised by Intel's denoiser,
@@ -1118,10 +1130,18 @@ impl Renderer {
         self.path_drew
     }
 
-    /// How much of the path-traced picture of `size` and `samples` samples
-    /// is still noisy (path.rs's `noise`), when its samples were summed.
-    pub fn path_noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32) -> Option<f32> {
-        self.path.as_mut()?.noise(gpu, size, samples, limit)
+    /// Looks at the noise left in the path-traced picture of `size` and
+    /// `samples` samples, area by area, and has the clean areas take no more
+    /// (path.rs's `noise`), when its samples were summed.
+    pub fn path_noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32, share: f32) -> Option<NoiseLeft> {
+        self.path.as_mut()?.noise(gpu, size, samples, limit, share)
+    }
+
+    /// Each area's count for that picture (path.rs's `areas`: 0 for one
+    /// that took every sample), for `samples_taken`. Before `release_rays`.
+    /// Waits for the card.
+    pub fn path_areas(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<u32>> {
+        self.path.as_ref()?.areas(gpu, size)
     }
 
     /// How many samples the picture last drawn into the current target holds.
@@ -1374,10 +1394,22 @@ impl Renderer {
         // traced, in place of every pass below up to the post effects, depth
         // of field with it (through a lens) and the paint (a build of the
         // pass made for the palette, when any object shows paint).
-        let variant = path::Variant {
+        let mut variant = path::Variant {
             paint: if painted.contains(&true) { self.painted.path_key() } else { 0 },
+            burst: self.burst > 1,
             ..path::Variant::of(look)
         };
+        // Several samples to a pass need the pass's own build for it
+        // (`PT_BURST`); should the card refuse that one, the picture goes
+        // on a sample to a pass.
+        if variant.burst
+            && !(traced
+                && self.path_traced
+                && self.ensure_path(gpu)
+                && self.path.as_mut().unwrap().ready(&gpu.device, variant, || self.painted.path_part()))
+        {
+            variant.burst = false;
+        }
         let path = traced
             && self.path_traced
             && self.ensure_path(gpu)
@@ -1461,6 +1493,15 @@ impl Renderer {
         // Which sample this frame draws: 0 for a picture drawn afresh, then
         // each refining one with the camera moved a little.
         let sample = if refining { shown } else { 0 };
+        // How many samples this pass takes: more than one only of a
+        // path-traced picture already started.
+        let burst = match (path && refining && variant.burst, self.burst_to > sample) {
+            (false, _) => 1,
+            (true, true) => self.burst.min(self.burst_to - sample).min(wanted - sample).max(1),
+            (true, false) => self.burst.min(wanted - sample).max(1),
+        };
+        // Only added to the picture, not finished: never its last sample.
+        let quiet = self.accumulate_only && sample + burst < wanted;
         if refining && targets.refine.is_none() {
             targets.refine = Some(self.refine.buffers(gpu, size, &targets.scene, HDR_FORMAT));
         }
@@ -1770,7 +1811,9 @@ impl Renderer {
                 lens = dof::traced_lens(settings);
                 lens[2] = look.cam_params[1];
             }
-            let params = path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights);
+            let shift = refine::jitter(sample);
+            let params =
+                path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights, burst, shift);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, variant, paint);
@@ -1780,7 +1823,7 @@ impl Renderer {
         // pictures) are hidden by the model through the viewport pass's
         // depth, which a traced picture does not draw: the pass is drawn
         // for its depth alone, its picture thrown away.
-        let depth_only = path && !self.accumulate_only && self.overlaid(false);
+        let depth_only = path && !quiet && self.overlaid(false);
         if !path || depth_only {
             // With no backdrop, the picture starts as black marked as not
             // model, so the model's smoothed outline blends with nothing; the
@@ -1830,7 +1873,7 @@ impl Renderer {
         if sample > 0 {
             let targets = self.targets.as_mut().unwrap();
             if let Some(buffers) = &mut targets.refine {
-                self.refine.fold(gpu, encoder, buffers, &targets.scene);
+                self.refine.fold(gpu, encoder, buffers, &targets.scene, burst);
                 self.refine_pending = buffers.shown() < wanted;
                 // The last sample in: what noise is left smoothed away, in
                 // the average's place.
@@ -1838,13 +1881,13 @@ impl Renderer {
                     && !self.refine_pending
                     && let Some(tracer) = self.path.as_mut()
                 {
-                    tracer.denoise(gpu, encoder, &targets.scene, size, sample + 1);
+                    tracer.denoise(gpu, encoder, &targets.scene, size, sample + burst);
                 }
             }
         } else {
             self.refine_pending = wanted > 1;
         }
-        if self.accumulate_only {
+        if quiet {
             self.targets.as_mut().unwrap().drawn = Some(key);
             return;
         }

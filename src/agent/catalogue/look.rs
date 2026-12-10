@@ -197,7 +197,8 @@ pub static COMMANDS: &[Command] = &[
                 when the file is written, with its path. It uses the camera as it is, the look, and the viewport's \
                 shape unless shape, or width and height, give it another: the picture then shows the middle of \
                 the view that has that shape. A render takes seconds to minutes (more samples and ray tracing take longer); if the answer \
-                times out the render carries on and finishes, and the file appears in the Pictures folder.",
+                times out the render carries on and finishes, and the file appears in the Pictures folder \
+                (look_info's render_picture says how far it has got meanwhile).",
         settings: &[
             choice("shape", &["viewport", "16:9", "1:1", "9:16"], "The picture's shape: the viewport's own, or widescreen (1920 x 1080 at scale 1), square (1080 x 1080) or upright (1080 x 1920). Default: the card's setting (viewport)."),
             number("scale", "Times the viewport's size, or the shape's own, 1 to 4. Default: the card's setting (2)."),
@@ -209,7 +210,8 @@ pub static COMMANDS: &[Command] = &[
             flag("path_traced", "Trace all the light, every bounce, as Blender's Cycles does (slowest, most real; implies ray_traced). Off with ray_traced on gives the quicker ray traced picture. Default: the card's setting."),
             flag("denoise", "With path_traced: smooth away the grain left once the samples are in, keeping edges and detail sharp (a clean picture from far fewer samples). Default: the card's setting (on)."),
             flag("intel_denoiser", "With denoise: use Intel's Open Image Denoise (cleaner, glass included; a moment slower) where its files are beside the app, the built-in denoiser otherwise. Default: the card's setting (on)."),
-            flag("stop_when_clean", "With path_traced: stop before samples once the picture is clean enough (samples are then the most it takes); a simple scene finishes in a fraction of the time. Default: the card's setting (on)."),
+            flag("stop_when_clean", "With path_traced: work area by area, each part of the picture taking samples only until it is clean enough (samples are then the most any part takes), so the simple parts finish early and the time goes to the hard ones. The answer says how many samples the areas took. Default: the card's setting (on)."),
+            flag("sample_map", "With path_traced and stop_when_clean: also save a grey picture of how many samples each area took (black few, white all of them), beside the render as \"<name> samples.png\"; the answer gives its path. Shows where the hard parts of a picture are."),
             text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
         ],
     },

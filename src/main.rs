@@ -298,6 +298,8 @@ fn window_options(args: &[String]) -> app::Args {
             "--render-no-denoise" => opts.render_no_denoise = true,
             "--render-quick-denoise" => opts.render_quick_denoise = true,
             "--render-stop-clean" => opts.render_stop_clean = true,
+            // With it: a picture of how many samples each area took, e.g. "map.png".
+            "--render-sample-map" => opts.render_sample_map = it.next().map(PathBuf::from),
             // Shading settings for visual checks, e.g. "matcap=off,finish=metal:rust".
             "--look" => opts.look = it.next().cloned(),
             // Look at the whole scene from a yaw and pitch in degrees, e.g. "0,0" for the front.

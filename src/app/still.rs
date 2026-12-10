@@ -22,12 +22,27 @@ const FRAME_BUDGET: Duration = Duration::from_millis(40);
 const SCRIPT_LEAD_IN: u32 = 12;
 /// Stop When Clean: the fewest samples a picture is measured at, and how
 /// unsure a pixel's brightness may still be (path.rs's `NOISE`) with the
-/// denoiser to come and without it, and the share of pixels that may be
-/// unsurer than that.
-const CLEAN_FIRST: u32 = 32;
-const CLEAN_DENOISED: f32 = 0.1;
-const CLEAN_RAW: f32 = 0.03;
-const CLEAN_SHARE: f32 = 0.005;
+/// denoiser to come and without it, and the share of an area's pixels that
+/// may be unsurer than that when the area is found clean (two of the 256).
+const CLEAN_FIRST: u32 = 64;
+const CLEAN_DENOISED: f32 = 0.07;
+const CLEAN_RAW: f32 = 0.02;
+const CLEAN_SHARE: f32 = 0.008;
+/// A path-traced render's passes take several samples each (a burst,
+/// path.wgsl) when one sample is quick: setting a pass going costs the
+/// same whatever it holds, which is most of a quick pass's time (a small
+/// picture, or most areas already clean). As many as make a pass last about
+/// `PASS_AIM`, `MOST_BURST` at most, and no more than four times as many as
+/// in the stretch before, whose time is what it is judged from (`Pace`).
+/// Fewer than `LEAST_BURST` are not worth it: a pass built for bursts
+/// traces each sample a good fifth slower (render/path.rs's `Variant`),
+/// which only the many make up for. A stretch the graphics card was not
+/// waited for at the end of counts only if it held `STEADY_PASSES` passes:
+/// the last of them is still with the card, and its time is missing.
+const PASS_AIM: Duration = Duration::from_millis(8);
+const LEAST_BURST: u32 = 6;
+const MOST_BURST: u32 = 128;
+const STEADY_PASSES: u32 = 4;
 
 pub(super) struct StillRun {
     target: Target,
@@ -44,9 +59,21 @@ pub(super) struct StillRun {
     intel: bool,
     /// Stop When Clean, how many samples were asked for, and when the noise
     /// is next measured (`CLEAN_FIRST`); `samples` drops to where it stops.
+    /// It works area by area (path.rs's `AREA`): each look has the areas
+    /// that are clean take no more, and the picture is done when none is
+    /// left open. `clean` is the share found clean at the last look, `taken`
+    /// how many samples the areas took, once it is finished.
     stop_clean: bool,
     asked: u32,
     next_check: u32,
+    /// How many samples each pass takes now (`PASS_AIM`).
+    pace: Pace,
+    clean: Option<f32>,
+    taken: Option<crate::render::SamplesTaken>,
+    /// Where a picture of how many samples each area took goes
+    /// (`sample_map`), if one was asked for, and the areas' counts for it.
+    map: Option<PathBuf>,
+    areas: Option<Vec<u32>>,
     /// While Intel's denoiser works on a worker thread: its result goes here.
     denoising: Option<Arc<Mutex<Option<Denoised>>>>,
     /// What Intel's denoiser ran on, once it has; or why it could not.
@@ -79,6 +106,32 @@ impl StillRun {
             && self.shown >= crate::render::DENOISE_LEAST_SAMPLES
             && crate::render::oidn::present()
     }
+}
+
+/// How many samples a finished picture took, in words: `shown` of the
+/// `asked`, or with Stop When Clean what its areas took (`taken`).
+fn samples_said(taken: Option<crate::render::SamplesTaken>, shown: u32, asked: u32) -> String {
+    let before = if shown < asked { format!(", clean before {asked}") } else { String::new() };
+    match taken {
+        Some(t) if t.least < t.most => {
+            format!("{:.0} samples on average, {} to {} by area{before}", t.average, t.least, t.most)
+        }
+        _ => format!("{shown} samples{before}"),
+    }
+}
+
+/// A picture of how many samples each area of a finished picture of `size`
+/// took (`areas`: path.rs's counts, 0 for one that took all `shown`): black
+/// for none through white for all `asked`, by the square root, so the low
+/// counts tell apart.
+fn sample_map(areas: &[u32], size: (u32, u32), shown: u32, asked: u32) -> image::GrayImage {
+    let (across, _) = crate::render::areas_in(size);
+    let side = crate::render::AREA;
+    image::GrayImage::from_fn(size.0, size.1, |x, y| {
+        let had = areas.get(((y / side) * across + x / side) as usize).copied().unwrap_or(0);
+        let n = if had == 0 { shown } else { had.min(shown) };
+        image::Luma([((n as f32 / asked.max(1) as f32).sqrt().min(1.0) * 255.0).round() as u8])
+    })
 }
 
 /// Where rendered pictures go: the Sculpt folder in the user's Pictures.
@@ -124,6 +177,9 @@ impl Running {
                 s.intel = !self.args.render_quick_denoise;
                 s.stop_clean = self.args.render_stop_clean;
                 self.start_still(Some(path));
+                if let Some(map) = self.args.render_sample_map.clone() {
+                    let _ = self.still_sample_map(Some(map));
+                }
             }
         }
     }
@@ -153,7 +209,7 @@ impl Running {
         // middle of the view (the card's frame on the viewport).
         let (shot, fov_y) = (self.artist_shot(), crate::still::framed_fov(self.doc.camera.fov_y, window, size));
         let still = &mut self.doc.still;
-        still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false, denoising: false });
+        still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false, denoising: false, clean: None });
         still.status.clear();
         self.still = Some(StillRun {
             target: Target::new(&self.gpu, size),
@@ -169,6 +225,11 @@ impl Running {
             stop_clean: settings.stop_clean,
             asked: settings.samples.max(1),
             next_check: CLEAN_FIRST,
+            pace: Pace::new(),
+            clean: None,
+            taken: None,
+            map: None,
+            areas: None,
             denoising: None,
             intel_ran: None,
             path,
@@ -181,6 +242,21 @@ impl Running {
             reply: None,
         });
         self.redraw = true;
+    }
+
+    /// Has the render under way also write its sample map (`sample_map`):
+    /// at `at`, or beside the picture under its name with " samples" after
+    /// it. Only a Path Traced render with Stop When Clean has one.
+    pub(super) fn still_sample_map(&mut self, at: Option<PathBuf>) -> Result<(), String> {
+        let Some(run) = &mut self.still else { return Err("No render is under way.".into()) };
+        if !(run.path_traced && run.stop_clean) {
+            return Err("Only a Path Traced render with Stop When Clean has a sample map.".into());
+        }
+        run.map = Some(at.unwrap_or_else(|| {
+            let name = run.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            run.path.with_file_name(format!("{name} samples.png"))
+        }));
+        Ok(())
     }
 
     /// Has the render under way answer `reply` when it is finished.
@@ -223,7 +299,7 @@ impl Running {
             };
             run.denoising = None;
             self.doc.still.progress =
-                Some(Progress { samples: run.shown, total: run.samples, saving: true, denoising: false });
+                Some(Progress { samples: run.shown, total: run.samples, saving: true, denoising: false, clean: run.clean });
             run.intel_ran = Some(match outcome {
                 Ok((light, on)) => {
                     let look = &self.doc.opts.look;
@@ -263,15 +339,15 @@ impl Running {
                         (true, false, _) => ", ray traced".into(),
                         _ => String::new(),
                     };
-                    let samples = if run.shown < run.asked {
-                        format!("{} samples, clean before {}", run.shown, run.asked)
-                    } else {
-                        format!("{} samples", run.shown)
-                    };
+                    let samples = samples_said(run.taken, run.shown, run.asked);
                     still.status = format!("Saved {name} ({w} x {h}, {samples}{traced}) in {place}");
                     still.status_ok = true;
+                    let map = match (&run.map, run.taken) {
+                        (Some(at), Some(_)) => format!(" Its sample map is {}.", at.display()),
+                        _ => String::new(),
+                    };
                     if let Some(reply) = &run.reply {
-                        Reply::answer(reply, Ok(format!("{} The file is {}.", still.status, run.path.display())));
+                        Reply::answer(reply, Ok(format!("{} The file is {}.{map}", still.status, run.path.display())));
                     }
                     if self.args.render_picture.is_some() {
                         let seconds = run.started.elapsed().as_secs_f32();
@@ -298,41 +374,94 @@ impl Running {
         // the picture shows changing meanwhile (a stroke) starts its samples
         // again: it is done when it holds them all, or, should they keep
         // starting again, after four times as many draws.
-        let camera = self.camera_at(run.shot, run.fov_y);
-        self.renderer.ray_traced = run.traced;
-        self.renderer.path_traced = run.path_traced;
-        self.renderer.denoise = run.denoise;
-        self.renderer.measure_noise = run.path_traced && run.stop_clean;
-        self.held_time = Some(run.clock);
-        let (done, drawn, shown) =
-            self.draw_capture(&mut run.target, camera, run.samples, run.transparent, run.samples, FRAME_BUDGET);
-        self.held_time = None;
-        self.renderer.ray_traced = false;
-        self.renderer.path_traced = false;
-        self.renderer.denoise = false;
-        self.renderer.measure_noise = false;
-        run.drawn += drawn;
-        run.shown = shown.min(run.samples);
-        // Stop When Clean: the noise measured now and then, and once little
-        // is left, one sample more is the last (the built-in denoiser runs
-        // as the last sample goes in).
-        if run.path_traced && run.stop_clean && !done && run.shown >= run.next_check {
-            let limit = if run.denoise { CLEAN_DENOISED } else { CLEAN_RAW };
-            if let Some(noisy) = self.renderer.path_noise(&self.gpu, run.target.size, run.shown, limit) {
-                if noisy <= CLEAN_SHARE {
-                    run.samples = run.samples.min(run.shown + 1);
+        let measured = run.path_traced && run.stop_clean;
+        if measured {
+            // Stop When Clean times its samples from one look at the noise
+            // to the next, each of which waits for the graphics card; so
+            // does this, so the frame's first stretch is timed from a card
+            // with nothing of the window's own frame left to do.
+            let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+        }
+        let frame = Instant::now();
+        if run.path_traced {
+            run.pace.begin(frame, run.shown, measured);
+        }
+        let finished = loop {
+            let camera = self.camera_at(run.shot, run.fov_y);
+            self.renderer.ray_traced = run.traced;
+            self.renderer.path_traced = run.path_traced;
+            self.renderer.denoise = run.denoise;
+            self.renderer.measure_noise = measured;
+            // Up to where Stop When Clean next looks at the noise, and no
+            // burst past it; otherwise to the last sample.
+            let to = if measured { run.next_check.min(run.samples) } else { run.samples }.max(run.shown + 1);
+            self.renderer.burst = run.pace.burst;
+            self.renderer.burst_to = if measured { to } else { 0 };
+            let draws = (to - run.shown).div_ceil(run.pace.burst.clamp(1, MOST_BURST));
+            let budget = FRAME_BUDGET.saturating_sub(frame.elapsed());
+            let before = run.shown;
+            self.held_time = Some(run.clock);
+            let (done, drawn, shown) =
+                self.draw_capture(&mut run.target, camera, run.samples, run.transparent, draws, budget);
+            self.held_time = None;
+            self.renderer.ray_traced = false;
+            self.renderer.path_traced = false;
+            self.renderer.denoise = false;
+            self.renderer.measure_noise = false;
+            (self.renderer.burst, self.renderer.burst_to) = (1, 0);
+            run.drawn += drawn;
+            run.shown = shown.min(run.samples);
+            if run.shown < before {
+                // What the picture shows changed, and it started again:
+                // every area is open once more (render/path.rs), so the
+                // looks at the noise start over too.
+                run.pace = Pace::new();
+                if measured {
+                    (run.samples, run.next_check, run.clean) = (run.asked, CLEAN_FIRST, None);
                 }
             }
-            run.next_check = (run.shown + 16).max(run.shown * 5 / 4);
+            run.pace.drew(drawn);
+            // Stop When Clean: the noise looked at now and then, area by
+            // area. The areas found clean take no more samples, so each
+            // further one costs only what the open areas cost; once none is
+            // open, one sample more is the last (the built-in denoiser runs
+            // as the last goes in).
+            if measured && !done && run.shown >= run.next_check {
+                let limit = if run.denoise { CLEAN_DENOISED } else { CLEAN_RAW };
+                if let Some(left) = self.renderer.path_noise(&self.gpu, run.target.size, run.shown, limit, CLEAN_SHARE)
+                {
+                    run.clean = Some(1.0 - left.open as f32 / left.areas.max(1) as f32);
+                    if left.open == 0 {
+                        run.samples = run.samples.min(run.shown + 1);
+                    }
+                }
+                run.next_check = (run.shown + 16).max(run.shown * 5 / 4);
+                // The look waited for the graphics card, so the time since
+                // the stretch began is all its samples' own: how many go in
+                // a pass is judged again here, where areas have just stopped.
+                run.pace.looked(Instant::now(), run.shown);
+            }
+            let finished = done || run.drawn >= run.samples.saturating_mul(4);
+            if finished || drawn == 0 || frame.elapsed() >= FRAME_BUDGET {
+                break finished;
+            }
+        };
+        if measured {
+            run.pace.end(Instant::now(), run.shown);
         }
-        let finished = done || run.drawn >= run.samples.saturating_mul(4);
+        if finished && run.path_traced && run.stop_clean {
+            if let Some(areas) = self.renderer.path_areas(&self.gpu, run.target.size) {
+                run.taken = Some(crate::render::samples_taken(&areas, run.shown));
+                run.areas = Some(areas);
+            }
+        }
         let intel = finished && run.for_intel();
         self.doc.still.progress =
-            Some(Progress { samples: run.shown, total: run.samples, saving: finished, denoising: intel });
+            Some(Progress { samples: run.shown, total: run.asked, saving: finished, denoising: intel, clean: run.clean });
         if intel {
             // The samples' sums read back, and Intel's denoiser run on them
             // on a worker thread; the picture is saved once it is done.
-            if let Some(sums) = self.renderer.read_path_sums(&self.gpu, run.target.size) {
+            if let Some(sums) = self.renderer.read_path_sums(&self.gpu, run.target.size, run.shown) {
                 self.renderer.release_rays();
                 let (size, samples) = (run.target.size, run.shown.max(1) as f32);
                 let slot = Arc::new(Mutex::new(None));
@@ -360,6 +489,10 @@ impl Running {
         let picture = crate::render::read_texture_as(&self.gpu, &run.target.texture, run.transparent);
         let slot = Arc::new(Mutex::new(None));
         let (into, path, transparent) = (slot.clone(), run.path.clone(), run.transparent);
+        let map = match (run.map.clone(), run.areas.take()) {
+            (Some(at), Some(areas)) => Some((at, areas, run.target.size, run.shown, run.asked)),
+            _ => None,
+        };
         rayon::spawn(move || {
             // Opaque pictures without the unused channel: a quarter less to write.
             let written = if transparent {
@@ -367,12 +500,105 @@ impl Running {
             } else {
                 image::DynamicImage::ImageRgba8(picture).into_rgb8().save(&path)
             };
-            let outcome = written.map_err(|e| format!("Could not write {}: {e}", path.display()));
+            let mut outcome = written.map_err(|e| format!("Could not write {}: {e}", path.display()));
+            if let (Ok(()), Some((at, areas, size, shown, asked))) = (&outcome, map) {
+                outcome = sample_map(&areas, size, shown, asked)
+                    .save(&at)
+                    .map_err(|e| format!("Could not write {}: {e}", at.display()));
+            }
             if let Ok(mut slot) = into.lock() {
                 *slot = Some(outcome);
             }
         });
         run.saved = Some(slot);
+    }
+}
+
+/// How a path-traced render settles how many samples its passes take
+/// (`PASS_AIM`): it times stretches of samples and judges from each how
+/// many the next passes hold.
+///
+/// With Stop When Clean a stretch runs from one look at the noise to the
+/// next: a look waits for the graphics card, so the time between two is the
+/// samples' own, and a look is where areas stop and a pass gets cheaper. A
+/// frame's first stretch begins once the card has been waited for; its last
+/// is cut off unwaited when the frame's time is up, and what it timed goes
+/// with the next frame's first (`STEADY_PASSES`).
+///
+/// Without looks a stretch is a whole frame, the window's own drawing
+/// included: that counts a sample as slower than it is, which only keeps
+/// the bursts a little smaller than they could be.
+struct Pace {
+    /// Samples each pass takes now.
+    burst: u32,
+    /// When the stretch being timed began, and the samples the picture held.
+    from: Option<(Instant, u32)>,
+    /// Passes drawn in it so far.
+    passes: u32,
+    /// Time and samples kept from the frame before's last stretch.
+    kept: (Duration, u32),
+}
+
+impl Pace {
+    fn new() -> Pace {
+        Pace { burst: 1, from: None, passes: 0, kept: (Duration::ZERO, 0) }
+    }
+
+    /// A frame's samples begin, the picture holding `shown`; `looks`: with
+    /// looks at the noise to time from (and the card just waited for).
+    fn begin(&mut self, now: Instant, shown: u32, looks: bool) {
+        match self.from {
+            Some((_, held)) if shown < held => *self = Pace::new(),
+            Some((then, held)) if !looks => self.burst = burst_after(self.burst, now - then, shown - held),
+            _ => {}
+        }
+        (self.from, self.passes) = (Some((now, shown)), 0);
+    }
+
+    /// So many passes more were drawn.
+    fn drew(&mut self, passes: u32) {
+        self.passes += passes;
+    }
+
+    /// A look at the noise was just taken, the picture holding `shown`.
+    fn looked(&mut self, now: Instant, shown: u32) {
+        if let Some((then, held)) = self.from {
+            self.burst = match shown.checked_sub(held) {
+                Some(added) => burst_after(self.burst, self.kept.0 + (now - then), self.kept.1 + added),
+                None => 1,
+            };
+        }
+        self.kept = (Duration::ZERO, 0);
+        (self.from, self.passes) = (Some((now, shown)), 0);
+    }
+
+    /// The frame's samples are over, the last of them still with the card.
+    fn end(&mut self, now: Instant, shown: u32) {
+        if let Some((then, held)) = self.from
+            && self.passes >= STEADY_PASSES
+            && shown >= held
+        {
+            self.kept.0 += now - then;
+            self.kept.1 += shown - held;
+        }
+        self.passes = 0;
+    }
+}
+
+/// How many samples each of a render's next passes takes (`PASS_AIM`), from
+/// the stretch before: `burst` samples were asked of each of its passes,
+/// and in `took` it `added` so many to the picture (none: nothing to judge
+/// from, so as many as before).
+fn burst_after(burst: u32, took: Duration, added: u32) -> u32 {
+    if added == 0 {
+        return burst.clamp(1, MOST_BURST);
+    }
+    let a_sample = took.as_secs_f64() / added as f64;
+    let fit = (PASS_AIM.as_secs_f64() / a_sample.max(1e-9)) as u32;
+    // A match, not an if with a min on the other side: crates/README.md rule 9.
+    match fit {
+        0..LEAST_BURST => 1,
+        _ => fit.clamp(LEAST_BURST, MOST_BURST).min(burst.clamp(2, MOST_BURST) * 4),
     }
 }
 
@@ -512,4 +738,132 @@ pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Den
         normal.extend([p[8], p[9], p[10]].map(|v| (v / samples).clamp(-1.0, 1.0)));
     }
     crate::render::oidn::denoise(size, &light, &albedo, &normal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::SamplesTaken;
+
+    #[test]
+    fn a_finished_picture_says_what_its_areas_took() {
+        // Without Stop When Clean, or with every area alike: the plain count.
+        assert_eq!(samples_said(None, 256, 256), "256 samples");
+        assert_eq!(samples_said(None, 191, 1024), "191 samples, clean before 1024");
+        let alike = SamplesTaken { least: 64, most: 64, average: 64.0 };
+        assert_eq!(samples_said(Some(alike), 65, 1024), "65 samples, clean before 1024");
+        // Areas that stopped at different counts: the average and the range.
+        let mixed = SamplesTaken { least: 32, most: 412, average: 118.4 };
+        assert_eq!(samples_said(Some(mixed), 413, 1024), "118 samples on average, 32 to 412 by area, clean before 1024");
+        // Some areas never came clean: they took every sample asked for.
+        let capped = SamplesTaken { least: 32, most: 1024, average: 301.6 };
+        assert_eq!(samples_said(Some(capped), 1024, 1024), "302 samples on average, 32 to 1024 by area");
+    }
+
+    #[test]
+    fn a_pass_takes_as_many_samples_as_fit_its_time() {
+        let ms = |n: f64| Duration::from_secs_f64(n / 1000.0);
+        // Slow samples (20 ms each), and ones of which fewer than six
+        // fit a pass's time: one to a pass.
+        assert_eq!(burst_after(1, ms(40.0), 2), 1);
+        assert_eq!(burst_after(1, ms(30.0), 20), 1);
+        assert_eq!(burst_after(1, ms(8.1), 1), 1);
+        assert_eq!(burst_after(1, ms(1.4), 1), 1);
+        assert_eq!(burst_after(1, ms(1.3), 1), 6);
+        // Quick ones (half a millisecond): more, but no more than four
+        // times as many as the stretch before had (from eight at first).
+        assert_eq!(burst_after(1, ms(20.0), 40), 8);
+        assert_eq!(burst_after(1, ms(36.0), 40), 8);
+        assert_eq!(burst_after(8, ms(10.0), 80), 32);
+        // A stretch of 20 ms that added 160: 8 ms holds 64.
+        assert_eq!(burst_after(16, ms(20.0), 160), 64);
+        assert_eq!(burst_after(16, ms(40.0), 160), 32);
+        // Never more than the most, however quick.
+        assert_eq!(burst_after(64, ms(0.04), 256), MOST_BURST);
+        // A stretch that turns out slow brings it straight back down.
+        assert_eq!(burst_after(64, ms(64.0), 64), 8);
+        assert_eq!(burst_after(64, ms(128.0), 64), 1);
+        // Nothing was added: as it was.
+        assert_eq!(burst_after(64, ms(3.0), 0), 64);
+        assert_eq!(burst_after(0, ms(3.0), 0), 1);
+    }
+
+    #[test]
+    fn stop_when_clean_paces_its_passes_from_look_to_look() {
+        let ms = |n: u64| Duration::from_millis(n);
+        let start = Instant::now();
+        let mut pace = Pace::new();
+        // The first frame: 13 slow samples (3 ms each), no look yet.
+        pace.begin(start, 0, true);
+        pace.drew(13);
+        pace.end(start + ms(39), 13);
+        assert_eq!(pace.burst, 1);
+        // The window's own frame takes 20 ms, which is not counted. The
+        // next frame reaches the first look after 3 samples more: the two
+        // stretches go together, 16 samples in 48 ms.
+        pace.begin(start + ms(59), 13, true);
+        pace.drew(3);
+        pace.looked(start + ms(68), 16);
+        assert_eq!(pace.burst, 1);
+        assert_eq!(pace.kept, (Duration::ZERO, 0));
+        // Most areas stopped there: 16 samples more take 8 ms, so sixteen
+        // fit a pass, of which the first step up takes eight.
+        pace.drew(16);
+        pace.looked(start + ms(76), 32);
+        assert_eq!(pace.burst, 8);
+        // Two passes of eight in 2 ms: 32 fit (four times as many).
+        pace.drew(2);
+        pace.looked(start + ms(78), 48);
+        assert_eq!(pace.burst, 32);
+        // A frame cut off after two passes: too few to count, their last
+        // still with the card.
+        pace.drew(2);
+        pace.end(start + ms(80), 112);
+        assert_eq!(pace.kept, (Duration::ZERO, 0));
+        // The look after it is judged from its own stretch alone.
+        pace.begin(start + ms(100), 112, true);
+        pace.drew(1);
+        pace.looked(start + ms(104), 144);
+        assert_eq!(pace.burst, 64);
+        // The picture started again (something in it changed): one.
+        pace.begin(start + ms(140), 5, true);
+        assert_eq!((pace.burst, pace.kept), (1, (Duration::ZERO, 0)));
+    }
+
+    #[test]
+    fn a_render_without_looks_is_paced_frame_by_frame() {
+        let ms = |n: u64| Duration::from_millis(n);
+        let start = Instant::now();
+        let mut pace = Pace::new();
+        // A small picture: 80 samples a frame of 50 ms, window and all.
+        pace.begin(start, 0, false);
+        pace.drew(80);
+        pace.begin(start + ms(50), 80, false);
+        assert_eq!(pace.burst, 8);
+        pace.drew(40);
+        pace.begin(start + ms(100), 400, false);
+        assert_eq!(pace.burst, 32);
+        // A big one: 10 samples a frame, one to a pass.
+        let mut pace = Pace::new();
+        pace.begin(start, 0, false);
+        pace.begin(start + ms(50), 10, false);
+        assert_eq!(pace.burst, 1);
+    }
+
+    #[test]
+    fn the_sample_map_is_brighter_where_more_samples_went() {
+        // 40 by 20 pixels: three areas across, two down.
+        let size = (40, 20);
+        assert_eq!(crate::render::areas_in(size), (3, 2));
+        let map = sample_map(&[64, 0, 256, 0, 1024, 16], size, 1024, 1024);
+        assert_eq!(map.dimensions(), (40, 20));
+        let at = |x, y| map.get_pixel(x, y).0[0];
+        assert_eq!(at(0, 0), 64, "a sixteenth of the samples: a quarter of the way to white");
+        assert_eq!(at(15, 15), 64);
+        assert_eq!(at(16, 0), 255, "an area still open took them all");
+        assert_eq!(at(39, 0), 128);
+        assert_eq!(at(0, 19), 255);
+        assert_eq!(at(20, 16), 255);
+        assert_eq!(at(39, 19), 32);
+    }
 }

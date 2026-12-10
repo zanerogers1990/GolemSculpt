@@ -272,6 +272,9 @@ impl Running {
                 "ray_traced": still.settings.ray_traced, "path_traced": still.settings.path_traced,
                 "denoise": still.settings.denoise, "stop_when_clean": still.settings.stop_clean,
                 "transparent": still.settings.transparent, "rendering": still.progress.is_some(),
+                // While one renders: how far it has got, and with Stop When
+                // Clean the share of the picture's areas already clean.
+                "progress": still.progress.map(|p| json!({ "samples": p.samples, "of": p.total, "clean_share": p.clean })),
             },
             "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights },
         })
@@ -1029,12 +1032,27 @@ impl Running {
         };
         // The card's settings stay as they were; this render takes its own.
         let settings = self.render_settings(args)?;
+        let sample_map = flag(args, "sample_map") == Some(true);
+        if sample_map {
+            if !(settings.ray_traced && settings.path_traced && settings.stop_clean) {
+                return Err("sample_map goes with path_traced and stop_when_clean: it shows how many samples each area took before it was clean.".into());
+            }
+            if !self.gpu.rays {
+                return Err("This graphics card cannot trace rays, so there is no sample map.".into());
+            }
+            if self.doc.opts.matcap_on {
+                return Err("A matcap is never traced, so there is no sample map. Switch the matcap off first.".into());
+            }
+        }
         let kept = std::mem::replace(&mut self.doc.still.settings, settings);
         self.start_still(path);
         self.doc.still.settings = kept;
         if self.still.is_none() {
             let still = &self.doc.still;
             return Err(if still.status.is_empty() { "The render could not start.".into() } else { still.status.clone() });
+        }
+        if sample_map {
+            self.still_sample_map(None)?;
         }
         Ok(())
     }
