@@ -235,6 +235,7 @@ mod tests {
             turntable: Default::default(),
             timelapse: Default::default(),
             still: Default::default(),
+            shots: Default::default(),
         };
         doc.history.target = doc.scene.active_mesh();
         (doc, view)

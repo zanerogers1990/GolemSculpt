@@ -718,7 +718,7 @@ pub fn clean_hint(ctx: &egui::Context, text: &str, alpha: f32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use egui::{Event, Modifiers, PointerButton};
 
     use super::*;
@@ -996,7 +996,7 @@ mod tests {
     }
 
     /// A scene of one small ball, with the Sculpt tool up.
-    fn wheel_doc() -> Doc {
+    pub(crate) fn wheel_doc() -> Doc {
         use crate::mesh::primitives::{self, Primitive};
         Doc {
             mesh: primitives::build(Primitive::Sphere, 8, 0.5),
@@ -1014,6 +1014,7 @@ mod tests {
             turntable: Default::default(),
             timelapse: Default::default(),
             still: Default::default(),
+            shots: Default::default(),
         }
     }
 

@@ -36,7 +36,7 @@ impl Running {
         Some(match name {
             "materialduplicate" => self.library_material(args).and_then(|i| self.material_edit(Ask::Duplicate(i))),
             "materialrename" => {
-                let to = text(args, "name").map(str::trim).filter(|n| !n.is_empty());
+                let to = super::name_setting(args);
                 match (self.library_material(args), to) {
                     (Ok(i), Some(to)) => self.material_edit(Ask::Rename(i, to.to_owned())),
                     (Err(why), _) => Err(why),

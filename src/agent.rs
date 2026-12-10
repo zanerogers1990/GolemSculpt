@@ -358,6 +358,12 @@ pub fn prepare(args: &Value) -> Result<Value, String> {
             };
             return Err(format!("{} has no setting \"{name}\"; it {takes}.", command.name));
         };
+        // A setting called "name" would take the place of the command's own
+        // name: the command then goes under "command" too, which the app
+        // reads first (`app::bridge`'s `command_named`).
+        if setting.name == "name" {
+            call.insert("command".into(), Value::from(command.name));
+        }
         call.insert(setting.name.into(), setting.kind.coerce(setting.name, value)?);
     }
     Ok(Value::Object(call))

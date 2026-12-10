@@ -50,6 +50,16 @@ impl LoopFormat {
     }
 }
 
+/// Where a camera move recorded now goes in `folder`: named as a loop is
+/// ([`LoopFormat::output_in`]), "Camera Move_2026-10-10_153012".
+pub fn move_output_in(format: LoopFormat, folder: &Path) -> PathBuf {
+    let name = match format {
+        LoopFormat::Video => crate::io::export_file_name("Camera Move", "mp4"),
+        LoopFormat::Pictures => stamped("Camera Move"),
+    };
+    unused(folder.join(name))
+}
+
 /// A loop's output as the recording sees it: pictures or a video, taking the
 /// same calls. Neither ever drops a picture; [`LoopSink::ready`] is how the
 /// recording knows to wait.

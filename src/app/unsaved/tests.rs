@@ -284,6 +284,7 @@ fn doc() -> Doc {
         turntable: Default::default(),
         timelapse: Default::default(),
         still: Default::default(),
+        shots: Default::default(),
     }
 }
 

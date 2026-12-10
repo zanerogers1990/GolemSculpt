@@ -25,7 +25,7 @@ mod masking;
 mod mirror_copies;
 mod modes;
 pub mod older;
-mod overlay;
+pub(crate) mod overlay;
 mod paint;
 mod panels;
 mod pose;
@@ -885,6 +885,8 @@ fn file_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mu
         )]);
     });
     crate::still::card(ui, doc);
+    crate::shots::card(ui, doc);
+    crate::shots::travel_card(ui, doc);
     crate::turntable::card(ui, doc);
     crate::timelapse::card(ui, doc);
 }

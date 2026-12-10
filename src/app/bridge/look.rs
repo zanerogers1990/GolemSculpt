@@ -768,7 +768,7 @@ impl Running {
 
     /// Sets the Turntable card's loop as `args` ask. Gives back what the
     /// loop cannot be as it is now set, for the caller to pass on.
-    fn turntable_set(&mut self, args: &Value) -> Result<Vec<String>, String> {
+    pub(super) fn turntable_set(&mut self, args: &Value) -> Result<Vec<String>, String> {
         if flag(args, "path_traced") == Some(true) && !self.gpu.rays {
             return Err("This graphics card has no ray tracing, so a loop cannot be path traced. Leave path_traced out \
                         for the viewport's own picture."
@@ -885,31 +885,7 @@ impl Running {
         if self.still.is_some() {
             return Err("A render is under way. Wait for it first (the Render Picture card shows how far it is).".into());
         }
-        let path = match args.get("path").filter(|v| !v.is_null()) {
-            Some(_) => {
-                let (path, extension) = Self::path_named(args, "path")?;
-                match extension.as_str() {
-                    "mp4" if !crate::timelapse::mp4::SUPPORTED => {
-                        return Err("This build has no video encoder. Give a folder instead, for PNG pictures.".into());
-                    }
-                    "mp4" if path.exists() => {
-                        return Err(format!("There is already a file at {}. Give a new name.", path.display()));
-                    }
-                    "mp4" => {}
-                    "" if path.is_file() => return Err(format!("{} is a file. Give a new or empty folder.", path.display())),
-                    "" if std::fs::read_dir(&path).is_ok_and(|mut inside| inside.next().is_some()) => {
-                        return Err(format!("{} already has files in it. Give a new or empty folder.", path.display()));
-                    }
-                    "" => {}
-                    _ => return Err("Give a .mp4 file for a video, or a folder for PNG pictures.".into()),
-                }
-                if let Some(folder) = path.parent() {
-                    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
-                }
-                Some(path)
-            }
-            None => None,
-        };
+        let path = Self::recording_path(args)?;
         self.deform_commit();
         // The card's settings stay as they were; this recording takes its own.
         let kept = self.doc.turntable.settings;
@@ -946,31 +922,11 @@ impl Running {
         }
     }
 
-    fn start_render_for_claude(&mut self, args: &Value) -> Result<(), String> {
-        if self.mid_stroke() {
-            return Err("Someone is in the middle of a stroke or drag in the app. Try again in a moment.".into());
-        }
-        self.deform_commit();
-        let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
-            return Err("The Sculpt window is minimised, so there is nothing to render. Restore it first.".into());
-        }
-        if self.still.is_some() {
-            return Err("A render is already under way. Wait for it (the Render Picture card shows how far it is), or cancel it there.".into());
-        }
-        let path = match args.get("path").filter(|v| !v.is_null()) {
-            Some(_) => {
-                let (path, extension) = Self::path_named(args, "path")?;
-                if extension != "png" {
-                    return Err("A render is written as a .png.".into());
-                }
-                Some(path)
-            }
-            None => None,
-        };
-        // The card's settings stay as they were; this render takes its own.
-        let kept = self.doc.still.settings;
-        let settings = &mut self.doc.still.settings;
+    /// The Render Picture card's settings with what `args` gives in their
+    /// place (`render_picture`'s shape, size, samples and the rest): for one
+    /// render, or one set of them. The card's own are left as they are.
+    pub(super) fn render_settings(&self, args: &Value) -> Result<crate::still::Settings, String> {
+        let mut settings = self.doc.still.settings;
         if let Some(shape) = text(args, "shape") {
             settings.shape = match key(shape).as_str() {
                 "viewport" | "view" | "window" => Shape::Viewport,
@@ -978,7 +934,6 @@ impl Running {
                 "11" | "square" => Shape::Square,
                 "916" | "tall" | "upright" | "portrait" => Shape::Tall,
                 _ => {
-                    self.doc.still.settings = kept;
                     return Err("shape is \"viewport\", \"16:9\", \"1:1\" or \"9:16\".".into());
                 }
             };
@@ -987,7 +942,6 @@ impl Running {
             (Some(width), Some(height)) => settings.exact = Some((width.round() as u32, height.round() as u32)),
             (None, None) => {}
             _ => {
-                self.doc.still.settings = kept;
                 return Err("width and height go together: give both, or neither.".into());
             }
         }
@@ -1016,6 +970,66 @@ impl Running {
             settings.path_traced = path_traced;
             settings.ray_traced |= path_traced;
         }
+        Ok(settings)
+    }
+
+    /// Where an agent wants a recording written (`path`): a new .mp4 file,
+    /// or a new or empty folder for pictures; nothing if it gave none. The
+    /// folder it goes in is made.
+    pub(super) fn recording_path(args: &Value) -> Result<Option<std::path::PathBuf>, String> {
+        let path = match args.get("path").filter(|v| !v.is_null()) {
+            Some(_) => {
+                let (path, extension) = Self::path_named(args, "path")?;
+                match extension.as_str() {
+                    "mp4" if !crate::timelapse::mp4::SUPPORTED => {
+                        return Err("This build has no video encoder. Give a folder instead, for PNG pictures.".into());
+                    }
+                    "mp4" if path.exists() => {
+                        return Err(format!("There is already a file at {}. Give a new name.", path.display()));
+                    }
+                    "mp4" => {}
+                    "" if path.is_file() => return Err(format!("{} is a file. Give a new or empty folder.", path.display())),
+                    "" if std::fs::read_dir(&path).is_ok_and(|mut inside| inside.next().is_some()) => {
+                        return Err(format!("{} already has files in it. Give a new or empty folder.", path.display()));
+                    }
+                    "" => {}
+                    _ => return Err("Give a .mp4 file for a video, or a folder for PNG pictures.".into()),
+                }
+                if let Some(folder) = path.parent() {
+                    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        Ok(path)
+    }
+
+    fn start_render_for_claude(&mut self, args: &Value) -> Result<(), String> {
+        if self.mid_stroke() {
+            return Err("Someone is in the middle of a stroke or drag in the app. Try again in a moment.".into());
+        }
+        self.deform_commit();
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+            return Err("The Sculpt window is minimised, so there is nothing to render. Restore it first.".into());
+        }
+        if self.still.is_some() {
+            return Err("A render is already under way. Wait for it (the Render Picture card shows how far it is), or cancel it there.".into());
+        }
+        let path = match args.get("path").filter(|v| !v.is_null()) {
+            Some(_) => {
+                let (path, extension) = Self::path_named(args, "path")?;
+                if extension != "png" {
+                    return Err("A render is written as a .png.".into());
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        // The card's settings stay as they were; this render takes its own.
+        let settings = self.render_settings(args)?;
+        let kept = std::mem::replace(&mut self.doc.still.settings, settings);
         self.start_still(path);
         self.doc.still.settings = kept;
         if self.still.is_none() {

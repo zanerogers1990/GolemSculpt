@@ -212,6 +212,8 @@ pub struct Progress {
     pub video: bool,
     /// Seconds until the last picture is in, once enough are to tell.
     pub left: Option<u32>,
+    /// A camera move through the scene's shots (shots.rs), not a turn.
+    pub travel: bool,
 }
 
 /// How long the rest of a recording will take, from the `elapsed` seconds
@@ -233,8 +235,9 @@ pub fn left_words(seconds: u32) -> String {
 /// What an agent that waited too long for a recording is told.
 pub fn still_recording(progress: Progress) -> String {
     let left = progress.left.map(|s| format!(", {}", left_words(s))).unwrap_or_default();
+    let command = if progress.travel { "record_camera_move" } else { "record_turntable" };
     format!(
-        "Still recording: {} of {} pictures so far{left}. It carries on by itself: run record_turntable again to wait \
+        "Still recording: {} of {} pictures so far{left}. It carries on by itself: run {command} again to wait \
          for it and hear where it was saved, or with cancel: true to stop it.",
         progress.written, progress.total
     )
@@ -322,7 +325,7 @@ pub fn set_clean_view(doc: &mut Doc, on: bool) {
 pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
     let tips = doc.opts.tooltips;
     let tip = |r: egui::Response, text: &str| theme::tip(r, tips, text);
-    let summary = if doc.turntable.recording.is_some() {
+    let summary = if doc.turntable.recording.is_some_and(|p| !p.travel) {
         "Recording".to_owned()
     } else if doc.turntable.spin.on {
         "Spinning".to_owned()
@@ -354,6 +357,9 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
 
         let (rays, matcap) = (doc.still.rays, doc.opts.matcap_on);
         let s = &mut doc.turntable.settings;
+        // A camera move being recorded is the Camera Move card's to show.
+        let recording = recording.filter(|p| !p.travel);
+        let busy = doc.turntable.recording.is_some();
         let speed = theme::slider(ui, "Speed", &mut s.speed, MIN_SPEED..=MAX_SPEED, |v| {
             format!("{v:.0}\u{b0}/s   {:.1} s a turn", 360.0 / v.max(MIN_SPEED))
         });
@@ -363,77 +369,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
         tip(theme::checkbox(ui, &mut s.reverse, "Reverse Direction", ACCENT()), "Spins the other way.");
 
         theme::heading(ui, "360 Loop");
-        ui.add_enabled_ui(recording.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let w = theme::row_width(ui, LOOP_SIZES.len(), 4.0);
-                for (label, width, height) in LOOP_SIZES {
-                    let chosen = (s.loop_width, s.loop_height) == (width, height);
-                    let style = ButtonStyle { active: chosen.then_some(ACCENT()), height: 24.0, ..Default::default() };
-                    if tip(theme::button(ui, w, label, style), &format!("{width} x {height}")).clicked() {
-                        (s.loop_width, s.loop_height) = (width, height);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let w = theme::row_width(ui, FRAME_RATES.len(), 4.0);
-                for fps in FRAME_RATES {
-                    let style = ButtonStyle { active: (s.loop_fps == fps).then_some(ACCENT()), height: 24.0, ..Default::default() };
-                    let button = theme::button(ui, w, &format!("{fps} fps"), style);
-                    if tip(button, &format!("{fps} frames per second in the finished loop.")).clicked() {
-                        s.loop_fps = fps;
-                    }
-                }
-            });
-            // Samples per picture: each refined as the viewport is when still.
-            let traced = rays && s.path_traced;
-            theme::hint(ui, "Samples per picture");
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let w = theme::row_width(ui, LOOP_SAMPLES.len(), 4.0);
-                for samples in LOOP_SAMPLES {
-                    let active = (s.picture_samples(traced) == samples).then_some(ACCENT());
-                    let style = ButtonStyle { active, height: 24.0, ..Default::default() };
-                    let what = "Samples per picture: more draws each one several times and averages them, for smooth edges, clean soft shadows and less grain in a Path Traced loop. Slower to record.";
-                    // One sample of a path traced picture is all grain.
-                    let offered = !traced || samples >= TRACED_LEAST_SAMPLES;
-                    let button = ui.add_enabled_ui(offered, |ui| theme::button(ui, w, &samples.to_string(), style)).inner;
-                    if tip(button, what).clicked() {
-                        s.loop_samples = samples;
-                    }
-                }
-            });
-            if rays {
-                let switch = theme::checkbox(ui, &mut s.path_traced, "Path Traced", ACCENT());
-                tip(switch, "Draws every picture of the loop as a Path Traced render: real bounced light, soft shadows, reflections and glass, with the Look's finish. It uses Denoise from the Render Picture card. Much slower to record; 64 samples is a good start.");
-                if s.path_traced && matcap {
-                    theme::hint(ui, "A matcap is on, so the loop shows it as the view does. Switch the matcap off for a path traced loop.");
-                }
-            }
-            // Without the video encoder there is only one thing to record.
-            if mp4::SUPPORTED {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let w = theme::row_width(ui, 2, 4.0);
-                    let formats = [
-                        (LoopFormat::Video, "MP4", "One H.264 video file, ready to post or to play round and round."),
-                        (
-                            LoopFormat::Pictures,
-                            "PNG frames",
-                            "A folder of numbered PNG pictures, for compositing, editing or a GIF tool.",
-                        ),
-                    ];
-                    for (format, label, what) in formats {
-                        let active = (s.loop_format == format).then_some(ACCENT());
-                        let style = ButtonStyle { active, height: 24.0, ..Default::default() };
-                        if tip(theme::button(ui, w, label, style), what).clicked() {
-                            s.loop_format = format;
-                        }
-                    }
-                });
-            }
-        });
+        ui.add_enabled_ui(!busy, |ui| loop_rows(ui, s, rays, matcap, tips));
         // What Record will make, so the length and the number of frames are
         // known before committing to it.
         let output = match s.loop_output() {
@@ -456,7 +392,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             Some(_) => ("Cancel Recording", ButtonStyle { active: Some(theme::SUB), badge: "Esc", ..Default::default() }),
             None => ("Record 360\u{b0} Loop", ButtonStyle { active: Some(ACCENT()), ..Default::default() }),
         };
-        let record = theme::button(ui, ui.available_width(), label, style);
+        let record = ui.add_enabled_ui(recording.is_some() || !busy, |ui| theme::button(ui, ui.available_width(), label, style)).inner;
         if tip(record, "Saves exactly one turn, starting from the view as it is now and at the speed above, as an MP4 video or numbered PNG pictures, as chosen. The last picture flows straight back into the first: a seamless loop. The panels hide while it records. Esc cancels.").clicked() {
             doc.turntable.request = Some(if recording.is_some() { Request::CancelLoop } else { Request::RecordLoop });
         }
@@ -472,6 +408,82 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             doc.turntable.request = Some(Request::OpenFolder);
         }
     });
+}
+
+/// What a recording is made as: its picture size, frames per second, samples
+/// a picture, Path Traced, and video or pictures. The 360 loop's rows, which
+/// the Camera Move card (shots.rs) shows too: one setting, in both places.
+pub fn loop_rows(ui: &mut egui::Ui, s: &mut Settings, rays: bool, matcap: bool, tips: bool) {
+    let tip = |r: egui::Response, text: &str| theme::tip(r, tips, text);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = theme::row_width(ui, LOOP_SIZES.len(), 4.0);
+        for (label, width, height) in LOOP_SIZES {
+            let chosen = (s.loop_width, s.loop_height) == (width, height);
+            let style = ButtonStyle { active: chosen.then_some(ACCENT()), height: 24.0, ..Default::default() };
+            if tip(theme::button(ui, w, label, style), &format!("{width} x {height}")).clicked() {
+                (s.loop_width, s.loop_height) = (width, height);
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = theme::row_width(ui, FRAME_RATES.len(), 4.0);
+        for fps in FRAME_RATES {
+            let style = ButtonStyle { active: (s.loop_fps == fps).then_some(ACCENT()), height: 24.0, ..Default::default() };
+            let button = theme::button(ui, w, &format!("{fps} fps"), style);
+            if tip(button, &format!("{fps} frames per second in the finished video.")).clicked() {
+                s.loop_fps = fps;
+            }
+        }
+    });
+    // Samples per picture: each refined as the viewport is when still.
+    let traced = rays && s.path_traced;
+    theme::hint(ui, "Samples per picture");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let w = theme::row_width(ui, LOOP_SAMPLES.len(), 4.0);
+        for samples in LOOP_SAMPLES {
+            let active = (s.picture_samples(traced) == samples).then_some(ACCENT());
+            let style = ButtonStyle { active, height: 24.0, ..Default::default() };
+            let what = "Samples per picture: more draws each one several times and averages them, for smooth edges, clean soft shadows and less grain in a Path Traced recording. Slower to record.";
+            // One sample of a path traced picture is all grain.
+            let offered = !traced || samples >= TRACED_LEAST_SAMPLES;
+            let button = ui.add_enabled_ui(offered, |ui| theme::button(ui, w, &samples.to_string(), style)).inner;
+            if tip(button, what).clicked() {
+                s.loop_samples = samples;
+            }
+        }
+    });
+    if rays {
+        let switch = theme::checkbox(ui, &mut s.path_traced, "Path Traced", ACCENT());
+        tip(switch, "Draws every picture of the recording as a Path Traced render: real bounced light, soft shadows, reflections and glass, with the Look's finish. It uses Denoise from the Render Picture card. Much slower to record; 64 samples is a good start.");
+        if s.path_traced && matcap {
+            theme::hint(ui, "A matcap is on, so the recording shows it as the view does. Switch the matcap off for a path traced one.");
+        }
+    }
+    // Without the video encoder there is only one thing to record.
+    if mp4::SUPPORTED {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let w = theme::row_width(ui, 2, 4.0);
+            let formats = [
+                (LoopFormat::Video, "MP4", "One H.264 video file, ready to post or to play round and round."),
+                (
+                    LoopFormat::Pictures,
+                    "PNG frames",
+                    "A folder of numbered PNG pictures, for compositing, editing or a GIF tool.",
+                ),
+            ];
+            for (format, label, what) in formats {
+                let active = (s.loop_format == format).then_some(ACCENT());
+                let style = ButtonStyle { active, height: 24.0, ..Default::default() };
+                if tip(theme::button(ui, w, label, style), what).clicked() {
+                    s.loop_format = format;
+                }
+            }
+        });
+    }
 }
 
 /// While a loop records the panels are hidden, so its progress and a way to
@@ -496,7 +508,8 @@ pub fn recording_overlay(ctx: &egui::Context, doc: &mut Doc) {
             } else if let Some(left) = progress.left {
                 format!("Recording   {} / {}   {}", progress.written, progress.total, left_words(left))
             } else {
-                format!("Recording 360\u{b0} loop   {} / {}", progress.written, progress.total)
+                let what = if progress.travel { "camera move" } else { "360\u{b0} loop" };
+                format!("Recording {what}   {} / {}", progress.written, progress.total)
             };
             p.text(rect.center_top() + vec2(0.0, 16.0), Align2::CENTER_CENTER, text, theme::bold(13.0), theme::TEXT());
             let bar = egui::Rect::from_min_size(rect.left_top() + vec2(14.0, 30.0), vec2(size.x - 28.0, 5.0));
@@ -683,7 +696,7 @@ mod tests {
         assert_eq!(seconds_left(10.0, 360, 360), None);
         assert_eq!(left_words(40), "about 40 s left");
         assert_eq!(left_words(200), "about 3 min left");
-        let said = still_recording(Progress { written: 120, total: 360, video: true, left: Some(200) });
+        let said = still_recording(Progress { written: 120, total: 360, video: true, left: Some(200), travel: false });
         assert!(said.contains("120 of 360") && said.contains("about 3 min left") && said.contains("cancel: true"), "{said}");
     }
 

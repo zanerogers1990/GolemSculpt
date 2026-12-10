@@ -82,6 +82,7 @@ mod recovery;
 mod references;
 mod remesh_job;
 mod selection;
+mod shots;
 mod spheres;
 mod still;
 mod symmetry;
@@ -396,6 +397,8 @@ struct Running {
     recording: recording::State,
     /// A picture being rendered (app/still.rs).
     still: Option<still::StillRun>,
+    /// Render All Shots under way (app/shots.rs).
+    shots_run: Option<shots::ShotsRun>,
     /// Settings, recent files and whether the scene has unsaved work.
     files: files::State,
     /// The copies kept against a crash (see app/recovery.rs).
@@ -677,6 +680,7 @@ impl Running {
                 turntable: Default::default(),
                 timelapse: Default::default(),
                 still: Default::default(),
+                shots: Default::default(),
             },
             input: Input {
                 pointer: Vec2::new(-1.0, -1.0),
@@ -730,6 +734,7 @@ impl Running {
             flash: Default::default(),
             recording: Default::default(),
             still: None,
+            shots_run: None,
             files,
             recovery,
             older: Default::default(),

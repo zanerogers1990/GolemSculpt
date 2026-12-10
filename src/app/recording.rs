@@ -26,12 +26,13 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::KeyCode;
 
 use super::{Drag, Running};
-use crate::camera::{Camera, View};
+use crate::camera::{Camera, SavedView, View};
 use crate::capture::{self, LoopFormat, LoopSink, Target};
 use crate::doc::Action;
 use crate::render::DrawItem;
 use crate::render::spheres::SkinLook;
 use crate::sculpt::{Brush, PointerSample};
+use crate::shots::{Route, Timing};
 use crate::ssphere::view::Armature;
 use crate::timelapse::recorder::{Outcome, Recorder};
 use crate::timelapse::rig::{Rig, Shot, Subject};
@@ -102,6 +103,8 @@ struct LoopRun {
     traced: bool,
     denoise: bool,
     intel: bool,
+    /// A camera move through the scene's shots (shots.rs) rather than a turn.
+    travel: Option<Travel>,
     /// When the first picture was taken, for the time left.
     began: Option<Instant>,
     /// The camera is placed for the next picture, to be taken once the
@@ -110,6 +113,16 @@ struct LoopRun {
     /// The recording is over without a loop to show for it; this is why.
     /// Held until the writers have stopped, then what they wrote is removed.
     ending: Option<String>,
+}
+
+/// A camera move being recorded: its path, when the camera is where on it,
+/// and the view to go back to afterwards (with whether an axis view had made
+/// it orthographic, which a saved view does not keep).
+struct Travel {
+    route: Route,
+    timing: Timing,
+    home: SavedView,
+    home_from_axis: bool,
 }
 
 impl Drop for LoopRun {
@@ -186,11 +199,12 @@ struct Check {
 }
 
 /// What a loop is to be recorded as: where, how, and how many.
-struct LoopStart {
+pub(super) struct LoopStart {
     path: PathBuf,
     format: LoopFormat,
     size: (u32, u32),
-    frames: u32,
+    /// How many pictures; a camera move's own count where there is none.
+    frames: Option<u32>,
     fps: u32,
 }
 
@@ -336,10 +350,15 @@ impl Running {
                 self.doc.timelapse.pinned = true;
                 self.doc.opts.tabs.scene = crate::ui::tabs::Scene::File;
             }
+            // The Shots card, or the Camera Move card, open and in view.
+            "shots" | "move" => {
+                (self.doc.shots.pinned, self.doc.shots.travel_pinned) = (demo == "shots", demo == "move");
+                self.doc.opts.tabs.scene = crate::ui::tabs::Scene::File;
+            }
             // What a loop looks like part of the way through recording.
             "recording" => {
                 self.doc.opts.clean_view = true;
-                self.doc.turntable.recording = Some(Progress { written: 37, total: 360, video: true, left: Some(95) });
+                self.doc.turntable.recording = Some(Progress { written: 37, total: 360, video: true, left: Some(95), travel: false });
             }
             _ => {}
         }
@@ -427,6 +446,7 @@ impl Running {
         self.recording.dt = dt;
         self.recording_requests();
         self.still_requests();
+        self.shots_step(dt);
         self.script_step();
 
         if let Some(run) = &mut self.recording.looping {
@@ -436,10 +456,20 @@ impl Running {
             // While the picture writers catch up, the view holds the last
             // picture taken.
             let frame = if run.due { issued } else { issued.saturating_sub(1) };
+            let frame = frame.clamp(0, total - 1);
             let camera = &mut self.doc.camera;
             camera.cancel_glide();
-            camera.yaw = turntable::loop_yaw(run.start.yaw, run.direction, frame.clamp(0, total - 1), total);
-            (camera.pitch, camera.distance, camera.pivot) = (run.start.pitch, run.start.distance, run.start.pivot);
+            match &run.travel {
+                // The whole view is the move's: where it stands, and its lens.
+                Some(travel) => {
+                    let along = travel.timing.along(travel.timing.frame_time(frame, total));
+                    camera.restore_view(&travel.route.at(along));
+                }
+                None => {
+                    camera.yaw = turntable::loop_yaw(run.start.yaw, run.direction, frame, total);
+                    (camera.pitch, camera.distance, camera.pivot) = (run.start.pitch, run.start.distance, run.start.pivot);
+                }
+            }
             self.redraw = true;
         } else {
             // An orbit by hand or an axis snap has the yaw while it runs.
@@ -550,7 +580,7 @@ impl Running {
     fn recording_requests(&mut self) {
         if let Some(request) = self.doc.turntable.request.take() {
             match request {
-                turntable::Request::RecordLoop => self.start_loop(None),
+                turntable::Request::RecordLoop => self.start_loop(None, false),
                 turntable::Request::CancelLoop => self.cancel_loop("Recording cancelled."),
                 turntable::Request::OpenFolder => self.open_recordings(None),
             }
@@ -728,29 +758,46 @@ impl Running {
 
     // ---- 360 loop ----------------------------------------------------------
 
-    /// Records one turn from the view as it is. `script` says where, as what,
-    /// at what size and how many pictures for a run from the command line;
-    /// otherwise it is what the Turntable card is set to.
-    fn start_loop(&mut self, script: Option<LoopStart>) {
+    /// Records one turn from the view as it is, or with `travel` the camera
+    /// move through the scene's shots (shots.rs). `script` says where, as
+    /// what, at what size and how many pictures for a run from the command
+    /// line or for an agent; otherwise it is what the Turntable card is set
+    /// to.
+    pub(super) fn start_loop(&mut self, script: Option<LoopStart>, travel: bool) {
         if self.recording.looping.is_some() || self.doc.sculptor.is_active() {
             return;
         }
+        let fail = |app: &mut Running, why: String| {
+            if travel {
+                (app.doc.shots.travel_status, app.doc.shots.travel_status_ok) = (why, false);
+            } else {
+                (app.doc.turntable.status, app.doc.turntable.status_ok) = (why, false);
+            }
+        };
         let settings = self.doc.turntable.settings;
-        let LoopStart { path, format, size, frames: total, fps } = script.unwrap_or_else(|| {
+        let course = match travel {
+            true => match (self.doc.scene.shots.route(), self.doc.scene.shots.timing()) {
+                (Some(route), Some(timing)) => Some((route, timing)),
+                _ => return fail(self, "A camera move needs two shots or more. Save some on the Shots card first.".into()),
+            },
+            false => None,
+        };
+        let LoopStart { path, format, size, frames, fps } = script.unwrap_or_else(|| {
             let format = settings.loop_output();
+            let folder = self.recordings_folder();
             LoopStart {
-                path: format.output_in(&self.recordings_folder()),
+                path: if travel { capture::move_output_in(format, &folder) } else { format.output_in(&folder) },
                 format,
                 size: (settings.loop_width, settings.loop_height),
-                frames: settings.loop_frames(),
+                frames: None,
                 fps: settings.loop_fps,
             }
         });
+        let total = frames.unwrap_or_else(|| match &course {
+            Some((_, timing)) => timing.frames(fps),
+            None => settings.loop_frames(),
+        });
         let size = capture::even_size(size.0, size.1);
-        let fail = |app: &mut Running, why: String| {
-            app.doc.turntable.status = why;
-            app.doc.turntable.status_ok = false;
-        };
         if !self.fits(size) {
             return fail(self, format!("This graphics card cannot draw a {} x {} picture.", size.0, size.1));
         }
@@ -763,9 +810,18 @@ impl Running {
         // under a matcap, which is drawn as it shows.
         let traced = settings.path_traced && self.gpu.rays && !self.doc.opts.matcap_on;
         let still = self.doc.still.settings;
+        // The view is the recording's from here on.
+        self.doc.shots.playing = None;
         let camera = &mut self.doc.camera;
         camera.cancel_glide();
         let start = Pose { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, pivot: camera.pivot };
+        let travel = course.map(|(route, timing)| Travel {
+            route,
+            timing,
+            home: camera.saved_view(),
+            home_from_axis: camera.ortho_from_axis,
+        });
+        let travelling = travel.is_some();
         let run = LoopRun {
             writer: Some(writer),
             target: Target::new(&self.gpu, size),
@@ -778,6 +834,7 @@ impl Running {
             traced,
             denoise: still.denoise,
             intel: still.denoise && still.intel && crate::render::oidn::present(),
+            travel,
             began: None,
             due: false,
             ending: None,
@@ -786,8 +843,12 @@ impl Running {
         // The window shows what is being written, so it gets the clean view
         // too, and no stroke can land on the model mid-turn.
         turntable::set_clean_view(&mut self.doc, true);
-        self.doc.turntable.recording = Some(Progress { written: 0, total, video, left: None });
-        self.doc.turntable.status.clear();
+        self.doc.turntable.recording = Some(Progress { written: 0, total, video, left: None, travel: travelling });
+        if travelling {
+            self.doc.shots.travel_status.clear();
+        } else {
+            self.doc.turntable.status.clear();
+        }
         self.recording.looping = Some(run);
         self.redraw = true;
     }
@@ -811,10 +872,15 @@ impl Running {
         if run.due {
             run.due = false;
             // The window's camera where it stands, with a wider lens if the
-            // picture is narrower than the window.
+            // picture is narrower than the window. A camera move's picture
+            // is framed as a render of a shot is instead: the middle of the
+            // view in the picture's shape (the frame its card shows).
             let window = self.view.size.x / self.view.size.y.max(1.0);
             let picture = run.target.size.0 as f32 / run.target.size.1 as f32;
-            let fov_y = capture::widened_fov(self.doc.camera.fov_y, window, picture);
+            let fov_y = match run.travel {
+                Some(_) => crate::still::framed_fov(self.doc.camera.fov_y, self.doc.still.window, run.target.size),
+                None => capture::widened_fov(self.doc.camera.fov_y, window, picture),
+            };
             let camera = self.camera_at(self.artist_shot(), fov_y);
             run.began.get_or_insert_with(Instant::now);
             self.loop_picture(&mut run, camera);
@@ -822,7 +888,8 @@ impl Running {
         }
         let (written, total, video) = (writer.written(), writer.total(), writer.is_video());
         let left = run.began.and_then(|began| turntable::seconds_left(began.elapsed().as_secs_f32(), written, total));
-        let progress = Progress { written, total, video, left };
+        let travelling = run.travel.is_some();
+        let progress = Progress { written, total, video, left, travel: travelling };
         self.doc.turntable.recording = Some(progress);
         if run.ending.is_none() {
             if let Some(e) = writer.error() {
@@ -855,24 +922,39 @@ impl Running {
         }
         let made = outcome.as_ref().ok().cloned();
 
-        // Back to the starting view, which the next picture would have been anyway.
+        // Back to the starting view, which the next picture would have been
+        // anyway; after a camera move, to the view it was started from.
         let camera = &mut self.doc.camera;
-        (camera.yaw, camera.pitch, camera.distance, camera.pivot) =
-            (run.start.yaw, run.start.pitch, run.start.distance, run.start.pivot);
+        match &run.travel {
+            Some(travel) => {
+                camera.restore_view(&travel.home);
+                camera.ortho_from_axis = travel.home_from_axis;
+            }
+            None => {
+                (camera.yaw, camera.pitch, camera.distance, camera.pivot) =
+                    (run.start.yaw, run.start.pitch, run.start.distance, run.start.pivot);
+            }
+        }
         let table = &mut self.doc.turntable;
         table.recording = None;
         table.spin.on = run.spinning_before;
+        let (status, status_ok);
         match outcome {
             Ok(path) => {
-                let seconds = turntable::loop_seconds(total, run.fps);
-                table.status = if video {
+                // A move is as long as it was set to be; a loop as long as its frames play.
+                let seconds = match &run.travel {
+                    Some(travel) => travel.timing.seconds(),
+                    None => turntable::loop_seconds(total, run.fps),
+                };
+                let kind = if travelling { "camera move" } else { "loop" };
+                status = if video {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let place = path.parent().map(|p| capture::tail(p, 2)).unwrap_or_default();
-                    format!("Saved {name} ({seconds:.1} s loop, {total} frames) in {place}")
+                    format!("Saved {name} ({seconds:.1} s {kind}, {total} frames) in {place}")
                 } else {
-                    format!("Saved {total} pictures ({seconds:.1} s loop) in {}", capture::tail(&path, 3))
+                    format!("Saved {total} pictures ({seconds:.1} s {kind}) in {}", capture::tail(&path, 3))
                 };
-                table.status_ok = true;
+                status_ok = true;
                 if let Some(Script::Loop { .. }) = self.recording.script {
                     let size = run.target.size;
                     if video {
@@ -886,9 +968,14 @@ impl Running {
             }
             Err(why) => {
                 writer.discard();
-                table.status = why;
-                table.status_ok = false;
+                (status, status_ok) = (why, false);
             }
+        }
+        // On the card that asked for it.
+        if travelling {
+            (self.doc.shots.travel_status, self.doc.shots.travel_status_ok) = (status.clone(), status_ok);
+        } else {
+            (self.doc.turntable.status, self.doc.turntable.status_ok) = (status.clone(), status_ok);
         }
         // An agent that asked for the loop hears where it is, or why there is none.
         let table = &mut self.doc.turntable;
@@ -902,9 +989,9 @@ impl Running {
                         (true, false) => format!(" Path traced at {} samples a picture.", run.samples),
                         _ => String::new(),
                     };
-                    Ok(format!("{} The {what} is {}.{how}", table.status, path.display()))
+                    Ok(format!("{status} The {what} is {}.{how}", path.display()))
                 }
-                None => Err(table.status.clone()),
+                None => Err(status),
             });
         }
         if !run.clean_before {
@@ -943,6 +1030,16 @@ impl Running {
     /// card is set, at `path` if one is given (an .mp4, or a folder for
     /// pictures). Says why if it could not start.
     pub(super) fn record_loop_at(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        self.record_at(path, false)
+    }
+
+    /// The same for the camera move through the scene's shots, as the
+    /// Camera Move card is set (app/bridge/shots.rs).
+    pub(super) fn record_move_at(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        self.record_at(path, true)
+    }
+
+    fn record_at(&mut self, path: Option<PathBuf>, travel: bool) -> Result<(), String> {
         let settings = self.doc.turntable.settings;
         let spec = path.map(|path| {
             let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
@@ -950,17 +1047,23 @@ impl Running {
                 path,
                 format: if video { LoopFormat::Video } else { LoopFormat::Pictures },
                 size: (settings.loop_width, settings.loop_height),
-                frames: settings.loop_frames(),
+                frames: None,
                 fps: settings.loop_fps,
             }
         });
         self.doc.turntable.status.clear();
-        self.start_loop(spec);
+        self.doc.shots.travel_status.clear();
+        self.start_loop(spec, travel);
         if self.recording.looping.is_some() {
             return Ok(());
         }
-        let status = &self.doc.turntable.status;
+        let status = if travel { &self.doc.shots.travel_status } else { &self.doc.turntable.status };
         Err(if status.is_empty() { "The recording could not start.".into() } else { status.clone() })
+    }
+
+    /// Whether what is being recorded is a camera move, if anything is.
+    pub(super) fn loop_is_a_move(&self) -> Option<bool> {
+        self.recording.looping.as_ref().map(|run| run.travel.is_some())
     }
 
     /// For an agent: stops the loop being recorded, keeping none of it.
@@ -1241,8 +1344,8 @@ impl Running {
                 // A file name asks for a video, a folder for pictures.
                 let is_video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
                 let format = if is_video { LoopFormat::Video } else { LoopFormat::Pictures };
-                let spec = LoopStart { path: path.clone(), format, size: *size, frames: *frames, fps: *fps };
-                self.start_loop(Some(spec));
+                let spec = LoopStart { path: path.clone(), format, size: *size, frames: Some(*frames), fps: *fps };
+                self.start_loop(Some(spec), false);
             }
             Some(Script::Loop { stop_after: stop_after @ Some(_), .. }) => {
                 let written = self.recording.looping.as_ref().and_then(|run| run.writer.as_ref()).map(|w| w.written());

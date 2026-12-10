@@ -38,6 +38,7 @@ mod remesh;
 mod render;
 mod scene;
 mod sculpt;
+mod shots;
 mod ssphere;
 mod still;
 #[cfg(test)]

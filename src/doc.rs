@@ -208,6 +208,8 @@ pub struct Doc {
     pub timelapse: crate::timelapse::Timelapse,
     /// Render Picture's settings and how a render is going (still.rs).
     pub still: crate::still::Still,
+    /// The Shots and Camera Move cards (shots.rs); the shots themselves are the scene's.
+    pub shots: crate::shots::Shots,
 }
 
 impl Doc {

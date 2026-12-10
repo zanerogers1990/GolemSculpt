@@ -647,6 +647,8 @@ impl Running {
         // The reference pictures, images and all: what the scene is seen
         // against, so across an Open they go with the look (app/references.rs).
         self.doc.scene.references.keep(&mut details);
+        // The shots: the views the scene is to be shown from (shots.rs).
+        self.doc.scene.shots.keep(&mut details);
         details
     }
 
@@ -707,6 +709,9 @@ impl Running {
         // Unlike the parts above, pictures a file lacks are none: another
         // scene's are not left standing in this one.
         self.references_see(details);
+        // The same for the shots: this scene's own, or none.
+        self.doc.scene.shots = crate::shots::Set::restored(details);
+        self.doc.shots.reset();
         self.sync_view();
         self.redraw = true;
     }

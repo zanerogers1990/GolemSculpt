@@ -127,6 +127,8 @@ pub(super) fn kept_print(scene: &Scene, tools: &Tools) -> u64 {
     }
     // The reference pictures, which are saved but are not undo steps either.
     scene.references.hash_kept(&mut hasher);
+    // And the shots, the same.
+    scene.shots.hash_kept(&mut hasher);
     hasher.finish()
 }
 

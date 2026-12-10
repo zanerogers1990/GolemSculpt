@@ -280,16 +280,47 @@ impl Still {
     }
 }
 
-/// While the Render Picture card is open and the picture is not the
-/// viewport's shape: the view outside the picture is dimmed and the
-/// picture's edge drawn, so the shot can be framed before it is rendered.
+/// The picture whose frame the view shows, if any: a render's (`still`)
+/// while one is under way or a card that renders pictures is `open`; a
+/// camera move's (`recording`) while its card is open (`travel`) and it is
+/// the only one, or the one the pointer was on last (`travel_last`).
+pub(crate) fn guide_picture(
+    rendering: bool,
+    open: bool,
+    travel: bool,
+    travel_last: bool,
+    still: (u32, u32),
+    recording: (u32, u32),
+) -> Option<(u32, u32)> {
+    if rendering {
+        Some(still)
+    } else if travel && (travel_last || !open) {
+        Some(recording)
+    } else if open {
+        Some(still)
+    } else {
+        None
+    }
+}
+
+/// While the Render Picture card or the Shots card is open and the picture
+/// is not the viewport's shape: the view outside the picture is dimmed and
+/// the picture's edge drawn, so the shot can be framed before it is
+/// rendered. The Camera Move card shows the frame of what it records the
+/// same way; with it and one of the others open, the frame is that of the
+/// card the pointer was on last.
 pub fn frame_guide(ctx: &egui::Context, doc: &mut Doc) {
     let still = &mut doc.still;
-    let open = std::mem::take(&mut still.card_open);
-    if !(open || still.progress.is_some()) || doc.opts.clean_view {
+    let open = std::mem::take(&mut still.card_open) | std::mem::take(&mut doc.shots.card_open);
+    let travel = std::mem::take(&mut doc.shots.travel_open);
+    if doc.opts.clean_view {
         return;
     }
-    let (wide, tall) = frame_in(still.window, still.size());
+    let recording = (doc.turntable.settings.loop_width, doc.turntable.settings.loop_height);
+    let Some(picture) = guide_picture(still.progress.is_some(), open, travel, doc.shots.travel_last, still.size(), recording) else {
+        return;
+    };
+    let (wide, tall) = frame_in(still.window, picture);
     if wide >= 1.0 && tall >= 1.0 {
         return;
     }
@@ -449,6 +480,10 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
         let open = theme::button(ui, ui.available_width(), "Open Pictures Folder", ButtonStyle::default());
         if tip(open, "Opens the folder rendered pictures are saved to.").clicked() {
             still.request = Some(Request::OpenFolder);
+        }
+        // The frame over the view is this card's again (see `frame_guide`).
+        if ui.rect_contains_pointer(ui.min_rect()) {
+            doc.shots.travel_last = false;
         }
     });
 }
