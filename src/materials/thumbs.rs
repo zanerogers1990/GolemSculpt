@@ -180,6 +180,7 @@ pub fn frame(view: &crate::camera::View, bounds: crate::mesh::bvh::Aabb) -> crat
         cam_forward: view.forward,
         ortho_half_height: view.ortho_half_height,
         eye_offset: 0.0,
+        orbit: 0.0,
         scene_min: bounds.min,
         scene_max: bounds.max,
         model_size: BALL_SIZE,

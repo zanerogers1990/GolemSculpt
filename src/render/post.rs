@@ -360,8 +360,10 @@ impl Post {
     /// its perspective position the camera is parked (orthographic views).
     /// Call after `resize`.
     /// `turn` turns the blur's disc of taps, for a refined picture's samples.
-    pub fn focus(&mut self, gpu: &Gpu, look: &Look, globals: &Globals, eye_offset: f32, turn: f32) {
-        if !look.depth_of_field {
+    /// `blur` false leaves the picture sharp whatever the Look says (a path
+    /// traced picture, blurred by its lens already).
+    pub fn focus(&mut self, gpu: &Gpu, look: &Look, blur: bool, globals: &Globals, eye_offset: f32, turn: f32) {
+        if !(look.depth_of_field && blur) {
             if let Some(dof) = &mut self.dof {
                 dof.release();
             }

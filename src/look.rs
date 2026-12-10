@@ -1890,8 +1890,9 @@ pub struct LookUniform {
     /// strength, z ambient occlusion on, w its strength on direct light
     pub env_params: [f32; 4],
     /// x orthographic half height (0 = perspective), y how far back an
-    /// orthographic camera is parked (for depth of field; the surface shader
-    /// does not read it)
+    /// orthographic camera is parked, w how far the eye is from what it
+    /// turns about (both for depth of field; the surface shader reads
+    /// neither; the renderer puts the sample in z)
     pub cam_params: [f32; 4],
     /// x backdrop (0 flat, 1 gradient, 2 HDRI), y HDRI turn in radians,
     /// z HDRI exposure, w gradient bias
@@ -1993,6 +1994,10 @@ pub struct Frame {
     /// orthographic view parks it well back from the scene; depth of field
     /// takes that off, so the focus distance means the same in both views.
     pub eye_offset: f32,
+    /// How far the camera's eye is from what it turns about (the orbit's
+    /// distance): where depth of field in an orthographic view sizes its
+    /// lens.
+    pub orbit: f32,
     /// World bounds of everything shown, for the shadow map.
     pub scene_min: Vec3,
     pub scene_max: Vec3,
@@ -2265,7 +2270,7 @@ impl Look {
             0.0,
             0.25,
         ];
-        u.cam_params = [f.ortho_half_height.unwrap_or(0.0), f.eye_offset, 0.0, 0.0];
+        u.cam_params = [f.ortho_half_height.unwrap_or(0.0), f.eye_offset, 0.0, f.orbit];
         let backdrop = if hdri && self.hdri_background {
             2.0
         } else if f.gradient_background || self.hdri_background {
@@ -2768,6 +2773,7 @@ mod tests {
             cam_forward: Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::new(-1.0, -0.25, -2.0),
             scene_max: Vec3::new(3.0, 1.0, 2.0),
             model_size: 4.0,
@@ -2796,6 +2802,7 @@ mod tests {
             cam_forward: Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::new(-1.0, 0.0, -2.0),
             scene_max: Vec3::new(3.0, 4.0, 2.0),
             model_size: 4.0,
@@ -2827,6 +2834,7 @@ mod tests {
             cam_forward: Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::splat(-1.0),
             scene_max: Vec3::splat(1.0),
             model_size: 2.0,
@@ -2857,6 +2865,7 @@ mod tests {
             cam_forward: Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::splat(-1.0),
             scene_max: Vec3::splat(1.0),
             model_size: 2.0,
@@ -2897,6 +2906,7 @@ mod tests {
             cam_forward: Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::splat(-1.0),
             scene_max: Vec3::splat(1.0),
             model_size: 2.0,

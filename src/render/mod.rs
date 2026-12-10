@@ -1334,12 +1334,11 @@ impl Renderer {
                 p && self.meshes.get(&i.mesh).is_some_and(|m| upload.back_depth_for(m.table.iter().copied()))
             });
         // A render with Path Traced on (path.rs): the whole picture's light
-        // traced, in place of every pass below up to the post effects. Paint
-        // and depth of field are not traced yet: those pictures are ray
-        // traced as before.
+        // traced, in place of every pass below up to the post effects, depth
+        // of field with it (through a lens). Paint is not traced yet: those
+        // pictures are ray traced as before.
         let path = traced
             && self.path_traced
-            && !settings.depth_of_field
             && !painted.contains(&true)
             && self.ensure_path(gpu)
             && self.path.as_mut().unwrap().ready(&gpu.device, path::Variant::of(look))
@@ -1488,7 +1487,8 @@ impl Renderer {
         gpu.queue.write_buffer(&self.look, 0, bytemuck::bytes_of(&look));
         self.post.set_params(gpu, &post_params);
         // Depth of field: sets its lens, or puts its textures away if off.
-        self.post.focus(gpu, settings, globals, look.cam_params[1], sample as f32 * GOLDEN_ANGLE);
+        // Under Path Traced the tracer's lens blurs the picture already.
+        self.post.focus(gpu, settings, !path, globals, look.cam_params[1], sample as f32 * GOLDEN_ANGLE);
 
         if traced && !path {
             let targets = self.targets.as_mut().unwrap();
@@ -1707,7 +1707,12 @@ impl Renderer {
                 hdri_sampler: &self.env.hdri_sampler,
                 dfg: &self.dfg,
             };
-            let params = path::params(&globals.view_proj, sample, self.transparent, denoising);
+            let mut lens = [0.0; 4];
+            if settings.depth_of_field {
+                lens = dof::traced_lens(settings);
+                lens[2] = look.cam_params[1];
+            }
+            let params = path::params(&globals.view_proj, sample, self.transparent, denoising, lens);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, path::Variant::of(&look));
             }

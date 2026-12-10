@@ -37,6 +37,11 @@ struct PathParams {
     // have between them, y in how many blocks of `PT_GLOW_BLOCK`, z how
     // many objects, w 1 once the table is made for this picture.
     glow: vec4<u32>,
+    // Depth of field: x how wide the lens is (as a fraction of the picture's
+    // height, the blur far beyond the focus), y the focus distance from the
+    // eye, z how far behind the eye the camera is parked (orthographic
+    // views), w 1 while it is on.
+    lens: vec4<f32>,
 };
 
 // Where an object's mesh starts among the shared vertices and corners, where
@@ -1453,6 +1458,32 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     dir = normalize(dir);
     if (dot(dir, g.cam_forward.xyz) < 0.0) {
         dir = -dir;
+    }
+    if (pt.lens.w > 0.5) {
+        // Through a lens at the eye: the ray goes from a point of the lens's
+        // disc through where its line of sight meets the plane in focus, so
+        // what lies there stays sharp and the rest blurs. An orthographic
+        // camera is parked behind the eye; its rays still start back there
+        // (on the same line), so nothing between is lost. The disc is as
+        // wide as the blur far behind the focus should be in perspective;
+        // in an orthographic view, as wide as gives the same blur as far
+        // off as what the camera turns about. Its numbers are the sample's
+        // dimension 0, which no bounce takes.
+        let forward = g.cam_forward.xyz;
+        let eye = g.cam_pos.xyz + forward * pt.lens.z;
+        let facing = max(dot(dir, forward), 1e-6);
+        let at_eye = origin + dir * (dot(eye - origin, forward) / facing);
+        let focus = origin + dir * (dot(eye + forward * pt.lens.y - origin, forward) / facing);
+        let orbit = select(pt.lens.y, look.cam_params.w, look.cam_params.w > 0.0);
+        let scale = select(look.cam_params.x / orbit, g.viewport.z, perspective);
+        let radius = pt.lens.x * 2.0 * pt.lens.y * scale;
+        pt_dim = 0u;
+        let u = pt_random2();
+        let r = radius * sqrt(u.x);
+        let turn = TAU * u.y;
+        let through = at_eye + g.cam_right.xyz * (r * cos(turn)) + g.cam_up.xyz * (r * sin(turn));
+        dir = normalize(focus - through);
+        origin = through - dir * (dot(through - origin, forward) / max(dot(dir, forward), 1e-6));
     }
     // How wide the ray is: one pixel, growing with distance in perspective.
     var width = select(2.0 * look.cam_params.x / f32(size.y), 0.0, perspective);

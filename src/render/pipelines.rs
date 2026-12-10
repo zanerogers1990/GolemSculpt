@@ -373,6 +373,7 @@ mod layout_tests {
             cam_forward: glam::Vec3::NEG_Z,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: glam::Vec3::splat(-1.0),
             scene_max: glam::Vec3::splat(1.0),
             model_size: 2.0,

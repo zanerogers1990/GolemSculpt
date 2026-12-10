@@ -67,6 +67,11 @@ pub struct PathParams {
     /// y in how many blocks, z how many objects, w 1 once it is made. The
     /// pass sets it (`trace`).
     pub glow: [u32; 4],
+    /// Depth of field (`dof::traced_lens`): x how wide the lens is, as a
+    /// fraction of the picture's height, y the focus distance from the eye,
+    /// z how far behind the eye the camera is parked (orthographic views),
+    /// w 1 while it is on.
+    pub lens: [f32; 4],
 }
 
 /// Whether glowing triangles are picked as lights (path.wgsl's
@@ -91,7 +96,7 @@ const MOST_GROUPS: u64 = 65535;
 /// The pass's settings for a sample: `view_proj` the view as the sample
 /// draws it (moved a fraction of a pixel), `sample` its number,
 /// `transparent` no backdrop, `denoise` the samples summed for the denoiser.
-pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise: bool) -> PathParams {
+pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise: bool, lens: [f32; 4]) -> PathParams {
     // Inverted in double precision: with the near plane close the matrix is
     // far from even, and in single precision the rays it gives wander.
     let unproject = glam::Mat4::from_cols_array_2d(view_proj).as_dmat4().inverse().as_mat4();
@@ -100,6 +105,7 @@ pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
         more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, 0.0, 0.0],
         glow: [0; 4],
+        lens,
     }
 }
 
@@ -873,13 +879,13 @@ mod tests {
     #[test]
     fn params_carry_the_sample_and_the_backdrop() {
         let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
-        let p = params(&identity, 7, true, true);
+        let p = params(&identity, 7, true, true, [0.0; 4]);
         assert_eq!(p.more[1], 1.0);
         assert_eq!(p.params[0], 7.0);
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
-        assert_eq!(params(&identity, 0, false, false).params[2], 0.0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 112);
+        assert_eq!(params(&identity, 0, false, false, [0.0; 4]).params[2], 0.0);
+        assert_eq!(std::mem::size_of::<PathParams>(), 128);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 64);
     }
 

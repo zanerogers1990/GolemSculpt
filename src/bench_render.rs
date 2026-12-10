@@ -246,6 +246,7 @@ impl Stage {
             cam_forward: view.forward,
             ortho_half_height: view.ortho_half_height,
             eye_offset: view.depth_of(self.camera.pivot) - self.camera.distance,
+            orbit: self.camera.distance,
             scene_min: bounds.min,
             scene_max: bounds.max,
             model_size: bounds.size().max_element(),

@@ -31,6 +31,20 @@ const MAX_RADIUS: f32 = 0.05;
 /// reason), so its focus distance of 4 is 2 of our units.
 const UNITY_SCALE: f32 = 2.0;
 
+/// The lens for Path Traced pictures (path.rs), from the same two settings:
+/// x how wide the lens is, as a fraction of the picture's height that the
+/// blur reaches far beyond the focus, y the focus distance in world units, w
+/// 1 (z is filled in by the renderer). Matched to the blur this pass draws in
+/// a picture about 1080 high, but a real lens's: what is far behind blurs no
+/// more than that, what is near blurs as much as it does.
+pub fn traced_lens(look: &Look) -> [f32; 4] {
+    let focus = look.focus_distance.clamp(0.1, 10.0);
+    let aperture = look.aperture.clamp(1.0, 32.0);
+    let focal_length = FOCAL_LENGTH_MM / 1000.0;
+    let blur = (FOCAL_LENGTH_MM / aperture) * focal_length / (focus - focal_length).max(1e-3);
+    [blur.min(1.5) * MAX_RADIUS_PX / 1080.0, focus / UNITY_SCALE, 0.0, 1.0]
+}
+
 struct Targets {
     size: (u32, u32),
     /// Half size: the scene and its blur radius, then the smoothed gather.

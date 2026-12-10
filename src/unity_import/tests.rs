@@ -1047,6 +1047,7 @@ fn every_light_falls_on_the_same_side_of_the_model() {
             cam_forward: seen.forward,
             ortho_half_height: None,
             eye_offset: 0.0,
+            orbit: 0.0,
             scene_min: Vec3::splat(-1.0),
             scene_max: Vec3::ONE,
             model_size: 1.0,

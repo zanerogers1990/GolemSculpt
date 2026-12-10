@@ -1775,6 +1775,7 @@ impl Running {
             cam_forward: v.forward,
             ortho_half_height: v.ortho_half_height,
             eye_offset: v.depth_of(self.doc.camera.pivot) - self.doc.camera.distance,
+            orbit: self.doc.camera.distance,
             scene_min,
             scene_max,
             model_size: crate::look::model_size(&self.doc.scene, &self.doc.mesh),
