@@ -68,7 +68,7 @@ pub(super) struct StillRun {
 }
 
 /// Intel's denoiser's result: the picture's light, denoised, and what it ran on.
-type Denoised = Result<(Vec<f32>, &'static str), String>;
+pub(super) type Denoised = Result<(Vec<f32>, &'static str), String>;
 
 impl StillRun {
     /// Whether the picture, now it has all its samples, goes to Intel's denoiser.
@@ -136,6 +136,7 @@ impl Running {
         }
         let still = &mut self.doc.still;
         let size = still.size();
+        let window = still.window;
         let settings = still.settings;
         let path = path.unwrap_or_else(|| {
             capture::unused(pictures_folder().join(crate::io::export_file_name("Render", "png")))
@@ -147,9 +148,10 @@ impl Running {
                 return;
             }
         }
-        // The window's camera where it stands; the picture has the
-        // window's shape, so the same lens frames the same view.
-        let (shot, fov_y) = (self.artist_shot(), self.doc.camera.fov_y);
+        // The window's camera where it stands. A picture of the window's
+        // shape is framed by the same lens; one of another shape shows the
+        // middle of the view (the card's frame on the viewport).
+        let (shot, fov_y) = (self.artist_shot(), crate::still::framed_fov(self.doc.camera.fov_y, window, size));
         let still = &mut self.doc.still;
         still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false, denoising: false });
         still.status.clear();
@@ -159,8 +161,9 @@ impl Running {
             fov_y,
             samples: settings.samples.max(1),
             transparent: settings.transparent,
-            traced: settings.ray_traced && self.gpu.rays,
-            path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
+            // A matcap is drawn as it shows, never traced (render/mod.rs).
+            traced: settings.ray_traced && self.gpu.rays && !self.doc.opts.matcap_on,
+            path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays && !self.doc.opts.matcap_on,
             denoise: settings.denoise,
             intel: settings.intel,
             stop_clean: settings.stop_clean,
@@ -499,7 +502,7 @@ impl Running {
 /// its `samples` samples (path.wgsl's `pt_sums`, twelve floats a pixel):
 /// its average light, guided by the average colour and normal of what the
 /// camera's ray first met.
-fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
+pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
     let pixels = sums.len() / 12;
     let (mut light, mut albedo, mut normal) =
         (Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3));

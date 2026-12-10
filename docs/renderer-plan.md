@@ -254,16 +254,32 @@ Loading an HDRI finds its brightest light (`brightest_direction`). It works on a
 
 A Render card switch, on by default, for Path Traced pictures. With it on, the sample count is the most a picture takes. From 32 samples, and then at every quarter more, a small pass (`NOISE` in path.rs) reads the sums the tracer keeps for the denoiser. It counts the pixels showing something whose standard error of mean brightness, divided by the square root of that mean, is over a limit: 0.1 with a denoiser to come, 0.03 without. Once fewer than 0.5% are over, one more sample is the last, so the built-in denoiser still runs. Measured on Oni under Strip Studio: metal stopped at 191 of 1024 samples (0.67 s against 1.46 s), with error against a 2048-sample render between the 128- and 256-sample levels; clay stopped at 136. Fog is noisy before denoising, so it runs to its full sample count, although it looks clean after the denoiser by about 256. A better test once a denoiser is coming would let such scenes stop sooner. `--render-stop-clean`; on the render command, `stop_when_clean`.
 
+### Stage 2j: Rendered View (2026-12-10)
+
+Stage 4's live path-traced view, built early. A "Rendered View" switch on the bottom bar (shown on a card with ray tracing): while the meshes hold still for two frames, the window's own picture is path traced and refined to the Render card's Samples, up to eight samples a frame inside a 12 ms budget (`live_frame`, `live_more_samples` in app/still.rs; `accumulate_only` in render/mod.rs). A stroke, a drag, an SSphere rig or a tool's preview shows the ordinary viewport, and the count beside the switch says how far it has got. Overlays (wireframe, gizmos) draw over it from a depth-only raster pass. Lit shading only: the finish shows in place of the matcap while it is on. On Oni (2M triangles) at 1920 x 1009 it reaches 64 samples in about 0.2 s and 1024 in 2.4 s. For an agent: `rendered_view` (on, samples, denoise, wait), after which `screenshot` shows the traced picture; `set_options` gained `wireframe` and `show_backfaces`.
+
+### Stage 2k: HDRI Casts Shadows (2026-12-10)
+
+Until now a path-traced picture lit matte surfaces from the HDRI only as a blur (the SH ambient), so a sun or a window in it cast no shadow. Now the HDRI's lights are picked directly: render/envpick.rs builds a pick table from the HDRI's mip that is at most 512 wide (brightness times the row's share of the sphere, with a floor so no direction is left out), kept as an Rg32Float texture (binding 14). path.wgsl picks one direction from it per bounce with MIS against the surface's own sampling (`pt_env_pick`, `pt_env_pdf`, `pt_direct`), on the model, on the floor (four candidates, so an open floor stays unshadowed) and in fog. HDRI Ambient scales the matte part and Reflection the gloss part, as before. A ray that leaves the scene after a bounce reads the HDRI no sharper than the table's mip, so nothing is counted twice. Look panel: "HDRI Casts Shadows" under Light with the HDRI, on by default; `--look hdrishadows=`; on the agent's environment command, `hdri_shadows`. Pictures keep their overall brightness (means within 0.5% on clay, metal and resin; fog 2% brighter); a 256-sample render takes about one and a half times as long with it on, and nothing more with no HDRI.
+
+### Stage 2l: path-traced turntable (2026-12-10)
+
+Stage 4's turntable. The Turntable card has a Path Traced switch (on a card with ray tracing) and a 256-sample choice; a traced loop gets at least 16 samples a picture and the Render card's Denoise (Intel's, run in step with the pictures, where its files are there). The recording shows the time left. 1920 x 1080 at 64 samples with Intel's denoiser took 0.35 s a picture on Oni, so a 360-picture loop takes about two minutes. A matcap is never traced, so the card says so. For an agent: `turntable` (spin, speed, reverse, the loop's size, fps, samples, format, path_traced; it also says how far a recording has got) and `record_turntable` (the same loop settings for that recording alone, path, wait, cancel), which answers when the loop is written or after 100 seconds with how far it has got.
+
+### Stage 2m: picture shape (2026-12-10)
+
+Render Picture has a Shape row: Viewport, 16:9, 1:1, 9:16 (1080 on the short side at 1x, as the loop sizes are). A picture of another shape shows the middle of the view that has that shape (`frame_in`, `framed_fov` in still.rs), and while the card is open the view dims outside that frame. On the render command: `shape`, and `width` with `height` for an exact size in pixels. A render asked for as traced under a matcap no longer says it was traced.
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.
 
 ### Stage 4: KeyShot-style Render mode
 
-- **Live path-traced view:** a viewport toggle that path-traces while you look, restarting on any change, a sample counter in the corner.
+- **Live path-traced view:** done, Stage 2j.
 - **Lighting studio presets:** one-click studio set-ups (softbox key + rim, product white, dark dramatic, outdoor HDRI), each a Look preset.
 - **Lens:** thin-lens depth of field in the path tracer (focus by clicking the model), replacing the post-effect blur for path-traced pictures.
-- **Turntable:** a path-traced 360 export through the existing turntable code.
+- **Turntable:** done, Stage 2l.
 
 ### Order
 

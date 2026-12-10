@@ -41,6 +41,10 @@ use crate::turntable::{self, POINTER_REST_SECONDS, Progress};
 /// How long a loop that was cancelled waits for its writers before the app
 /// closes regardless.
 const CLOSE_WAIT: Duration = Duration::from_secs(3);
+/// How long an agent that asked for a loop is kept waiting for it before it
+/// is told how far the recording has got instead (the bridge gives up on an
+/// answer after two minutes).
+const AGENT_WAIT: Duration = Duration::from_secs(100);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -91,6 +95,15 @@ struct LoopRun {
     direction: f32,
     spinning_before: bool,
     clean_before: bool,
+    /// Samples each picture gets, and whether they are path traced
+    /// (render/path.rs): then denoised or not, and by Intel's denoiser or
+    /// the built-in one, as the Render Picture card is set.
+    samples: u32,
+    traced: bool,
+    denoise: bool,
+    intel: bool,
+    /// When the first picture was taken, for the time left.
+    began: Option<Instant>,
     /// The camera is placed for the next picture, to be taken once the
     /// window's frame is out.
     due: bool,
@@ -313,6 +326,12 @@ impl Running {
         let demo = std::env::var("SCULPT_DEMO_CAMERA").unwrap_or_default();
         match demo.as_str() {
             "turntable" => self.doc.turntable.pinned = true,
+            // The Render Picture card open on a square picture, with its frame on the view.
+            "picture" => {
+                self.doc.still.pinned = true;
+                self.doc.still.settings.shape = crate::still::Shape::Square;
+                self.doc.opts.tabs.scene = crate::ui::tabs::Scene::File;
+            }
             "timelapse" => {
                 self.doc.timelapse.pinned = true;
                 self.doc.opts.tabs.scene = crate::ui::tabs::Scene::File;
@@ -320,7 +339,7 @@ impl Running {
             // What a loop looks like part of the way through recording.
             "recording" => {
                 self.doc.opts.clean_view = true;
-                self.doc.turntable.recording = Some(Progress { written: 37, total: 360, video: true });
+                self.doc.turntable.recording = Some(Progress { written: 37, total: 360, video: true, left: Some(95) });
             }
             _ => {}
         }
@@ -740,6 +759,10 @@ impl Running {
             Err(e) => return fail(self, e),
         };
         let video = writer.is_video();
+        // Path traced as a render is: on a card that traces rays, and never
+        // under a matcap, which is drawn as it shows.
+        let traced = settings.path_traced && self.gpu.rays && !self.doc.opts.matcap_on;
+        let still = self.doc.still.settings;
         let camera = &mut self.doc.camera;
         camera.cancel_glide();
         let start = Pose { yaw: camera.yaw, pitch: camera.pitch, distance: camera.distance, pivot: camera.pivot };
@@ -751,6 +774,11 @@ impl Running {
             direction: settings.direction(),
             spinning_before: self.doc.turntable.spin.on,
             clean_before: self.doc.opts.clean_view,
+            samples: settings.picture_samples(traced),
+            traced,
+            denoise: still.denoise,
+            intel: still.denoise && still.intel && crate::render::oidn::present(),
+            began: None,
             due: false,
             ending: None,
         };
@@ -758,7 +786,7 @@ impl Running {
         // The window shows what is being written, so it gets the clean view
         // too, and no stroke can land on the model mid-turn.
         turntable::set_clean_view(&mut self.doc, true);
-        self.doc.turntable.recording = Some(Progress { written: 0, total, video });
+        self.doc.turntable.recording = Some(Progress { written: 0, total, video, left: None });
         self.doc.turntable.status.clear();
         self.recording.looping = Some(run);
         self.redraw = true;
@@ -788,13 +816,14 @@ impl Running {
             let picture = run.target.size.0 as f32 / run.target.size.1 as f32;
             let fov_y = capture::widened_fov(self.doc.camera.fov_y, window, picture);
             let camera = self.camera_at(self.artist_shot(), fov_y);
-            // Every sample asked for, before the picture is read.
-            let samples = self.doc.turntable.settings.samples();
-            self.draw_capture(&mut run.target, camera, samples, false, samples, Duration::MAX);
+            run.began.get_or_insert_with(Instant::now);
+            self.loop_picture(&mut run, camera);
             writer.push(crate::render::read_texture(&self.gpu, &run.target.texture));
         }
         let (written, total, video) = (writer.written(), writer.total(), writer.is_video());
-        self.doc.turntable.recording = Some(Progress { written, total, video });
+        let left = run.began.and_then(|began| turntable::seconds_left(began.elapsed().as_secs_f32(), written, total));
+        let progress = Progress { written, total, video, left };
+        self.doc.turntable.recording = Some(progress);
         if run.ending.is_none() {
             if let Some(e) = writer.error() {
                 writer.cancel();
@@ -811,8 +840,20 @@ impl Running {
         let Some(outcome) = outcome else {
             run.writer = Some(writer);
             self.recording.looping = Some(run);
+            // An agent that has waited long enough hears how far it has got.
+            let table = &mut self.doc.turntable;
+            if table.asked.is_some_and(|since| since.elapsed() >= AGENT_WAIT) {
+                table.asked = None;
+                if let Some(answer) = table.answer.take() {
+                    answer(Ok(turntable::still_recording(progress)));
+                }
+            }
             return;
         };
+        if run.traced {
+            self.renderer.release_rays();
+        }
+        let made = outcome.as_ref().ok().cloned();
 
         // Back to the starting view, which the next picture would have been anyway.
         let camera = &mut self.doc.camera;
@@ -849,9 +890,87 @@ impl Running {
                 table.status_ok = false;
             }
         }
+        // An agent that asked for the loop hears where it is, or why there is none.
+        let table = &mut self.doc.turntable;
+        table.asked = None;
+        if let Some(answer) = table.answer.take() {
+            answer(match made {
+                Some(path) => {
+                    let what = if video { "file" } else { "folder" };
+                    let how = match (run.traced, run.denoise) {
+                        (true, true) => format!(" Path traced at {} samples a picture, denoised.", run.samples),
+                        (true, false) => format!(" Path traced at {} samples a picture.", run.samples),
+                        _ => String::new(),
+                    };
+                    Ok(format!("{} The {what} is {}.{how}", table.status, path.display()))
+                }
+                None => Err(table.status.clone()),
+            });
+        }
         if !run.clean_before {
             turntable::set_clean_view(&mut self.doc, false);
         }
+    }
+
+    /// Draws one picture of a loop into its target, every sample of it:
+    /// path traced and denoised, if the loop is.
+    fn loop_picture(&mut self, run: &mut LoopRun, camera: Camera) {
+        let r = &mut self.renderer;
+        (r.ray_traced, r.path_traced, r.denoise) = (run.traced, run.traced, run.traced && run.denoise);
+        let (_, _, shown) = self.draw_capture(&mut run.target, camera, run.samples, false, run.samples, Duration::MAX);
+        let r = &mut self.renderer;
+        (r.ray_traced, r.path_traced, r.denoise) = (false, false, false);
+        // Intel's denoiser in place of the built-in one, as a render's is
+        // (app/still.rs), here and now: the next picture waits for this one.
+        if run.traced && run.intel && shown >= crate::render::DENOISE_LEAST_SAMPLES {
+            let size = run.target.size;
+            let Some(sums) = self.renderer.read_path_sums(&self.gpu, size) else { return };
+            match super::still::intel_denoise(&sums, size, shown.max(1) as f32) {
+                Ok((light, _)) => {
+                    let look = &self.doc.opts.look;
+                    self.renderer.show_denoised(&self.gpu, &mut run.target.side, &run.target.view, &light, size, look);
+                }
+                // The built-in denoiser's picture is kept, for this one and the rest.
+                Err(e) => {
+                    log::warn!("Intel's denoiser: {e}");
+                    run.intel = false;
+                }
+            }
+        }
+    }
+
+    /// For an agent (app/bridge/look.rs): records a loop as the Turntable
+    /// card is set, at `path` if one is given (an .mp4, or a folder for
+    /// pictures). Says why if it could not start.
+    pub(super) fn record_loop_at(&mut self, path: Option<PathBuf>) -> Result<(), String> {
+        let settings = self.doc.turntable.settings;
+        let spec = path.map(|path| {
+            let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+            LoopStart {
+                path,
+                format: if video { LoopFormat::Video } else { LoopFormat::Pictures },
+                size: (settings.loop_width, settings.loop_height),
+                frames: settings.loop_frames(),
+                fps: settings.loop_fps,
+            }
+        });
+        self.doc.turntable.status.clear();
+        self.start_loop(spec);
+        if self.recording.looping.is_some() {
+            return Ok(());
+        }
+        let status = &self.doc.turntable.status;
+        Err(if status.is_empty() { "The recording could not start.".into() } else { status.clone() })
+    }
+
+    /// For an agent: stops the loop being recorded, keeping none of it.
+    pub(super) fn cancel_loop_recording(&mut self) {
+        self.cancel_loop("Recording cancelled.");
+    }
+
+    /// Whether the loop being recorded is path traced, if one is.
+    pub(super) fn loop_path_traced(&self) -> Option<bool> {
+        self.recording.looping.as_ref().map(|run| run.traced)
     }
 
     // ---- timelapse ---------------------------------------------------------

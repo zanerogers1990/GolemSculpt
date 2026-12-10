@@ -8,7 +8,7 @@
 //! pressed, never a grab of the window. A few samples are drawn each frame,
 //! so the window keeps answering and the card can show how far it has got.
 
-use egui::Color32;
+use egui::{Color32, LayerId, Stroke, StrokeKind, vec2};
 
 use crate::doc::Doc;
 use crate::ui::theme::{self, ACCENT, ButtonStyle};
@@ -22,9 +22,49 @@ pub const SAMPLES: [u32; 4] = [16, 64, 256, 1024];
 /// any store listing or client preview asks for.
 pub const MAX_SIDE: u32 = 8192;
 
+/// The picture's shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Shape {
+    /// The viewport's own: everything the view shows is in the picture.
+    #[default]
+    Viewport,
+    /// 16:9, 1:1 and 9:16: the middle of the view that has that shape.
+    Wide,
+    Square,
+    Tall,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 4] = [Shape::Viewport, Shape::Wide, Shape::Square, Shape::Tall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Shape::Viewport => "Viewport",
+            Shape::Wide => "16:9",
+            Shape::Square => "1:1",
+            Shape::Tall => "9:16",
+        }
+    }
+
+    /// A fixed shape's picture at 1x (1080 on its short side, as a
+    /// turntable loop's sizes are); the viewport's has the window's size.
+    pub fn base(self) -> Option<(u32, u32)> {
+        match self {
+            Shape::Viewport => None,
+            Shape::Wide => Some((1920, 1080)),
+            Shape::Square => Some((1080, 1080)),
+            Shape::Tall => Some((1080, 1920)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// Times the window's size.
+    pub shape: Shape,
+    /// A size in pixels to render at, whatever the shape and scale say: an
+    /// agent's `render_picture` with a width and height.
+    pub exact: Option<(u32, u32)>,
+    /// Times the window's size, or the shape's own.
     pub scale: u32,
     pub samples: u32,
     /// Leave the backdrop out: the PNG is see-through wherever the model is not.
@@ -49,6 +89,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            shape: Shape::Viewport,
+            exact: None,
             scale: 2,
             samples: 256,
             transparent: false,
@@ -97,6 +139,30 @@ pub fn size_for(window: (u32, u32), scale: u32, limit: u32) -> (u32, u32) {
     let longest = MAX_SIDE.min(limit).max(64) as f32;
     let shrink = (longest / w.max(h)).min(1.0);
     (((w * shrink).round() as u32).max(1), ((h * shrink).round() as u32).max(1))
+}
+
+/// The part of a `window`-shaped view that a `picture`-shaped render shows:
+/// the largest piece of that shape that fits, in the middle, as the share
+/// of the window's width and of its height that it takes.
+pub fn frame_in(window: (u32, u32), picture: (u32, u32)) -> (f32, f32) {
+    let shape = |(w, h): (u32, u32)| w.max(1) as f32 / h.max(1) as f32;
+    let (window, picture) = (shape(window), shape(picture));
+    // A pixel's rounding is not a different shape.
+    if (picture / window - 1.0).abs() < 0.004 {
+        (1.0, 1.0)
+    } else if picture > window {
+        (1.0, window / picture)
+    } else {
+        (picture / window, 1.0)
+    }
+}
+
+/// The vertical field of view, in degrees, that frames just that part of a
+/// view seen with `fov_y`. (The orthographic view's height follows the same
+/// number.)
+pub fn framed_fov(fov_y: f32, window: (u32, u32), picture: (u32, u32)) -> f32 {
+    let (_, tall) = frame_in(window, picture);
+    if tall >= 1.0 { fov_y } else { 2.0 * ((fov_y.to_radians() * 0.5).tan() * tall).atan().to_degrees() }
 }
 
 /// How far a render has got.
@@ -196,13 +262,49 @@ pub struct Still {
     pub limit: u32,
     /// Whether this graphics card traces rays, which the app sets too.
     pub rays: bool,
+    /// The card was open this frame: the view shows the picture's frame.
+    pub card_open: bool,
+    /// For visual checks: keep the card open and scrolled into view.
+    pub pinned: bool,
 }
 
 impl Still {
     /// The size a render would be now.
     pub fn size(&self) -> (u32, u32) {
-        size_for(self.window, self.settings.scale, self.limit.max(64))
+        let (s, limit) = (&self.settings, self.limit.max(64));
+        match (s.exact, s.shape.base()) {
+            (Some(exact), _) => size_for(exact, 1, limit),
+            (None, Some(base)) => size_for(base, s.scale, limit),
+            (None, None) => size_for(self.window, s.scale, limit),
+        }
     }
+}
+
+/// While the Render Picture card is open and the picture is not the
+/// viewport's shape: the view outside the picture is dimmed and the
+/// picture's edge drawn, so the shot can be framed before it is rendered.
+pub fn frame_guide(ctx: &egui::Context, doc: &mut Doc) {
+    let still = &mut doc.still;
+    let open = std::mem::take(&mut still.card_open);
+    if !(open || still.progress.is_some()) || doc.opts.clean_view {
+        return;
+    }
+    let (wide, tall) = frame_in(still.window, still.size());
+    if wide >= 1.0 && tall >= 1.0 {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let frame = egui::Rect::from_center_size(screen.center(), vec2(screen.width() * wide, screen.height() * tall));
+    let p = ctx.layer_painter(LayerId::background());
+    let dim = Color32::from_black_alpha(120);
+    if wide < 1.0 {
+        p.rect_filled(egui::Rect::from_min_max(screen.min, egui::pos2(frame.left(), screen.bottom())), 0.0, dim);
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(frame.right(), screen.top()), screen.max), 0.0, dim);
+    } else {
+        p.rect_filled(egui::Rect::from_min_max(screen.min, egui::pos2(screen.right(), frame.top())), 0.0, dim);
+        p.rect_filled(egui::Rect::from_min_max(egui::pos2(screen.left(), frame.bottom()), screen.max), 0.0, dim);
+    }
+    p.rect_stroke(frame, 0.0, Stroke::new(1.0, Color32::from_white_alpha(150)), StrokeKind::Inside);
 }
 
 /// The Render Picture card of the File panel.
@@ -211,10 +313,38 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
     let tip = |r: egui::Response, text: &str| theme::tip(r, tips, text);
     let still = &mut doc.still;
     let summary = if still.progress.is_some() { "Rendering".to_owned() } else { String::new() };
+    if still.pinned {
+        theme::open_category(ui, "Render Picture");
+        ui.scroll_to_cursor_animation(Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
+    }
     theme::category(ui, "Render Picture", Color32::from_rgb(235, 170, 120), &summary, false, |ui| {
         let busy = still.progress.is_some();
+        still.card_open = true;
         let s = &mut still.settings;
         ui.add_enabled_ui(!busy, |ui| {
+            theme::heading(ui, "Shape");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let w = theme::row_width(ui, Shape::ALL.len(), 4.0);
+                for shape in Shape::ALL {
+                    let style = ButtonStyle { active: (s.shape == shape).then_some(ACCENT()), height: 24.0, ..Default::default() };
+                    let what = match shape {
+                        Shape::Viewport => "The picture has the viewport's own shape: everything the view shows is in it.".to_owned(),
+                        _ => {
+                            let (width, height) = shape.base().unwrap_or_default();
+                            let kind = match shape {
+                                Shape::Wide => "A widescreen picture",
+                                Shape::Square => "A square picture, for posts and shop listings",
+                                _ => "An upright picture, for phones and reels",
+                            };
+                            format!("{kind}: {width} x {height} at 1x. The view dims outside the picture's frame, so you can line the shot up before rendering.")
+                        }
+                    };
+                    if tip(theme::button(ui, w, shape.label(), style), &what).clicked() {
+                        s.shape = shape;
+                    }
+                }
+            });
             theme::heading(ui, "Size");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -222,7 +352,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                 for scale in SCALES {
                     let style = ButtonStyle { active: (s.scale == scale).then_some(ACCENT()), height: 24.0, ..Default::default() };
                     let button = theme::button(ui, w, &format!("{scale}x"), style);
-                    if tip(button, "Times the size of the viewport: the picture has the viewport's shape.").clicked() {
+                    if tip(button, "Times the size of the viewport, or of the shape chosen above (2x of 16:9 is a 4K picture). The line below says what it comes to.").clicked() {
                         s.scale = scale;
                     }
                 }
@@ -301,7 +431,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             None => ("Render Picture", ButtonStyle { active: Some(ACCENT()), ..Default::default() }),
         };
         let render = theme::button(ui, ui.available_width(), label, style);
-        let what = "Draws the view as it is now at the size above, refined over that many samples, and saves it as a PNG. Lit shading only: a matcap is rendered as it shows.";
+        let what = "Draws the view as it is now at the shape and size above, refined over that many samples, and saves it as a PNG. Lit shading only: a matcap is rendered as it shows.";
         if tip(render, what).clicked() {
             still.request = Some(if busy { Request::Cancel } else { Request::Render });
         }
@@ -328,8 +458,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picture_of_another_shape_shows_the_middle_of_the_view() {
+        // The viewport's own shape is all of it, a pixel's rounding included.
+        assert_eq!(frame_in((1920, 1009), (3840, 2018)), (1.0, 1.0));
+        assert_eq!(frame_in((1921, 1009), (3840, 2018)), (1.0, 1.0));
+        assert_eq!(framed_fov(40.0, (1920, 1009), (3840, 2018)), 40.0);
+        // Narrower: full height, the middle of the width, the same lens.
+        let (wide, tall) = frame_in((1600, 900), (1080, 1080));
+        assert!((wide - 0.5625).abs() < 1e-4 && tall == 1.0);
+        assert_eq!(framed_fov(40.0, (1600, 900), (1080, 1080)), 40.0);
+        // Wider: full width, the middle of the height, a narrower lens.
+        let (wide, tall) = frame_in((1000, 1000), (1920, 1080));
+        assert!(wide == 1.0 && (tall - 0.5625).abs() < 1e-4);
+        let fov = framed_fov(40.0, (1000, 1000), (1920, 1080));
+        let expected = 2.0 * ((20f32.to_radians()).tan() * 0.5625).atan().to_degrees();
+        assert!((fov - expected).abs() < 1e-3 && fov < 40.0);
+    }
+
+    #[test]
     fn a_render_keeps_the_window_shape_and_no_side_passes_the_limit() {
         assert_eq!(size_for((1600, 900), 2, 16384), (3200, 1800));
+        // A shape of its own is that shape at every scale, whatever the window; an exact size is itself.
+        let mut still = Still { window: (1600, 900), limit: 16384, ..Default::default() };
+        still.settings.shape = Shape::Square;
+        assert_eq!(still.size(), (2160, 2160));
+        still.settings.shape = Shape::Wide;
+        assert_eq!(still.size(), (3840, 2160));
+        still.settings.exact = Some((1500, 500));
+        assert_eq!(still.size(), (1500, 500));
         assert_eq!(size_for((1600, 900), 1, 16384), (1600, 900));
         // 4x a 2560 x 1440 window would be 10240 wide: brought down to 8192.
         let (w, h) = size_for((2560, 1440), 4, 16384);

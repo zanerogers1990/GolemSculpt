@@ -198,6 +198,10 @@ impl Bridge {
                 "command" if key(text(&request.args, "name").unwrap_or_default()) == "renderedview" => {
                     app.rendered_view_request(request)
                 }
+                // A 360 loop answers when it is written (bridge/look.rs).
+                "command" if key(text(&request.args, "name").unwrap_or_default()) == "recordturntable" => {
+                    app.record_turntable_request(request)
+                }
                 "quit" => {
                     let outcome = app.quit_for_claude(&request.args);
                     let closing = outcome.is_ok();

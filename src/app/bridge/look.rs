@@ -12,7 +12,10 @@ use serde_json::{Value, json};
 use super::{Reply, Request, flag, key, num, text};
 use crate::app::paint::colour_arg;
 use crate::app::{Action, Running};
+use crate::capture::LoopFormat;
 use crate::look::{self, Finish, Look, Tonemap};
+use crate::still::Shape;
+use crate::turntable::{self, MAX_SPEED, MIN_SPEED};
 
 /// `name` as a number brought into `low..=high`, if it was given.
 fn between(args: &Value, name: &str, low: f32, high: f32) -> Option<f32> {
@@ -161,6 +164,9 @@ impl Running {
             // Answered when the picture is written, from the request loop (`render_request`).
             "renderpicture" => Err("Render Picture is answered when the picture is written, which needs a live request.".into()),
             "renderedview" => self.rendered_view_call(args).map(|_| self.doc.still.live.said()),
+            "turntable" => self.turntable_call(args),
+            // Answered when the loop is written, from the request loop (`record_turntable_request`).
+            "recordturntable" => Err("record_turntable is answered when the loop is written, which needs a live request.".into()),
             _ => return None,
         })
     }
@@ -259,6 +265,14 @@ impl Running {
         json!({
             "matcap": self.matcap_state(), "finish": self.finish_state(), "lighting": self.lighting_state(),
             "environment": self.environment_state(), "effects": self.effects_state(), "rendered_view": rendered,
+            "turntable": self.turntable_state(),
+            "render_picture": {
+                "shape": still.settings.shape.label().to_lowercase(), "scale": still.settings.scale,
+                "size": [still.size().0, still.size().1], "samples": still.settings.samples,
+                "ray_traced": still.settings.ray_traced, "path_traced": still.settings.path_traced,
+                "denoise": still.settings.denoise, "stop_when_clean": still.settings.stop_clean,
+                "transparent": still.settings.transparent, "rendering": still.progress.is_some(),
+            },
             "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights },
         })
     }
@@ -725,6 +739,200 @@ impl Running {
         Ok(still.live.on && flag(args, "wait").unwrap_or(true))
     }
 
+    // ---- Turntable ----
+
+    fn turntable_state(&self) -> Value {
+        let table = &self.doc.turntable;
+        let s = table.settings;
+        let format = match s.loop_output() {
+            LoopFormat::Video => "video",
+            LoopFormat::Pictures => "pictures",
+        };
+        let recording = table.recording.map(|p| {
+            json!({
+                "written": p.written, "total": p.total, "seconds_left": p.left,
+                "path_traced": self.loop_path_traced().unwrap_or(false),
+            })
+        });
+        json!({
+            "spin": table.spin.on, "speed": s.speed, "reverse": s.reverse,
+            "loop": {
+                "width": s.loop_width, "height": s.loop_height, "fps": s.loop_fps, "samples": s.samples(),
+                "format": format, "path_traced": s.path_traced, "frames": s.loop_frames(), "seconds": s.loop_seconds(),
+            },
+            "can_path_trace": self.gpu.rays,
+            "recording": recording,
+            "last_recording": table.status,
+        })
+    }
+
+    /// Sets the Turntable card's loop as `args` ask. Gives back what the
+    /// loop cannot be as it is now set, for the caller to pass on.
+    fn turntable_set(&mut self, args: &Value) -> Result<Vec<String>, String> {
+        if flag(args, "path_traced") == Some(true) && !self.gpu.rays {
+            return Err("This graphics card has no ray tracing, so a loop cannot be path traced. Leave path_traced out \
+                        for the viewport's own picture."
+                .into());
+        }
+        let format = match text(args, "format").map(key).as_deref() {
+            None => None,
+            Some("video" | "mp4") => Some(LoopFormat::Video),
+            Some("pictures" | "png" | "pngframes" | "frames") => Some(LoopFormat::Pictures),
+            Some(_) => return Err("format is \"video\" (an MP4) or \"pictures\" (numbered PNGs).".into()),
+        };
+        let s = &mut self.doc.turntable.settings;
+        if let Some(speed) = between(args, "speed", MIN_SPEED, MAX_SPEED) {
+            s.speed = speed.round();
+        }
+        if let Some(reverse) = flag(args, "reverse") {
+            s.reverse = reverse;
+        }
+        if let Some(width) = between(args, "width", 64.0, 8192.0) {
+            s.loop_width = width.round() as u32;
+        }
+        if let Some(height) = between(args, "height", 64.0, 8192.0) {
+            s.loop_height = height.round() as u32;
+        }
+        if let Some(fps) = between(args, "fps", 1.0, 120.0) {
+            s.loop_fps = fps.round() as u32;
+        }
+        if let Some(samples) = between(args, "samples", 1.0, 100_000.0) {
+            s.loop_samples = samples.round() as u32;
+        }
+        if let Some(format) = format {
+            s.loop_format = format;
+        }
+        if let Some(traced) = flag(args, "path_traced") {
+            s.path_traced = traced;
+        }
+        *s = s.in_range();
+        let s = *s;
+        let mut cannot = Vec::new();
+        if s.loop_format == LoopFormat::Video && s.loop_output() != LoopFormat::Video {
+            cannot.push("This build has no video encoder, so the loop is saved as PNG pictures.".to_owned());
+        }
+        if s.path_traced && self.gpu.rays && self.doc.opts.matcap_on {
+            cannot.push(
+                "A matcap is on, and a matcap is never path traced: the loop would show the matcap. Switch it off \
+                 first (matcap with on: false)."
+                    .to_owned(),
+            );
+        }
+        self.redraw = true;
+        Ok(cannot)
+    }
+
+    fn turntable_call(&mut self, args: &Value) -> Result<String, String> {
+        let mut notes = self.turntable_set(args)?;
+        if let Some(spin) = flag(args, "spin") {
+            if self.recording_under_way() {
+                notes.push("A loop is being recorded, so the spin is left alone.".to_owned());
+            } else {
+                self.doc.turntable.spin.on = spin;
+            }
+        }
+        Ok(json!({ "notes": notes, "turntable": self.turntable_state() }).to_string())
+    }
+
+    /// `record_turntable`, from the request loop: starts the loop (or
+    /// cancels the one under way), and answers when it is written, or at
+    /// once if it was not asked to wait.
+    pub(super) fn record_turntable_request(&mut self, request: Request) {
+        let Request { args, reply, .. } = request;
+        match self.record_turntable_call(&args) {
+            Ok(Some(said)) => Reply::answer(&reply, Ok(said)),
+            Ok(None) => {
+                let table = &mut self.doc.turntable;
+                // An earlier wait is answered as things stand now.
+                if let Some(earlier) = table.answer.take() {
+                    let progress = table.recording;
+                    earlier(Ok(progress.map(turntable::still_recording).unwrap_or_else(|| "A loop is being recorded.".into())));
+                }
+                table.answer = Some(Box::new(move |said| Reply::answer(&reply, said)));
+                table.asked = Some(std::time::Instant::now());
+            }
+            Err(why) => Reply::answer(&reply, Err(why)),
+        }
+    }
+
+    /// Does what `record_turntable` asks. Gives back what to answer at
+    /// once, or nothing if the answer is to wait for the loop.
+    fn record_turntable_call(&mut self, args: &Value) -> Result<Option<String>, String> {
+        let recording = self.recording_under_way();
+        if flag(args, "cancel") == Some(true) {
+            if !recording {
+                return Err("No loop is being recorded.".into());
+            }
+            self.cancel_loop_recording();
+            return Ok(Some("The recording is cancelled, and nothing of it is kept.".into()));
+        }
+        let wait = flag(args, "wait").unwrap_or(true);
+        if recording {
+            // One loop at a time: this call hears about the one under way.
+            if wait {
+                return Ok(None);
+            }
+            let progress = self.doc.turntable.recording;
+            return Ok(Some(progress.map(turntable::still_recording).unwrap_or_else(|| "A loop is being recorded.".into())));
+        }
+        if self.mid_stroke() {
+            return Err("Someone is in the middle of a stroke or drag in the app. Try again in a moment.".into());
+        }
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 || self.window.is_minimized() == Some(true) {
+            return Err("The Sculpt window is minimised, so there is nothing to record. Restore it first.".into());
+        }
+        if self.still.is_some() {
+            return Err("A render is under way. Wait for it first (the Render Picture card shows how far it is).".into());
+        }
+        let path = match args.get("path").filter(|v| !v.is_null()) {
+            Some(_) => {
+                let (path, extension) = Self::path_named(args, "path")?;
+                match extension.as_str() {
+                    "mp4" if !crate::timelapse::mp4::SUPPORTED => {
+                        return Err("This build has no video encoder. Give a folder instead, for PNG pictures.".into());
+                    }
+                    "mp4" if path.exists() => {
+                        return Err(format!("There is already a file at {}. Give a new name.", path.display()));
+                    }
+                    "mp4" => {}
+                    "" if path.is_file() => return Err(format!("{} is a file. Give a new or empty folder.", path.display())),
+                    "" if std::fs::read_dir(&path).is_ok_and(|mut inside| inside.next().is_some()) => {
+                        return Err(format!("{} already has files in it. Give a new or empty folder.", path.display()));
+                    }
+                    "" => {}
+                    _ => return Err("Give a .mp4 file for a video, or a folder for PNG pictures.".into()),
+                }
+                if let Some(folder) = path.parent() {
+                    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
+                }
+                Some(path)
+            }
+            None => None,
+        };
+        self.deform_commit();
+        // The card's settings stay as they were; this recording takes its own.
+        let kept = self.doc.turntable.settings;
+        let started = match self.turntable_set(args) {
+            Ok(cannot) if cannot.is_empty() => self.record_loop_at(path),
+            Ok(cannot) => Err(cannot.join(" ")),
+            Err(why) => Err(why),
+        };
+        let s = std::mem::replace(&mut self.doc.turntable.settings, kept);
+        started?;
+        if wait {
+            return Ok(None);
+        }
+        let traced = if self.loop_path_traced() == Some(true) { ", path traced" } else { "" };
+        Ok(Some(format!(
+            "Recording {} pictures of {} x {}{traced}. Run record_turntable again to wait for it and hear where it was saved, \
+             or turntable to see how far it has got.",
+            s.loop_frames(),
+            s.loop_width,
+            s.loop_height
+        )))
+    }
+
     // ---- Render Picture ----
 
     /// `render_picture`, from the request loop: starts the render with the
@@ -763,6 +971,26 @@ impl Running {
         // The card's settings stay as they were; this render takes its own.
         let kept = self.doc.still.settings;
         let settings = &mut self.doc.still.settings;
+        if let Some(shape) = text(args, "shape") {
+            settings.shape = match key(shape).as_str() {
+                "viewport" | "view" | "window" => Shape::Viewport,
+                "169" | "wide" | "widescreen" | "landscape" => Shape::Wide,
+                "11" | "square" => Shape::Square,
+                "916" | "tall" | "upright" | "portrait" => Shape::Tall,
+                _ => {
+                    self.doc.still.settings = kept;
+                    return Err("shape is \"viewport\", \"16:9\", \"1:1\" or \"9:16\".".into());
+                }
+            };
+        }
+        match (between(args, "width", 64.0, 8192.0), between(args, "height", 64.0, 8192.0)) {
+            (Some(width), Some(height)) => settings.exact = Some((width.round() as u32, height.round() as u32)),
+            (None, None) => {}
+            _ => {
+                self.doc.still.settings = kept;
+                return Err("width and height go together: give both, or neither.".into());
+            }
+        }
         if let Some(scale) = between(args, "scale", 1.0, 4.0) {
             settings.scale = scale.round() as u32;
         }

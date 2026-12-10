@@ -165,6 +165,8 @@ pub fn build(
     // However the brush was taken up (the list, the wheel, a number key), it is the most recent.
     brushes::note_in_hand(&mut state.recent_brushes, &doc.sculptor.library, &doc.sculptor.settings);
 
+    // Under the gizmos and guides, which stay as bright as ever.
+    crate::still::frame_guide(&ctx, doc);
     overlay::transform_gizmo(&ctx, &state.gizmo);
     overlay::cursor(&ctx, cursor);
     pose::overlay(&ctx, &state.pose);
