@@ -122,8 +122,7 @@ fn reference(positions: &[Vec3], indices: &[u32]) -> Built {
         nbr_off[i + 1] += nbr_off[i];
     }
     let nbr = Lists::from_offsets(&nbr_off, pairs.iter().map(|&(_, o)| o).collect());
-    let stamp = vec![0u32; nodes.len()];
-    let mut bvh = Bvh { nodes, leaves, nbr, vert_leaf, stamp, ..Default::default() };
+    let mut bvh = Bvh { nodes, leaves, nbr, vert_leaf, ..Default::default() };
     let all: Vec<u32> = (0..bvh.leaves.len() as u32).collect();
     bvh.refit_leaves(&all, &new_positions, &new_indices, false);
     Built { bvh, positions: new_positions, indices: new_indices, vert_remap, tri_order: ids }
