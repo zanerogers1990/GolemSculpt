@@ -31,6 +31,7 @@ pub(super) struct StillRun {
     /// Ray traced (render/ray.rs), and with it path traced (render/path.rs).
     traced: bool,
     path_traced: bool,
+    denoise: bool,
     path: PathBuf,
     /// When Render was pressed.
     started: Instant,
@@ -84,6 +85,7 @@ impl Running {
                 s.transparent = self.args.render_transparent;
                 s.ray_traced = !self.args.render_no_rays;
                 s.path_traced = self.args.render_path && s.ray_traced;
+                s.denoise = !self.args.render_no_denoise;
                 self.start_still(Some(path));
             }
         }
@@ -122,6 +124,7 @@ impl Running {
             transparent: settings.transparent,
             traced: settings.ray_traced && self.gpu.rays,
             path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
+            denoise: settings.denoise,
             path,
             started: Instant::now(),
             drawn: 0,
@@ -177,6 +180,9 @@ impl Running {
                     let place = run.path.parent().map(|p| capture::tail(p, 2)).unwrap_or_default();
                     let (w, h) = run.target.size;
                     let traced = match (run.traced, run.path_traced) {
+                        (true, true) if run.denoise && run.shown >= crate::render::DENOISE_LEAST_SAMPLES => {
+                            ", path traced, denoised"
+                        }
                         (true, true) => ", path traced",
                         (true, false) => ", ray traced",
                         _ => "",
@@ -214,10 +220,12 @@ impl Running {
         let camera = self.camera_at(run.shot, run.fov_y);
         self.renderer.ray_traced = run.traced;
         self.renderer.path_traced = run.path_traced;
+        self.renderer.denoise = run.denoise;
         let (done, drawn, shown) =
             self.draw_capture(&mut run.target, camera, run.samples, run.transparent, run.samples, FRAME_BUDGET);
         self.renderer.ray_traced = false;
         self.renderer.path_traced = false;
+        self.renderer.denoise = false;
         run.drawn += drawn;
         run.shown = shown.min(run.samples);
         let finished = done || run.drawn >= run.samples.saturating_mul(4);

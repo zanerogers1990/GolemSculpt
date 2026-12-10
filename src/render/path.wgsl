@@ -31,7 +31,7 @@ struct PathParams {
     // Background), w how far a ray reaches
     params: vec4<f32>,
     // x the most light one bounce may add, as Cycles' Clamp Indirect (0 for
-    // no limit)
+    // no limit), y 1 while the samples are summed for the denoiser
     more: vec4<f32>,
 };
 
@@ -55,6 +55,37 @@ struct ObjectRef {
 // rgb the light reaching the camera through the pixel, a how much of the
 // pixel is the model (and the floor's shadow on the backdrop).
 @group(1) @binding(6) var pt_out: texture_storage_2d<rgba16float, write>;
+// For the denoiser (denoise.wgsl), three to a pixel, summed over the
+// samples so far: the light (rgb) and its brightness squared; what the
+// camera's ray first met: its colour and its distance; its normal.
+@group(1) @binding(7) var<storage, read_write> pt_sums: array<vec4<f32>>;
+
+// What the camera's ray first met, for the denoiser: the surface's own
+// colour (what light it gives back), its normal, how far it was (0 for
+// nothing).
+struct PtGuide {
+    albedo: vec3<f32>,
+    normal: vec3<f32>,
+    depth: f32,
+};
+
+// Adds the sample's light and first hit to the pixel's sums (the first
+// sample starts them).
+fn pt_sum(pixel: vec2<u32>, width: u32, sample: u32, light: vec3<f32>, guide: PtGuide) {
+    let i = (pixel.y * width + pixel.x) * 3u;
+    let l = luminance(light);
+    var light_sum = vec4<f32>(light, l * l);
+    var met = vec4<f32>(guide.albedo, guide.depth);
+    var normal = vec4<f32>(guide.normal, 0.0);
+    if (sample > 0u) {
+        light_sum += pt_sums[i];
+        met += pt_sums[i + 1u];
+        normal += pt_sums[i + 2u];
+    }
+    pt_sums[i] = light_sum;
+    pt_sums[i + 1u] = met;
+    pt_sums[i + 2u] = normal;
+}
 
 const PT_PI: f32 = 3.14159265;
 
@@ -850,6 +881,8 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     var inside = false;
     // Highlights are blurred (past a matte bounce).
     var least_a = 0.0;
+    // What the camera's ray met first: nothing, unless set below.
+    var guide = PtGuide(vec3<f32>(1.0), vec3<f32>(0.0), 0.0);
 
     for (var bounce = 0u; bounce <= most; bounce++) {
         pt_bounce_dims(bounce);
@@ -919,6 +952,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             // The shadow catcher: the backdrop darkened where the model
             // takes light from the floor, and the model reflected in it.
+            if (bounce == 0u) {
+                guide = PtGuide(vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), h.t);
+            }
             let dark = pt_floor_dark(h.at);
             var behind = vec3<f32>(0.0);
             if (!transparent) {
@@ -971,6 +1007,10 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         // Resin: glass, unless the ray is scattered by its milkiness.
         let resin = finish == PT_RESIN;
         let haze = saturate(look.finish.v[1].x);
+        if (bounce == 0u) {
+            // Glass, until the finish says what else (below).
+            guide = PtGuide(vec3<f32>(1.0), s.n, h.t);
+        }
         if (resin && !(h.front && pt_random() < haze)) {
             let frost = saturate(look.finish.v[1].w);
             let rough = saturate(1.0 - look.finish.v[1].y);
@@ -1051,6 +1091,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         var add = carried * given_off;
         carried *= dim;
         let b = pt_bsdf(m, v, h.geo, least_a);
+        if (bounce == 0u) {
+            guide = PtGuide(min((b.diffuse + b.f0) * dim, vec3<f32>(1.0)), b.n, h.t);
+        }
         add += carried * pt_direct(b, h.at, lifted, h.geo, v);
         if (clamp_indirect > 0.0 && bounce > 0u) {
             add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
@@ -1092,5 +1135,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     if (any(light != light) || any(abs(light) > vec3<f32>(1e30))) {
         light = vec3<f32>(0.0);
     }
-    textureStore(pt_out, pixel, vec4<f32>(max(light, vec3<f32>(0.0)), alpha));
+    light = max(light, vec3<f32>(0.0));
+    if (pt.more.y > 0.5) {
+        pt_sum(pixel, size.x, u32(pt.params.x), light, guide);
+    }
+    textureStore(pt_out, pixel, vec4<f32>(light, alpha));
 }

@@ -294,6 +294,7 @@ fn window_options(args: &[String]) -> app::Args {
             "--render-transparent" => opts.render_transparent = true,
             "--render-no-rays" => opts.render_no_rays = true,
             "--render-path" => opts.render_path = true,
+            "--render-no-denoise" => opts.render_no_denoise = true,
             // Shading settings for visual checks, e.g. "matcap=off,finish=metal:rust".
             "--look" => opts.look = it.next().cloned(),
             // Look at the whole scene from a yaw and pitch in degrees, e.g. "0,0" for the front.

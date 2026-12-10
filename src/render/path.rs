@@ -60,19 +60,20 @@ pub struct PathParams {
     /// x the sample, y the most bounces, z 1 with no backdrop, w how far a
     /// ray reaches.
     pub params: [f32; 4],
-    /// x the most light one bounce may add (0 for no limit).
+    /// x the most light one bounce may add (0 for no limit), y 1 while the
+    /// samples are summed for the denoiser.
     pub more: [f32; 4],
 }
 
 /// The pass's settings for a sample: `view_proj` the view as the sample
 /// draws it (moved a fraction of a pixel), `sample` its number,
-/// `transparent` no backdrop.
-pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool) -> PathParams {
+/// `transparent` no backdrop, `denoise` the samples summed for the denoiser.
+pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise: bool) -> PathParams {
     let unproject = glam::Mat4::from_cols_array_2d(view_proj).inverse();
     PathParams {
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
-        more: [CLAMP_INDIRECT, 0.0, 0.0, 0.0],
+        more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, 0.0, 0.0],
     }
 }
 
@@ -160,6 +161,10 @@ pub struct Path {
     /// Copies what the pass wrote into the picture's own target.
     copy: wgpu::RenderPipeline,
     copy_layout: wgpu::BindGroupLayout,
+    /// The samples summed for the denoiser (`pt_sums` in path.wgsl), at the
+    /// picture's size, and the denoiser.
+    sums: Option<(wgpu::Buffer, (u32, u32))>,
+    denoise: super::denoise::Denoise,
 }
 
 impl Path {
@@ -216,6 +221,7 @@ impl Path {
                 buffer_entry(3, storage),
                 buffer_entry(4, storage),
                 buffer_entry(5, wgpu::BufferBindingType::Uniform),
+                buffer_entry(7, wgpu::BufferBindingType::Storage { read_only: false }),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: compute,
@@ -302,6 +308,8 @@ impl Path {
             out: None,
             copy,
             copy_layout,
+            sums: None,
+            denoise: super::denoise::Denoise::new(device),
         })
     }
 
@@ -462,6 +470,19 @@ impl Path {
             self.out = Some((view, size));
         }
         let out = &self.out.as_ref().unwrap().0;
+        if self.sums.as_ref().is_none_or(|(_, s)| *s != size) {
+            // A pixel's sums when the picture may be denoised; a token
+            // otherwise, which the pass never touches.
+            let pixels = if super::denoise::Denoise::fits(device, size) { size.0 as u64 * size.1 as u64 } else { 1 };
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("path sums"),
+                size: pixels * super::denoise::SUMS,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            self.sums = Some((buffer, size));
+        }
+        let sums = &self.sums.as_ref().unwrap().0;
         gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
         let shared: Vec<wgpu::BindGroupEntry> = SHARED
             .iter()
@@ -495,6 +516,7 @@ impl Path {
                 wgpu::BindGroupEntry { binding: 4, resource: pool.objects.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: self.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(out) },
+                wgpu::BindGroupEntry { binding: 7, resource: sums.as_entire_binding() },
             ],
         });
         {
@@ -525,10 +547,34 @@ impl Path {
         pass.draw(0..3, 0..1);
     }
 
+    /// Whether a picture of `size` can be denoised (its sums fit the card).
+    pub fn can_denoise(device: &wgpu::Device, size: (u32, u32)) -> bool {
+        super::denoise::Denoise::fits(device, size)
+    }
+
+    /// Denoises the picture of `samples` samples the pass summed (with
+    /// `params` saying so) into `target`'s colour.
+    pub fn denoise(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        samples: u32,
+    ) {
+        if let Some((sums, at)) = &self.sums
+            && *at == size
+        {
+            self.denoise.run(gpu, encoder, sums, size, samples, target);
+        }
+    }
+
     /// Lets go of the pool and the pass's picture once a render is done.
     pub fn release(&mut self) {
         self.pool = None;
         self.out = None;
+        self.sums = None;
+        self.denoise.release();
     }
 }
 
@@ -593,11 +639,12 @@ mod tests {
     #[test]
     fn params_carry_the_sample_and_the_backdrop() {
         let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
-        let p = params(&identity, 7, true);
+        let p = params(&identity, 7, true, true);
+        assert_eq!(p.more[1], 1.0);
         assert_eq!(p.params[0], 7.0);
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
-        assert_eq!(params(&identity, 0, false).params[2], 0.0);
+        assert_eq!(params(&identity, 0, false, false).params[2], 0.0);
         assert_eq!(std::mem::size_of::<PathParams>(), 96);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 16);
     }

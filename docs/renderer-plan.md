@@ -148,6 +148,16 @@ Copy each painted mesh's paint composite into the same shared buffers, and run t
 
 ### Stage 2: denoiser
 
+**Built in first (2026-12-09).** `render/denoise.rs` + `denoise.wgsl`, no download, on the card: a 256-sample render of oni at 1280x800 takes 0.46-0.49 s with it, 0.46-0.47 s without. A **Denoise** tick on the card (on by default, under Path Traced), `--render-no-denoise`, `denoise` on the agent's `render_picture`. The path pass sums, per pixel, the light, its brightness squared, and the first hit's colour, normal and distance (48 bytes a pixel, only while a denoised render runs). At the last sample:
+
+1. Light divided by the surface's colour (patterns stay sharp).
+2. Five edge-avoiding a-trous passes, as SVGF steers them: same normal, same distance, a brightness difference within the pixel's noise, the middle's brightness taken from its 3x3 neighbours so a noisy middle cannot pull the weights.
+3. A finishing step takes the filtered light only as far as it differs from the pixel's own by what its noise explains. Detail (grain, a highlight's thin line) stands out and is kept. Noise is judged from the 5x5 neighbours on the same surface, never the pixel alone, because a pixel's own variance is high just where its samples came out bright, which darkened pictures. A lone speck, whose own samples disagree four times more than its neighbours', is smoothed away.
+
+Measured on oni (clay, against 16,384 samples): 256 samples denoised 5.36e-3 against 7.66e-3 raw, as clean as 512 raw samples. 64 samples: 8.28e-3 against 10.07e-3. No added darkening (bias -0.4e-3, as raw). Tried and left out: stronger smoothing, lower normal power, no brightness test, which all lost detail. Glass inside a detailed model gains least (what shows through it is not in the guides).
+
+**Next: Intel Open Image Denoise as the high-quality choice.** It needs its DLLs downloaded (Zane's word first), loaded at run time if present, with the built-in one as the fallback. It should give a 1024-sample look from 64-128 samples.
+
 Intel Open Image Denoise (Apache 2.0, the one Blender uses) on the CPU or GPU. It works from the averaged colour and also takes first-hit albedo and normal (written by the path pass) as guides. It runs once at the end of a render: a clean picture from 64-128 samples instead of 1024+. Choose between the `oidn` crate with the prebuilt DLL shipped beside the exe, or a small built-in fallback (SVGF-style à-trous filter) if the DLL is unwanted.
 
 ### Stage 3: subsurface scattering and plastic

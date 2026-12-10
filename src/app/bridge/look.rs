@@ -663,6 +663,9 @@ impl Running {
         if let Some(traced) = flag(args, "ray_traced") {
             settings.ray_traced = traced;
         }
+        if let Some(denoise) = flag(args, "denoise") {
+            settings.denoise = denoise;
+        }
         if let Some(path_traced) = flag(args, "path_traced") {
             settings.path_traced = path_traced;
             settings.ray_traced |= path_traced;

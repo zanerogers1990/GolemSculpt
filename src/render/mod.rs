@@ -26,7 +26,11 @@ pub mod lut;
 pub use ltc::integral as ltc_integral;
 mod mips;
 pub mod paint;
+mod denoise;
 mod path;
+
+/// The fewest samples a path-traced render is denoised from.
+pub const DENOISE_LEAST_SAMPLES: u32 = denoise::LEAST_SAMPLES;
 mod pipelines;
 pub mod flash;
 pub mod groups;
@@ -516,6 +520,9 @@ pub struct Renderer {
     /// Set while drawing a render with Path Traced on: on a card that
     /// traces rays, the whole picture's light is traced (path.rs).
     pub path_traced: bool,
+    /// Set while drawing a path-traced render that is denoised once it has
+    /// all its samples (denoise.rs).
+    pub denoise: bool,
     /// The ray pass, made the first time a render asks for it, and whether
     /// that was tried (a card refusing its shader is not asked again).
     rays: Option<ray::Rays>,
@@ -881,6 +888,7 @@ impl Renderer {
             transparent: false,
             ray_traced: false,
             path_traced: false,
+            denoise: false,
             rays: None,
             rays_tried: false,
             path: None,
@@ -1300,7 +1308,13 @@ impl Renderer {
             && self.ensure_path(gpu)
             && self.path.as_mut().unwrap().ready(&gpu.device, path::Variant::of(look))
             && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count());
-        let plastic = lit && !path && (surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
+        // Summed for the denoiser while samples come, when there will be
+        // enough of them.
+        let denoising = path
+            && self.denoise
+            && self.refine_to >= denoise::LEAST_SAMPLES
+            && path::Path::can_denoise(&gpu.device, size);
+        let plastic = lit && !path &&(surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
         // The view through resin is traced too when the picture may have some.
         let through = traced && !path && (surface == pipelines::SURFACE_RESIN || painted_lure);
         // The floor (floor.rs), under lit shading only: it is the lights'
@@ -1318,6 +1332,7 @@ impl Renderer {
         let mut key = self.scene_key(size, globals, look, opts, items, source.as_ref(), &post_params);
         key.push(&(traced as u32));
         key.push(&(path as u32));
+        key.push(&(denoising as u32));
         // A picture that changes frame after frame is in motion: its costlier
         // parts (the soft shadow's taps, the occlusion's, the softboxes'
         // highlights) are drawn the cheaper way meanwhile, and the first
@@ -1656,7 +1671,7 @@ impl Renderer {
                 hdri_sampler: &self.env.hdri_sampler,
                 dfg: &self.dfg,
             };
-            let params = path::params(&globals.view_proj, sample, self.transparent);
+            let params = path::params(&globals.view_proj, sample, self.transparent, denoising);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, path::Variant::of(&look));
             }
@@ -1710,6 +1725,14 @@ impl Renderer {
             if let Some(buffers) = &mut targets.refine {
                 self.refine.fold(gpu, encoder, buffers, &targets.scene);
                 self.refine_pending = buffers.shown() < wanted;
+                // The last sample in: what noise is left smoothed away, in
+                // the average's place.
+                if denoising
+                    && !self.refine_pending
+                    && let Some(tracer) = self.path.as_mut()
+                {
+                    tracer.denoise(gpu, encoder, &targets.scene, size, sample + 1);
+                }
             }
         } else {
             self.refine_pending = wanted > 1;

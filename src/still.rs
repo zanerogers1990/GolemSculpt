@@ -35,11 +35,14 @@ pub struct Settings {
     /// With `ray_traced`: trace all of it, every bounce from the camera on,
     /// as Cycles does (render/path.rs).
     pub path_traced: bool,
+    /// With `path_traced`: smooth away the noise left once the samples are
+    /// in (render/denoise.rs).
+    pub denoise: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true }
+        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true, denoise: true }
     }
 }
 
@@ -187,11 +190,18 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                         }
                     }
                 });
+                if s.lighting() == Lighting::PathTraced {
+                    tip(
+                        theme::checkbox(ui, &mut s.denoise, "Denoise", ACCENT()),
+                        "Once every sample is in, smooths away the grain that is left, keeping edges, detail and the finish's pattern sharp: a clean picture from far fewer samples. Off shows the samples as they are.",
+                    );
+                }
             }
         });
         let (width, height) = still.size();
         let traced = match (still.rays, still.settings.lighting()) {
             (true, Lighting::RayTraced) => ", ray traced",
+            (true, Lighting::PathTraced) if still.settings.denoise => ", path traced, denoised",
             (true, Lighting::PathTraced) => ", path traced",
             _ => "",
         };
