@@ -357,6 +357,10 @@ struct Running {
     view_depth: f32,
     scene_size: f32,
     start: Instant,
+    /// While a still render draws its samples: the time it was started,
+    /// which `time` gives in place of the clock, so a moving glow holds
+    /// still for the picture instead of starting its samples again each frame.
+    held_time: Option<f64>,
     last_frame: Instant,
     redraw: bool,
     repaint_at: Option<Instant>,
@@ -704,6 +708,7 @@ impl Running {
             view_depth: 1.0,
             scene_size,
             start: now,
+            held_time: None,
             last_frame: now,
             redraw: true,
             repaint_at: None,
@@ -860,7 +865,7 @@ impl Running {
     }
 
     fn time(&self) -> f64 {
-        self.start.elapsed().as_secs_f64()
+        self.held_time.unwrap_or_else(|| self.start.elapsed().as_secs_f64())
     }
 
     /// True while something needs a frame every refresh without new input.

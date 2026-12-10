@@ -33,14 +33,24 @@ struct PathParams {
     // x the most light one bounce may add, as Cycles' Clamp Indirect (0 for
     // no limit), y 1 while the samples are summed for the denoiser
     more: vec4<f32>,
+    // The glowing triangles (`pt_glow`): x how many triangles the objects
+    // have between them, y in how many blocks of `PT_GLOW_BLOCK`, z how
+    // many objects, w 1 once the table is made for this picture.
+    glow: vec4<u32>,
 };
 
-// Where an object's mesh starts among the shared vertices and corners.
+// Where an object's mesh starts among the shared vertices and corners, where
+// its triangles start among every object's (`pt_glow`), how many it has, and
+// where it stands: its matrix by rows, less the last (as the acceleration
+// structure has it).
 struct ObjectRef {
     vertex_base: u32,
     index_base: u32,
-    pad0: u32,
-    pad1: u32,
+    glow_base: u32,
+    triangles: u32,
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
 };
 
 @group(1) @binding(0) var pt_scene: acceleration_structure<vertex_return>;
@@ -59,6 +69,14 @@ struct ObjectRef {
 // samples so far: the light (rgb) and its brightness squared; what the
 // camera's ray first met: its colour and its distance; its normal.
 @group(1) @binding(7) var<storage, read_write> pt_sums: array<vec4<f32>>;
+// Every traced mesh's corner positions (three floats a vertex), as `pt_normals`.
+@group(1) @binding(8) var<storage, read> pt_positions: array<f32>;
+// The glowing triangles, to pick lights among: for each triangle of every
+// object in order (an object's from its `glow_base`), x how much light it
+// gives off and y that summed over its block so far; then for each block,
+// x its sum and y the blocks' summed so far. Made by `cs_glow_power` and
+// `cs_glow_blocks` once a picture, when the glow is on.
+@group(1) @binding(9) var<storage, read_write> pt_glow: array<vec2<f32>>;
 
 // What the camera's ray first met, for the denoiser: the surface's own
 // colour (what light it gives back), its normal, how far it was (0 for
@@ -95,6 +113,8 @@ const PT_PI: f32 = 3.14159265;
 // runs more pixels at once.
 override PT_FINISH: u32 = 0u;
 override PT_GLOW: bool = false;
+// Glowing triangles picked as lights (`pt_glow_direct`); only with PT_GLOW.
+override PT_GLOW_LIGHTS: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -113,8 +133,8 @@ var<private> pt_index: u32;
 var<private> pt_dim: u32;
 
 // How many dimensions each bounce may use: more than any uses (3 lights,
-// a lobe, a direction, an ending), so one bounce's never take another's.
-const PT_DIMS_PER_BOUNCE: u32 = 16u;
+// a glowing triangle and a point on it, a lobe, a direction, an ending), so one bounce's never take another's.
+const PT_DIMS_PER_BOUNCE: u32 = 20u;
 
 // The least roughness (GGX alpha) of a highlight seen past a matte bounce.
 const PT_SOFTEN: f32 = 0.3;
@@ -284,6 +304,12 @@ struct PtHit {
     // The way the surface bends least, and how sure (see `least_bend`):
     // only worked out for brushing along the shape.
     flow: vec4<f32>,
+    // Which object (its place among the items) and which of its triangles,
+    // and the triangle's area in the world (only worked out with the glow
+    // on, for how likely a glowing triangle was picked as a light).
+    object: u32,
+    prim: u32,
+    area: f32,
     // The point in the object's own space, and the object's axes.
     local: vec3<f32>,
     mx: vec3<f32>,
@@ -376,6 +402,13 @@ fn pt_closest(start: vec3<f32>, dir: vec3<f32>, far: f32) -> PtHit {
 
     // The smooth normal and the curvature, from the triangle's corners.
     let object = pt_objects[hit.instance_custom_data];
+    h.object = hit.instance_custom_data;
+    h.prim = hit.primitive_index;
+    h.area = 0.0;
+    if (PT_GLOW_LIGHTS) {
+        let to_world = mat3x3<f32>(m[0], m[1], m[2]);
+        h.area = 0.5 * length(cross(to_world * (c[1] - c[0]), to_world * (c[2] - c[0])));
+    }
     let first = object.index_base + hit.primitive_index * 3u;
     let i0 = object.vertex_base + pt_corners[first];
     let i1 = object.vertex_base + pt_corners[first + 1u];
@@ -926,6 +959,296 @@ fn pt_floor_dark(at: vec3<f32>) -> vec3<f32> {
     return saturate(1.0 - lit * open) * floor_fade(at);
 }
 
+// ---- glowing triangles as lights ----------------------------------------------
+//
+// With the glow on, the model's own glowing parts light the rest of it. A
+// bounce that happens to meet them finds that light only now and then, so
+// hollows lit by a glow came out speckled. Now, at every surface, as with the
+// softboxes, one glowing triangle is also picked (as often as it gives off
+// light, from a table made once a picture), a point on it, and its glow
+// toward the surface; both ways are weighed by how likely each finds that
+// light (the power heuristic), so none is counted twice. The glow's pattern
+// is worked out where the point is, toward the surface it lights, as a ray
+// meeting it there would see it: the table is only a guide to where to look.
+
+// Triangles to a block of the table (`cs_glow_power` sums a block a group).
+const PT_GLOW_BLOCK: u32 = 1024u;
+
+var<workgroup> pt_scan: array<f32, 256>;
+
+fn pt_position_of(i: u32) -> vec3<f32> {
+    return vec3<f32>(pt_positions[i * 3u], pt_positions[i * 3u + 1u], pt_positions[i * 3u + 2u]);
+}
+
+// The point at barycentrics `b` of triangle `prim` of object `oi`, as
+// `pt_closest` makes a hit, from the pool's own positions; its normals face
+// the way the mesh says outside is, until `pt_orient` turns them.
+fn pt_hit_on(oi: u32, prim: u32, b: vec2<f32>) -> PtHit {
+    let object = pt_objects[oi];
+    let first = object.index_base + prim * 3u;
+    let i0 = object.vertex_base + pt_corners[first];
+    let i1 = object.vertex_base + pt_corners[first + 1u];
+    let i2 = object.vertex_base + pt_corners[first + 2u];
+    let c0 = pt_position_of(i0);
+    let c1 = pt_position_of(i1);
+    let c2 = pt_position_of(i2);
+    let w0 = 1.0 - b.x - b.y;
+    var h: PtHit;
+    h.kind = 1u;
+    h.t = 0.0;
+    h.local = c0 * w0 + c1 * b.x + c2 * b.y;
+    // The matrix's columns, from its rows.
+    h.mx = vec3<f32>(object.row0.x, object.row1.x, object.row2.x);
+    h.my = vec3<f32>(object.row0.y, object.row1.y, object.row2.y);
+    h.mz = vec3<f32>(object.row0.z, object.row1.z, object.row2.z);
+    let moved = vec3<f32>(object.row0.w, object.row1.w, object.row2.w);
+    h.at = h.mx * h.local.x + h.my * h.local.y + h.mz * h.local.z + moved;
+    let to_world = mat3x3<f32>(h.mx, h.my, h.mz);
+    let cofactors = mat3x3<f32>(cross(h.my, h.mz), cross(h.mz, h.mx), cross(h.mx, h.my));
+    let hand = select(-1.0, 1.0, dot(h.mx, cross(h.my, h.mz)) >= 0.0);
+    h.area = 0.5 * length(cross(to_world * (c1 - c0), to_world * (c2 - c0)));
+    var geo = normalize(cofactors * cross(c1 - c0, c2 - c0) * hand);
+    let n_local = pt_normal_of(i0) * w0 + pt_normal_of(i1) * b.x + pt_normal_of(i2) * b.y;
+    h.curv = pt_curv[i0] * w0 + pt_curv[i1] * b.x + pt_curv[i2] * b.y;
+    var smooth_n = geo;
+    if (dot(n_local, n_local) > 1e-12) {
+        smooth_n = normalize(cofactors * n_local * hand);
+        geo = select(geo, -geo, dot(geo, smooth_n) < 0.0);
+    }
+    h.geo = geo;
+    h.smooth_n = smooth_n;
+    h.front = true;
+    h.flow = vec4<f32>(0.0);
+    h.object = oi;
+    h.prim = prim;
+    return h;
+}
+
+// Turns a hit's normals back toward where a ray along `dir` came from, as
+// `pt_closest` does.
+fn pt_orient(h: ptr<function, PtHit>, dir: vec3<f32>) {
+    (*h).front = dot((*h).geo, dir) < 0.0;
+    if (!(*h).front) {
+        (*h).geo = -(*h).geo;
+        (*h).smooth_n = -(*h).smooth_n;
+    }
+    if (dot((*h).smooth_n, -dir) <= 0.0) {
+        (*h).smooth_n = (*h).geo;
+    }
+}
+
+// Every glowing triangle's light summed.
+fn pt_glow_total() -> f32 {
+    return pt_glow[pt.glow.x + pt.glow.y - 1u].y;
+}
+
+// Whether glowing triangles can be picked as lights in this picture.
+fn pt_glow_on() -> bool {
+    return PT_GLOW_LIGHTS && pt.glow.w == 1u && pt.glow.y > 0u && pt_glow_total() > 0.0;
+}
+
+// The object triangle `g` of all is one of: the last whose triangles start
+// at or before it.
+fn pt_glow_object(g: u32) -> u32 {
+    var lo = 0u;
+    var hi = max(pt.glow.z, 1u) - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi + 1u) / 2u;
+        if (pt_objects[mid].glow_base <= g) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+    return lo;
+}
+
+// A triangle picked as often as it gives off light, by `u` in 0..1: the
+// block whose running sum passes u's share of all, then the triangle in it.
+fn pt_glow_pick(u: f32) -> u32 {
+    let tris = pt.glow.x;
+    var goal = u * pt_glow_total();
+    var lo = 0u;
+    var hi = pt.glow.y - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (pt_glow[tris + mid].y > goal) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    if (lo > 0u) {
+        goal -= pt_glow[tris + lo - 1u].y;
+    }
+    var a = lo * PT_GLOW_BLOCK;
+    var z = min(a + PT_GLOW_BLOCK, tris) - 1u;
+    while (a < z) {
+        let mid = (a + z) / 2u;
+        if (pt_glow[mid].y > goal) {
+            z = mid;
+        } else {
+            a = mid + 1u;
+        }
+    }
+    return a;
+}
+
+// How likely `pt_glow_direct` picks the point `h` a ray along `dir` met `t`
+// away, per unit of solid angle: 0 where its triangle gives off nothing.
+fn pt_glow_pdf(h: PtHit, t: f32, dir: vec3<f32>) -> f32 {
+    let g = pt_objects[h.object].glow_base + h.prim;
+    let cos_l = abs(dot(h.geo, dir));
+    if (h.area <= 0.0 || cos_l <= 1e-6) {
+        return 0.0;
+    }
+    return pt_glow[g].x / pt_glow_total() / h.area * t * t / cos_l;
+}
+
+// The glow reaching a surface point from one glowing triangle, picked as
+// often as it gives off light, at a point of it picked evenly, sent toward
+// `v`; `start` is just off the surface, `width` how wide the ray is there and
+// `spread` how fast it widens.
+fn pt_glow_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, width: f32, spread: f32) -> vec3<f32> {
+    // Drawn whether used or not, so the numbers after them stay in step.
+    let pick = pt_random();
+    let u = pt_random2();
+    if (!pt_glow_on()) {
+        return vec3<f32>(0.0);
+    }
+    let g = pt_glow_pick(pick);
+    let power = pt_glow[g].x;
+    if (power <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let oi = pt_glow_object(g);
+    let prim = g - pt_objects[oi].glow_base;
+    let su = sqrt(u.x);
+    var h = pt_hit_on(oi, prim, vec2<f32>(su * (1.0 - u.y), su * u.y));
+    let to = h.at - at;
+    let d2 = dot(to, to);
+    if (d2 <= 1e-16) {
+        return vec3<f32>(0.0);
+    }
+    let d = sqrt(d2);
+    let l = to / d;
+    if (dot(geo, l) <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    pt_orient(&h, l);
+    let cos_l = abs(dot(h.geo, l));
+    if (cos_l <= 1e-4 || h.area <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let f = pt_eval(b, v, l);
+    if (f.r + f.g + f.b <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let s = pt_surface(h, -l, vec2<u32>(0u), width + spread * d);
+    let given = finish_glow(s, look.glow).emission;
+    if (given.r + given.g + given.b <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let through = pt_visibility(start, l, d - pt_offset(h.at) * 4.0);
+    let pdf = power / pt_glow_total() / h.area * d2 / cos_l;
+    return f.rgb * given * through * (pt_mis(pdf, f.a) / pdf);
+}
+
+// How much light triangle `g` of all gives off, roughly: its glow at its
+// middle seen straight on and from low down, by its area; the pattern
+// averaged over the triangle (the surface is told that a step across it is
+// the triangle's own size, so a thin vein counts as the share it covers).
+fn pt_glow_power_of(g: u32) -> f32 {
+    if (g >= pt.glow.x) {
+        return 0.0;
+    }
+    let oi = pt_glow_object(g);
+    let h = pt_hit_on(oi, g - pt_objects[oi].glow_base, vec2<f32>(1.0 / 3.0));
+    if (h.area <= 0.0) {
+        return 0.0;
+    }
+    let n = h.smooth_n;
+    let low = normalize(n * 0.3 + pt_frame(n)[0] * 0.95);
+    var sum = 0.0;
+    for (var k = 0; k < 2; k++) {
+        let view = select(n, low, k == 1);
+        var seen = h;
+        pt_orient(&seen, -view);
+        let s = pt_surface(seen, view, vec2<u32>(0u), sqrt(h.area));
+        sum += luminance(finish_glow(s, look.glow).emission);
+    }
+    return sum * 0.5 * h.area;
+}
+
+// Running sums of `pt_scan` (one value a thread of the group), in place.
+fn pt_scan_group(li: u32) {
+    for (var step = 1u; step < 256u; step *= 2u) {
+        var add = 0.0;
+        if (li >= step) {
+            add = pt_scan[li - step];
+        }
+        workgroupBarrier();
+        pt_scan[li] += add;
+        workgroupBarrier();
+    }
+}
+
+// The table's first half: each group a block, each thread four triangles,
+// their light and its running sum within the block, then the block's sum.
+@compute @workgroup_size(256)
+fn cs_glow_power(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>,
+                 @builtin(local_invocation_index) li: u32) {
+    let block = wg.y * groups.x + wg.x;
+    if (block >= pt.glow.y) {
+        return;
+    }
+    let first = block * PT_GLOW_BLOCK + li * 4u;
+    var p = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var run = 0.0;
+    for (var k = 0u; k < 4u; k++) {
+        p[k] = pt_glow_power_of(first + k);
+        run += p[k];
+    }
+    pt_scan[li] = run;
+    workgroupBarrier();
+    pt_scan_group(li);
+    var before = pt_scan[li] - run;
+    for (var k = 0u; k < 4u; k++) {
+        let g = first + k;
+        if (g < pt.glow.x) {
+            before += p[k];
+            pt_glow[g] = vec2<f32>(p[k], before);
+        }
+    }
+    if (li == 255u) {
+        pt_glow[pt.glow.x + block] = vec2<f32>(pt_scan[255], 0.0);
+    }
+}
+
+// The table's second half: the blocks' running sums, by one group.
+@compute @workgroup_size(256)
+fn cs_glow_blocks(@builtin(local_invocation_index) li: u32) {
+    let tris = pt.glow.x;
+    let blocks = pt.glow.y;
+    let per = (blocks + 255u) / 256u;
+    let first = min(li * per, blocks);
+    let end = min(first + per, blocks);
+    var run = 0.0;
+    for (var k = first; k < end; k++) {
+        run += pt_glow[tris + k].x;
+    }
+    pt_scan[li] = run;
+    workgroupBarrier();
+    pt_scan_group(li);
+    var before = pt_scan[li] - run;
+    for (var k = first; k < end; k++) {
+        let sum = pt_glow[tris + k].x;
+        before += sum;
+        pt_glow[tris + k] = vec2<f32>(sum, before);
+    }
+}
+
+
 // ---- the pass ---------------------------------------------------------------------
 
 @compute @workgroup_size(8, 8)
@@ -1186,8 +1509,14 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         var given_off = select(m.emission, vec3<f32>(0.0), resin);
         if (PT_GLOW) {
             // The glow gives off light, which lights the rest of the model.
+            // Met by a bounce from a surface that also picked a glowing
+            // triangle to light it, weighed against that way of finding it.
             let glow = finish_glow(s, look.glow);
-            given_off = given_off * glow.dim + glow.emission;
+            var weight = 1.0;
+            if (picked_pdf > 0.0 && pt_glow_on()) {
+                weight = pt_mis(picked_pdf, pt_glow_pdf(h, h.t, dir));
+            }
+            given_off = given_off * glow.dim + glow.emission * weight;
             dim *= glow.dim;
         }
         var add = carried * given_off;
@@ -1197,6 +1526,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             guide = PtGuide(min((b.diffuse + b.f0) * dim, vec3<f32>(1.0)), b.n, h.t);
         }
         add += carried * pt_direct(b, h.at, lifted, h.geo, v);
+        if (PT_GLOW_LIGHTS) {
+            add += carried * pt_glow_direct(b, h.at, lifted, h.geo, v, width, spread);
+        }
         if (clamp_indirect > 0.0 && bounce > 0u) {
             add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
         }

@@ -185,6 +185,28 @@ Zane said on 2026-12-09 that his renders will mostly be biomechanical designs, n
 - Not done: a separate edge colour for metals (F82 tint). Its effect at these sizes is small next to lacquer and brushing.
 - Checks: shaders validated by naga (path, ray, raster), the look uniform layout test, and the GPU path test. `--look lacquer=1,lacquergloss=0.95,brushed=1,brushedway=around` for scripted pictures. The agent's `finish` command takes `lacquer`, `lacquer_gloss`, `brushed`, `brushed_way`.
 
+### Stage 2c: glowing parts as lights (tried, switched off)
+
+The idea: the glowing parts would light the rest of the model the way softboxes do. At each surface, one glowing triangle would be picked by how much light it gives, then a point on it, and a shadow ray sent to that point. Each bounce that meets the glow would be weighed against that pick by the power heuristic, so no light is counted twice. It is built, but off (`GLOW_LIGHTS` in path.rs, `PT_GLOW_LIGHTS` in path.wgsl). With it off, the card's compiler leaves the code out.
+
+- **What is there**:
+  - The pool also holds the positions.
+  - Each object's entry gains its matrix, and where its triangles start among all of them (`ObjectRef`, 64 bytes).
+  - Two passes make a table once a picture, and again only when the objects or the glow settings change (`cs_glow_power`: a group per 1024 triangles; `cs_glow_blocks`). Each triangle's light is the pattern at its middle, seen straight on and from low down, times its area.
+  - Sampling searches blocks, then the triangle, then the object (`pt_glow_pick`, `pt_glow_object`).
+  - `pt_hit_on` makes a hit from a triangle and barycentrics.
+  - `pt_glow_pdf` gives the pick's pdf for a bounce's hit.
+- **Why it is off**: on oni (Inner Light) and spikecraw (Energy Veins, Lava Cracks, Bioluminescent), it cost about a fifth more time for 2-3% less noise, so it loses at equal time. A diagnostic pass counted where the picks went:
+  - About 1% fell on a dark part of a pattern, so the table is right.
+  - 53-74% lay behind the surface being lit.
+  - Most of the rest were hidden by the model.
+  - About 1% reached the surface.
+  
+  A glow that covers the model lights each point from everywhere at once, and bounces already find the glow next to a surface well.
+- **What would make it pay**: picking by where the surface is and which way it faces, as Cycles' light tree does. A tree over the glowing triangles, with bounds and normal cones, would drop the facing-away picks and favour near ones. Hidden picks would stay. The table, `pt_hit_on` and the MIS plumbing are its starting point.
+- **Fixed along the way**: a still render with a moving glow (every preset moves) restarted its samples every frame, so a Path Traced render stopped at about 33 samples whatever was asked. The app's clock is now held at the moment Render was pressed while the samples are drawn (`Running::held_time`).
+- `--look glow=<preset>,glowspeed=0` (after the glow, which sets its own speed) holds a glow still, for comparing scripted pictures.
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.

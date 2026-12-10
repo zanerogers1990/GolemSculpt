@@ -63,7 +63,30 @@ pub struct PathParams {
     /// x the most light one bounce may add (0 for no limit), y 1 while the
     /// samples are summed for the denoiser.
     pub more: [f32; 4],
+    /// The glowing triangles' table: x the objects' triangles between them,
+    /// y in how many blocks, z how many objects, w 1 once it is made. The
+    /// pass sets it (`trace`).
+    pub glow: [u32; 4],
 }
+
+/// Whether glowing triangles are picked as lights (path.wgsl's
+/// `pt_glow_direct`), from a table of them made once a picture. Off: on the
+/// biomechanical models it was tried on (oni, spikecraw; Inner Light, Energy
+/// Veins, Lava Cracks, Bioluminescent) it took about a fifth longer for 2-3%
+/// less noise, a loss at equal time. The table was right (1% of picks fell
+/// on a dark part of a pattern), but a glow over the whole model lights it
+/// from everywhere at once: of the triangles picked by how much light they
+/// give, 53-74% lay behind the surface being lit and most of the rest were
+/// hidden by the model, so 1% of picks reached it. The bounces find the glow
+/// next to a surface well enough already. What would make it pay is picking
+/// by where the surface is and which way it faces (a light tree, as Cycles
+/// has), which this table and `pt_hit_on` are the start of.
+const GLOW_LIGHTS: bool = false;
+
+/// Triangles to a block of the glowing triangles' table (`PT_GLOW_BLOCK`).
+const GLOW_BLOCK: u64 = 1024;
+/// The most groups a side of a dispatch may have.
+const MOST_GROUPS: u64 = 65535;
 
 /// The pass's settings for a sample: `view_proj` the view as the sample
 /// draws it (moved a fraction of a pixel), `sample` its number,
@@ -76,6 +99,7 @@ pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
         more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, 0.0, 0.0],
+        glow: [0; 4],
     }
 }
 
@@ -109,9 +133,11 @@ pub struct Inputs<'a> {
     pub dfg: &'a wgpu::TextureView,
 }
 
-/// Every traced mesh's normals, curvature and faces one after another, and
-/// where each object's mesh starts among them; what they were made from.
+/// Every traced mesh's positions, normals, curvature and faces one after
+/// another, and each object's place among them and in the world; what they
+/// were made from; and the glowing triangles' table.
 struct Pool {
+    positions: wgpu::Buffer,
     normals: wgpu::Buffer,
     curv: wgpu::Buffer,
     corners: wgpu::Buffer,
@@ -120,15 +146,35 @@ struct Pool {
     room: (u64, u64, u64),
     /// The renderer's upload count and the meshes of the items, in order.
     made_from: Option<(u64, Vec<u64>)>,
+    /// The objects as placed (`objects`), and what they were made from: the
+    /// upload count, and each item's mesh and matrix.
+    placed: Vec<u8>,
+    /// Where each mesh starts among the vertices and corners.
+    bases: HashMap<u64, (u64, u64)>,
+    /// The objects' triangles between them, how many objects there are, and
+    /// the glowing triangles' table (`pt_glow`), with room for that many
+    /// and their blocks.
+    triangles: u64,
+    objects_count: u64,
+    glow: Option<(wgpu::Buffer, u64)>,
+    /// What the table was last made for (`placed` and the glow's
+    /// settings); none until it is made.
+    glow_made: Option<Vec<u8>>,
+    /// What it should be made for now.
+    glow_wanted: Vec<u8>,
 }
 
-/// One object's place in the pool; `ObjectRef` in path.wgsl.
+/// One object's place in the pool and in the world; `ObjectRef` in path.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct ObjectRef {
     vertex_base: u32,
     index_base: u32,
-    pad: [u32; 2],
+    /// Where its triangles start among every object's, and how many.
+    glow_base: u32,
+    triangles: u32,
+    /// Its matrix by rows, less the last.
+    rows: [[f32; 4]; 3],
 }
 
 /// Which build of the pass a picture needs: its finish and whether the glow
@@ -153,10 +199,15 @@ pub struct Path {
     layout: wgpu::PipelineLayout,
     /// The builds made so far, and those the card refused.
     pipelines: Vec<(Variant, wgpu::ComputePipeline)>,
+    /// For builds with the glow on, the two passes that make the glowing
+    /// triangles' table (`cs_glow_power`, `cs_glow_blocks`).
+    glow_pipelines: Vec<(Variant, [wgpu::ComputePipeline; 2])>,
     refused: Vec<Variant>,
     inputs: wgpu::BindGroupLayout,
     own: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
+    /// Bound where the glowing triangles' table goes while there is none.
+    token: wgpu::Buffer,
     pool: Option<Pool>,
     /// Where the pass writes, at the picture's size.
     out: Option<(wgpu::TextureView, (u32, u32))>,
@@ -224,6 +275,8 @@ impl Path {
                 buffer_entry(4, storage),
                 buffer_entry(5, wgpu::BufferBindingType::Uniform),
                 buffer_entry(7, wgpu::BufferBindingType::Storage { read_only: false }),
+                buffer_entry(8, storage),
+                buffer_entry(9, wgpu::BufferBindingType::Storage { read_only: false }),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: compute,
@@ -298,10 +351,18 @@ impl Path {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let token = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path glow token"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         Some(Path {
+            token,
             module,
             layout,
             pipelines: Vec::new(),
+            glow_pipelines: Vec::new(),
             refused: Vec::new(),
             inputs,
             own,
@@ -327,35 +388,49 @@ impl Path {
             return false;
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let constants = [("PT_FINISH", variant.finish as f64), ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 })];
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("path tracing"),
-            layout: Some(&self.layout),
-            module: &self.module,
-            entry_point: Some("cs_path"),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &constants,
-                // The pass shares no memory between its pixels.
-                zero_initialize_workgroup_memory: false,
-            },
-            cache: None,
-        });
+        let lights = variant.glow && GLOW_LIGHTS;
+        let constants = [
+            ("PT_FINISH", variant.finish as f64),
+            ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 }),
+            ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
+        ];
+        let make = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&self.layout),
+                module: &self.module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    // Every pass writes its group's shared memory before reading it.
+                    zero_initialize_workgroup_memory: false,
+                },
+                cache: None,
+            })
+        };
+        let pipeline = make("cs_path");
+        let glow = lights.then(|| [make("cs_glow_power"), make("cs_glow_blocks")]);
         if let Some(e) = pollster::block_on(scope.pop()) {
             log::warn!("the path tracing pass for {variant:?} could not be made: {e}");
             self.refused.push(variant);
             return false;
         }
         self.pipelines.push((variant, pipeline));
+        if let Some(glow) = glow {
+            self.glow_pipelines.push((variant, glow));
+        }
         true
     }
 
-    /// Copies the normals, curvature and faces of every mesh among `items`
-    /// into the pool, into `encoder` ahead of the pass, unless they are
-    /// there already. `uploads` is the renderer's upload count, which moves
-    /// whenever any mesh is sent again (and the acceleration structures are
-    /// built again with it, so the faces here match theirs). Gives back
-    /// whether the pool holds them all; a scene too large for one buffer is
-    /// left to the hybrid pass.
+    /// Copies the positions, normals, curvature and faces of every mesh
+    /// among `items` into the pool, into `encoder` ahead of the pass, unless
+    /// they are there already, and writes where each object stands.
+    /// `uploads` is the renderer's upload count, which moves whenever any
+    /// mesh is sent again (and the acceleration structures are built again
+    /// with it, so the faces here match theirs). `glow` is the glow's
+    /// settings: the glowing triangles' table is made again when they or
+    /// the objects change. Gives back whether the pool holds them all; a
+    /// scene too large for one buffer is left to the hybrid pass.
     pub fn prepare(
         &mut self,
         gpu: &Gpu,
@@ -363,17 +438,71 @@ impl Path {
         meshes: &HashMap<u64, MeshBuffers>,
         items: &[DrawItem],
         uploads: u64,
+        glow: &crate::look::FinishParams,
     ) -> bool {
         let wanted: Vec<u64> = items.iter().map(|i| i.mesh).collect();
-        if let Some(pool) = &self.pool {
-            if pool.made_from.as_ref().is_some_and(|(u, ids)| *u == uploads && *ids == wanted) {
-                return true;
-            }
+        let current =
+            self.pool.as_ref().is_some_and(|pool| pool.made_from.as_ref().is_some_and(|(u, ids)| *u == uploads && *ids == wanted));
+        if !current && !self.fill(gpu, encoder, meshes, &wanted, uploads) {
+            return false;
         }
-        // Where each mesh goes, each once however many objects show it.
+        let pool = self.pool.as_mut().unwrap();
+
+        // Where each object stands, and where its triangles start among all.
+        let mut placed = uploads.to_le_bytes().to_vec();
+        for item in items {
+            placed.extend_from_slice(&item.mesh.to_le_bytes());
+            placed.extend_from_slice(bytemuck::bytes_of(&item.model));
+        }
+        if pool.placed != placed {
+            let mut triangles = 0u64;
+            let table: Vec<ObjectRef> = items
+                .iter()
+                .map(|item| {
+                    let m = item.model;
+                    let rows = [
+                        [m[0][0], m[1][0], m[2][0], m[3][0]],
+                        [m[0][1], m[1][1], m[2][1], m[3][1]],
+                        [m[0][2], m[1][2], m[2][2], m[3][2]],
+                    ];
+                    let Some(&(v, i)) = pool.bases.get(&item.mesh) else {
+                        return ObjectRef { glow_base: triangles.min(u32::MAX as u64) as u32, rows, ..Default::default() };
+                    };
+                    let count = meshes.get(&item.mesh).map_or(0, |mesh| mesh.index_count as u64 / 3);
+                    let at = triangles;
+                    triangles += count;
+                    ObjectRef {
+                        vertex_base: v as u32,
+                        index_base: i as u32,
+                        glow_base: at.min(u32::MAX as u64) as u32,
+                        triangles: count.min(u32::MAX as u64) as u32,
+                        rows,
+                    }
+                })
+                .collect();
+            gpu.queue.write_buffer(&pool.objects, 0, bytemuck::cast_slice(&table));
+            pool.triangles = triangles;
+            pool.objects_count = items.len() as u64;
+            pool.placed = placed;
+        }
+        pool.glow_wanted = pool.placed.clone();
+        pool.glow_wanted.extend_from_slice(bytemuck::bytes_of(glow));
+        true
+    }
+
+    /// Fills the pool with the meshes `wanted` (each once however many
+    /// objects show it), making it larger first if it must be.
+    fn fill(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        meshes: &HashMap<u64, MeshBuffers>,
+        wanted: &[u64],
+        uploads: u64,
+    ) -> bool {
         let mut bases: HashMap<u64, (u64, u64)> = HashMap::new();
         let (mut vertices, mut corners) = (0u64, 0u64);
-        for id in &wanted {
+        for id in wanted {
             let Some(mesh) = meshes.get(id) else { continue };
             if mesh.index_count < 3 || bases.contains_key(id) {
                 continue;
@@ -407,34 +536,36 @@ impl Path {
                 })
             };
             self.pool = Some(Pool {
+                positions: make("path positions", (room.0 * 12).min(limit)),
                 normals: make("path normals", (room.0 * 12).min(limit)),
                 curv: make("path curvature", (room.0 * 4).min(limit)),
                 corners: make("path corners", (room.1 * 4).min(limit)),
                 objects: make("path objects", room.2 * std::mem::size_of::<ObjectRef>() as u64),
                 room,
                 made_from: None,
+                bases: HashMap::new(),
+                placed: Vec::new(),
+                triangles: 0,
+                objects_count: 0,
+                glow: None,
+                glow_made: None,
+                glow_wanted: Vec::new(),
             });
         }
         let pool = self.pool.as_mut().unwrap();
         for (id, &(vertex_base, index_base)) in &bases {
             let mesh = &meshes[id];
             let room = mesh.vertex_room as u64;
+            encoder.copy_buffer_to_buffer(&mesh.positions, 0, &pool.positions, vertex_base * 12, Some(room * 12));
             encoder.copy_buffer_to_buffer(&mesh.normals, 0, &pool.normals, vertex_base * 12, Some(room * 12));
             encoder.copy_buffer_to_buffer(&mesh.curv, 0, &pool.curv, vertex_base * 4, Some(room * 4));
             encoder.copy_buffer_to_buffer(&mesh.indices, 0, &pool.corners, index_base * 4, Some(mesh.index_count as u64 * 4));
         }
-        let table: Vec<ObjectRef> = wanted
-            .iter()
-            .map(|id| {
-                bases.get(id).map_or(ObjectRef::default(), |&(v, i)| ObjectRef {
-                    vertex_base: v as u32,
-                    index_base: i as u32,
-                    pad: [0; 2],
-                })
-            })
-            .collect();
-        gpu.queue.write_buffer(&pool.objects, 0, bytemuck::cast_slice(&table));
-        pool.made_from = Some((uploads, wanted));
+        pool.bases = bases;
+        pool.made_from = Some((uploads, wanted.to_vec()));
+        // The objects' table and the glowing triangles' table follow.
+        pool.placed.clear();
+        pool.glow_made = None;
         true
     }
 
@@ -453,9 +584,39 @@ impl Path {
         size: (u32, u32),
         variant: Variant,
     ) {
+        let device = &gpu.device;
+        // The glowing triangles' table: room for it, and whether it is to be
+        // made now (once a picture, or when the objects or the glow change).
+        let mut glow = [0u32; 4];
+        let mut make_glow = false;
+        if GLOW_LIGHTS
+            && variant.glow
+            && let Some(pool) = self.pool.as_mut()
+        {
+            let tris = pool.triangles;
+            let blocks = tris.div_ceil(GLOW_BLOCK);
+            let limit = device.limits().max_storage_buffer_binding_size as u64;
+            if tris > 0 && (tris + blocks) * 8 <= limit && tris + blocks < u32::MAX as u64 {
+                if pool.glow.as_ref().is_none_or(|(_, room)| *room < tris + blocks) {
+                    let room = (tris + blocks + (tris + blocks) / 4).min(limit / 8);
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("path glow"),
+                        size: room * 8,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    });
+                    pool.glow = Some((buffer, room));
+                    pool.glow_made = None;
+                }
+                glow = [tris as u32, blocks as u32, pool.objects_count as u32, 1];
+                make_glow = pool.glow_made.as_ref() != Some(&pool.glow_wanted);
+                if make_glow {
+                    pool.glow_made = Some(pool.glow_wanted.clone());
+                }
+            }
+        }
         let Some(pool) = &self.pool else { return };
         let Some((_, pipeline)) = self.pipelines.iter().find(|(v, _)| *v == variant) else { return };
-        let device = &gpu.device;
         if self.out.as_ref().is_none_or(|(_, s)| *s != size) {
             let view = device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -485,7 +646,8 @@ impl Path {
             self.sums = Some((buffer, size));
         }
         let sums = &self.sums.as_ref().unwrap().0;
-        gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
+        let params = PathParams { glow, ..*params };
+        gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let shared: Vec<wgpu::BindGroupEntry> = SHARED
             .iter()
             .map(|&(binding, _)| {
@@ -519,8 +681,29 @@ impl Path {
                 wgpu::BindGroupEntry { binding: 5, resource: self.params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(out) },
                 wgpu::BindGroupEntry { binding: 7, resource: sums.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: pool.positions.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: pool.glow.as_ref().map_or(&self.token, |(buffer, _)| buffer).as_entire_binding(),
+                },
             ],
         });
+        if make_glow
+            && let Some((_, [power, blocks])) = self.glow_pipelines.iter().find(|(v, _)| *v == variant)
+        {
+            // A group a block of triangles, laid out over two sides when
+            // there are more blocks than one side holds; then the blocks.
+            let groups = glow[1] as u64;
+            let across = groups.min(MOST_GROUPS);
+            for (pipeline, size) in [(power, (across as u32, groups.div_ceil(across) as u32)), (blocks, (1, 1))] {
+                let mut pass =
+                    encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path glow"), timestamp_writes: None });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &read, &[]);
+                pass.set_bind_group(1, &own, &[]);
+                pass.dispatch_workgroups(size.0, size.1, 1);
+            }
+        }
         {
             let mut pass =
                 encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path trace"), timestamp_writes: None });
@@ -689,8 +872,8 @@ mod tests {
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
         assert_eq!(params(&identity, 0, false, false).params[2], 0.0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 96);
-        assert_eq!(std::mem::size_of::<ObjectRef>(), 16);
+        assert_eq!(std::mem::size_of::<PathParams>(), 112);
+        assert_eq!(std::mem::size_of::<ObjectRef>(), 64);
     }
 
     /// Whether the pass is made on this card: the shader compiles for it and

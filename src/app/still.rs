@@ -39,8 +39,10 @@ pub(super) struct StillRun {
     /// What Intel's denoiser ran on, once it has; or why it could not.
     intel_ran: Option<Result<&'static str, String>>,
     path: PathBuf,
-    /// When Render was pressed.
+    /// When Render was pressed, and the app's clock then (`Running::time`):
+    /// a moving glow is drawn as it was at that moment.
     started: Instant,
+    clock: f64,
     /// Samples drawn so far, counting any drawn again after a change.
     drawn: u32,
     /// Samples the picture holds.
@@ -151,6 +153,7 @@ impl Running {
             intel_ran: None,
             path,
             started: Instant::now(),
+            clock: self.time(),
             drawn: 0,
             shown: 0,
             saved: None,
@@ -274,8 +277,10 @@ impl Running {
         self.renderer.ray_traced = run.traced;
         self.renderer.path_traced = run.path_traced;
         self.renderer.denoise = run.denoise;
+        self.held_time = Some(run.clock);
         let (done, drawn, shown) =
             self.draw_capture(&mut run.target, camera, run.samples, run.transparent, run.samples, FRAME_BUDGET);
+        self.held_time = None;
         self.renderer.ray_traced = false;
         self.renderer.path_traced = false;
         self.renderer.denoise = false;

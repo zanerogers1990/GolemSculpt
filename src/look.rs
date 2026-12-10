@@ -2511,6 +2511,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                     look.lighting = i;
                 }
             }
+            "glowspeed" => look.glow.speed = number.unwrap_or(1.0),
             "glow" => match GLOWS.iter().position(|p| p.id == value) {
                 Some(i) => look.pick_glow(i, size),
                 None => look.glow.on = false,

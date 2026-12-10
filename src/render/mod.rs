@@ -1343,7 +1343,7 @@ impl Renderer {
             && !painted.contains(&true)
             && self.ensure_path(gpu)
             && self.path.as_mut().unwrap().ready(&gpu.device, path::Variant::of(look))
-            && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count());
+            && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count(), &look.glow);
         // Summed for the denoiser while samples come, when there will be
         // enough of them.
         let denoising = path
