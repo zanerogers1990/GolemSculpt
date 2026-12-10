@@ -946,11 +946,25 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     // each sample, which smooths the edges as the samples add up).
     let ndc = vec2<f32>((f32(pixel.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) / f32(size.y) * 2.0);
     let near = pt.unproject * vec4<f32>(ndc, 1.0, 1.0);
-    let mid = pt.unproject * vec4<f32>(ndc, 0.5, 1.0);
     var origin = near.xyz / near.w;
-    var dir = normalize(mid.xyz / mid.w - origin);
-    // How wide the ray is: one pixel, growing with distance in perspective.
+    // The direction without taking one point from another: two points on
+    // the line of sight a little apart, far from the world's middle or with
+    // the near plane close, differ by less than their numbers can hold, and
+    // the rays came out in steps. In perspective the depth 0 point lies at
+    // infinity, and its first three numbers are the direction itself; in
+    // orthographic every ray runs along the depth column, backwards.
     let perspective = g.viewport.z > 0.0;
+    var dir: vec3<f32>;
+    if (perspective) {
+        dir = (pt.unproject * vec4<f32>(ndc, 0.0, 1.0)).xyz;
+    } else {
+        dir = -pt.unproject[2].xyz;
+    }
+    dir = normalize(dir);
+    if (dot(dir, g.cam_forward.xyz) < 0.0) {
+        dir = -dir;
+    }
+    // How wide the ray is: one pixel, growing with distance in perspective.
     var width = select(2.0 * look.cam_params.x / f32(size.y), 0.0, perspective);
     var spread = select(0.0, 2.0 * g.viewport.z / f32(size.y), perspective);
 

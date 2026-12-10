@@ -69,7 +69,9 @@ pub struct PathParams {
 /// draws it (moved a fraction of a pixel), `sample` its number,
 /// `transparent` no backdrop, `denoise` the samples summed for the denoiser.
 pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise: bool) -> PathParams {
-    let unproject = glam::Mat4::from_cols_array_2d(view_proj).inverse();
+    // Inverted in double precision: with the near plane close the matrix is
+    // far from even, and in single precision the rays it gives wander.
+    let unproject = glam::Mat4::from_cols_array_2d(view_proj).as_dmat4().inverse().as_mat4();
     PathParams {
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
