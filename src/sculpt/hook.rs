@@ -54,6 +54,21 @@
 //! to is walked out from it, a few edges deep. Which vertices are held does
 //! not depend on how the work was shared out, only the order they are found
 //! in, and what is kept for the next dab is put in order.
+//!
+//! That walk does not start from everything taken up again. A vertex the
+//! walk came to from inside the ring had every one of its neighbours taken
+//! hold of there and then, so a held vertex that was inside the last dab's
+//! ring has nothing but held vertices round it. The only edges that can lead
+//! anywhere new from what is taken up again are then the ones from what the
+//! last dab held outside its ring (its `rim`: the vertices it passed
+//! through), and the ones to what it held that this dab's ring has left
+//! behind. So those two are all the walk looks at before it carries on from
+//! whatever it finds: the same vertices held as by walking out from all of
+//! them, which went round every held vertex's neighbours at every dab, most
+//! of the cost of a big pull's hold, to find the few at its edge.
+//!
+//! That rests on the edges being the same as at the dab before. When they
+//! are not (`Mesh::topology_version`) the walk starts from everything.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -67,7 +82,7 @@ use crate::mesh::Mesh;
 #[derive(Default)]
 pub struct Hooked {
     /// What each copy held after its last dab.
-    held: Vec<(SymOp, Vec<u32>)>,
+    held: Vec<Held>,
     /// A flag per vertex: held by the copy of the dab in hand. Clear between
     /// dabs (each dab clears what it set).
     on: Vec<AtomicU64>,
@@ -76,6 +91,24 @@ pub struct Hooked {
     queue: Vec<u32>,
     /// The ring of the walk being found.
     found: Vec<u32>,
+    /// What the copy of the dab in hand holds outside its ring.
+    rim: Vec<u32>,
+    /// What the copy held after its last dab and has not taken up again.
+    gone: Vec<u32>,
+    /// The mesh's edges as the dab in hand found them.
+    edges: u64,
+}
+
+/// What one copy of a pull held after its last dab.
+struct Held {
+    copy: SymOp,
+    /// Every vertex, in order.
+    verts: Vec<u32>,
+    /// Those of them that were outside the dab's ring: the only ones that
+    /// can have a neighbour the copy does not hold (see the module docs).
+    rim: Vec<u32>,
+    /// `Mesh::topology_version` at that dab.
+    edges: u64,
 }
 
 /// A ring of the walk this long or longer is shared out between threads.
@@ -90,13 +123,16 @@ impl Hooked {
     /// rule above). `leaves` are the leaves the copy reaches, where a copy
     /// with nothing of that left looks for the vertex nearest its centre.
     pub fn take_hold(&mut self, mesh: &Mesh, radius: f32, d: &Dab, leaves: &[u32]) {
-        let Hooked { held, on, queue, found } = self;
+        let Hooked { held, on, queue, found, rim, gone, edges } = self;
         let words = mesh.vertex_count().div_ceil(64);
         if on.len() < words {
             on.resize_with(words, || AtomicU64::new(0));
         }
         let on = &on[..];
         queue.clear();
+        rim.clear();
+        gone.clear();
+        *edges = mesh.topology_version();
         let (centre, r2) = (d.center, radius * radius);
         let inside = |v: u32| !(mesh.positions[v as usize].distance_squared(centre) >= r2);
         // A vertex dynamic topology merged away joins nothing.
@@ -111,13 +147,18 @@ impl Hooked {
             }
             return;
         }
-        if let Some((_, before)) = held.iter().find(|(copy, _)| *copy == d.copy) {
-            each_found(before, queue, |v, out| {
-                if inside(v) && joins(v) && claim(on, v) {
+        let before = held.iter().find(|held| held.copy == d.copy);
+        if let Some(before) = before {
+            each_found(&before.verts, queue, gone, |v, out, gone| {
+                if !(inside(v) && joins(v)) {
+                    gone.push(v);
+                } else if claim(on, v) {
                     out.push(v);
                 }
             });
         }
+        // Where the walk carries on from.
+        let mut from = 0;
         if queue.is_empty() {
             // Nothing held, or nothing of it left inside the ring: hold of
             // the surface under the tip, as at the start of a stroke.
@@ -135,16 +176,46 @@ impl Hooked {
                 claim(on, v);
                 queue.push(v);
             }
+        } else if let Some(before) = before.filter(|before| before.edges == *edges) {
+            // The two places anything new can be reached from (see the
+            // module docs), and not everything taken up again.
+            from = queue.len();
+            found.clear();
+            // What was held outside the last ring and is inside this one.
+            // (Asked of the ring, not of the flags: one that is still
+            // outside may be found by a neighbour while this runs.)
+            each_found(&before.rim, found, rim, |v, out, _| {
+                if inside(v) && joins(v) {
+                    for &o in mesh.neighbours(v) {
+                        if claim(on, o) {
+                            out.push(o);
+                        }
+                    }
+                }
+            });
+            // What was held and is not taken up again: held still if it is
+            // next to something held inside the ring, which walking out
+            // from that neighbour would find. One the ring only now took in
+            // is flagged already; one found while this runs is outside the
+            // ring, and so does not count here whenever it is seen.
+            each_found(gone, found, rim, |v, out, _| {
+                if mesh.neighbours(v).iter().any(|&o| held_now(on, o) && inside(o)) && claim(on, v) {
+                    out.push(v);
+                }
+            });
+            queue.extend_from_slice(found);
         }
         // Out from what is held so far, a ring of edges at a time. An edge
         // with an end inside the ring is walked; one with both ends outside
         // it is not.
-        let mut from = 0;
         while from < queue.len() {
             let to = queue.len();
             found.clear();
-            each_found(&queue[from..to], found, |v, out| {
+            each_found(&queue[from..to], found, rim, |v, out, rim| {
                 let from_inside = inside(v);
+                if !from_inside {
+                    rim.push(v);
+                }
                 for &o in mesh.neighbours(v) {
                     if (from_inside || inside(o)) && claim(on, o) {
                         out.push(o);
@@ -159,7 +230,7 @@ impl Hooked {
     /// Whether the copy of the dab in hand holds vertex `v`.
     #[inline]
     pub fn holds(&self, v: u32) -> bool {
-        self.on[v as usize >> 6].load(Ordering::Relaxed) & bit(v) != 0
+        held_now(&self.on, v)
     }
 
     /// Whether the copy of the dab in hand holds anything at all.
@@ -170,7 +241,7 @@ impl Hooked {
     /// Once the copy's dab is done: keeps what it held for its next dab, and
     /// clears the flags for the next copy.
     pub fn keep(&mut self, copy: SymOp) {
-        let Hooked { held, on, queue, .. } = self;
+        let Hooked { held, on, queue, rim, edges, .. } = self;
         let on = &on[..];
         // In order, so that the threads taking it up at the next dab, and
         // clearing it here, each work on a run of flags of their own: spread
@@ -201,11 +272,17 @@ impl Hooked {
                 queue.par_iter().with_min_len(RUN).for_each(clear);
             }
         }
-        match held.iter_mut().find(|(c, _)| *c == copy) {
-            Some((_, before)) => std::mem::swap(before, queue),
+        // In order as well, for the threads that take it up at the next dab.
+        rim.sort_unstable();
+        match held.iter_mut().find(|held| held.copy == copy) {
+            Some(before) => {
+                std::mem::swap(&mut before.verts, queue);
+                std::mem::swap(&mut before.rim, rim);
+                before.edges = *edges;
+            }
             // Still nothing found: the next dab looks again.
             None if queue.is_empty() => {}
-            None => held.push((copy, std::mem::take(queue))),
+            None => held.push(Held { copy, verts: std::mem::take(queue), rim: std::mem::take(rim), edges: *edges }),
         }
     }
 }
@@ -256,25 +333,32 @@ pub(super) fn read_off(words: &[AtomicU64], base: usize, out: &mut [u32]) -> boo
 }
 
 /// Runs `find` over every vertex of `ring`, on all threads if it is long
-/// enough, adding what it finds to `out`.
-fn each_found(ring: &[u32], out: &mut Vec<u32>, find: impl Fn(u32, &mut Vec<u32>) + Sync) {
+/// enough, adding what it finds to `out` and what it sets aside to `aside`,
+/// each in the ring's order.
+fn each_found(
+    ring: &[u32],
+    out: &mut Vec<u32>,
+    aside: &mut Vec<u32>,
+    find: impl Fn(u32, &mut Vec<u32>, &mut Vec<u32>) + Sync,
+) {
     if ring.len() < PAR_RING {
         for &v in ring {
-            find(v, out);
+            find(v, out, aside);
         }
     } else {
-        let runs: Vec<Vec<u32>> = ring
+        let runs: Vec<(Vec<u32>, Vec<u32>)> = ring
             .par_chunks(RUN)
             .map(|run| {
-                let mut found = Vec::new();
+                let (mut found, mut aside) = (Vec::new(), Vec::new());
                 for &v in run {
-                    find(v, &mut found);
+                    find(v, &mut found, &mut aside);
                 }
-                found
+                (found, aside)
             })
             .collect();
-        for run in runs {
-            out.extend(run);
+        for (found, set_aside) in runs {
+            out.extend(found);
+            aside.extend(set_aside);
         }
     }
 }
@@ -282,6 +366,12 @@ fn each_found(ring: &[u32], out: &mut Vec<u32>, find: impl Fn(u32, &mut Vec<u32>
 #[inline]
 fn bit(v: u32) -> u64 {
     1 << (v & 63)
+}
+
+/// Whether vertex `v`'s flag is set.
+#[inline]
+fn held_now(on: &[AtomicU64], v: u32) -> bool {
+    on[v as usize >> 6].load(Ordering::Relaxed) & bit(v) != 0
 }
 
 /// Sets vertex `v`'s flag; whether it was clear (so this is the one walk
