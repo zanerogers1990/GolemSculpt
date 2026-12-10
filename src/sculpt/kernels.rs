@@ -632,6 +632,11 @@ pub struct Scratch {
     pub(super) starts: Vec<usize>,
     /// The leaves under the dabs of a frame, for Clay's finishing pass.
     frame_leaves: Vec<u32>,
+    /// The vertices that pass has any weight on, in order, and the weights.
+    live: Vec<u32>,
+    live_weights: Vec<f32>,
+    /// Those of them a pass of it moves (where to is in `targets`).
+    movers: Vec<u32>,
     /// For the walk over mirror images that can meet
     /// (`Sculptor::apply_symmetric`): what they have done to each vertex
     /// between them.
@@ -1813,6 +1818,69 @@ fn stepped_passes(
     }
 }
 
+/// [`relax_passes`] for the vertices `verts`, in ascending order, each with
+/// its weight in `weights`: Clay's finishing pass, whose weights lie on the
+/// rim of its dabs and where the surface is sharply curved, so that most of
+/// what is under the dabs has a little weight and goes nowhere. A pass works
+/// out where each listed vertex goes from where they all are, as a pass over
+/// the leaves does, and keeps the ones that go further than `min_move2`
+/// (squared); only those are then offered to the mesh to be moved, which
+/// reads the whole of a vertex to do it. The same vertices to the same
+/// places as [`relax_passes`] takes them. `movers` and `to` are scratch.
+fn listed_passes(
+    mesh: &mut Mesh,
+    verts: &[u32],
+    weights: &[f32],
+    amount: f32,
+    min_move2: f32,
+    movers: &mut Vec<u32>,
+    to: &mut Vec<Vec3>,
+) {
+    /// How many vertices of the list one task takes.
+    const RUN: usize = 2048;
+    let full = amount.floor() as usize;
+    let frac = amount - full as f32;
+    let passes = full + usize::from(frac > 0.001);
+    for pass in 0..passes {
+        let factor = if pass < full { 1.0 } else { frac };
+        movers.clear();
+        to.clear();
+        {
+            let mesh = &*mesh;
+            let aim = |verts: &[u32], weights: &[f32], movers: &mut Vec<u32>, to: &mut Vec<Vec3>| {
+                for (&v, &w) in verts.iter().zip(weights) {
+                    let pos = mesh.positions[v as usize];
+                    let Some(mean) = neighbour_mean(mesh, v) else { continue };
+                    let new = pos + (mean - pos) * (w * factor).clamp(0.0, 1.0);
+                    if new.distance_squared(pos) > min_move2 {
+                        movers.push(v);
+                        to.push(new);
+                    }
+                }
+            };
+            if verts.len() < PAR_MIN {
+                aim(verts, weights, movers, to);
+            } else {
+                let runs: Vec<(Vec<u32>, Vec<Vec3>)> = verts
+                    .par_chunks(RUN)
+                    .zip(weights.par_chunks(RUN))
+                    .map(|(verts, weights)| {
+                        let (mut movers, mut to) = (Vec::new(), Vec::new());
+                        aim(verts, weights, &mut movers, &mut to);
+                        (movers, to)
+                    })
+                    .collect();
+                for (run_movers, run_to) in runs {
+                    movers.extend(run_movers);
+                    to.extend(run_to);
+                }
+            }
+        }
+        let to = &*to;
+        mesh.move_listed(movers, |k, _| Some(to[k]));
+    }
+}
+
 /// The most passes one Smooth dab makes (Blender's `iteration_strengths`).
 pub(super) const SMOOTH_MOST_PASSES: f32 = 4.0;
 
@@ -2865,45 +2933,70 @@ pub fn clay_relax(
     }
     let timed = prof::scope(prof::Stage::Finish);
     let mut leaves = std::mem::take(&mut scratch.frame_leaves);
-    let Scratch { weights, starts, .. } = scratch;
+    let Scratch { live, live_weights, movers, targets, .. } = scratch;
     leaves.clear();
     mesh.bvh.leaves_in_spheres(centres.iter().map(|c| (c.at, c.radius)), &mut leaves);
     leaves.sort_unstable();
-    let total = layout(mesh, &leaves, starts);
-    weights.resize(total, 0.0);
+    // The vertices the pass has any weight on, in order, and their weights:
+    // what its passes walk, and not every vertex of every leaf under the
+    // dabs once for its target and once more to be moved.
+    live.clear();
+    live_weights.clear();
     {
         let (mesh, leaves) = (&*mesh, &leaves[..]);
         let hidden = mesh.hidden_vertices();
         // The first dab's size, which the search for the deepest starts from
         // whichever centres a leaf keeps (see `relax_weight`).
         let first = centres[0].radius;
-        each_stretch(&mut weights[..total], starts, |k, part| {
-            let leaf = &mesh.bvh.leaves[leaves[k] as usize];
-            let bounds = mesh.bvh.leaf_box(leaves[k]);
+        let weigh = |run: &[u32], verts: &mut Vec<u32>, weights: &mut Vec<f32>| {
             NEAR.with_borrow_mut(|near| {
-                near.clear();
-                near.extend(centres.iter().filter(|c| bounds.dist_sq(c.at) <= (c.radius * CULL_MARGIN).powi(2)));
-                for (slot, v) in part.iter_mut().zip(leaf.vert_start..leaf.vert_end) {
-                    *slot = if hidden.is_some_and(|hidden| hidden[v as usize]) {
-                        0.0
-                    } else {
-                        relax_weight(mesh, p.front_facing, near, first, base, v)
-                    };
+                for &l in run {
+                    let leaf = &mesh.bvh.leaves[l as usize];
+                    let bounds = mesh.bvh.leaf_box(l);
+                    near.clear();
+                    near.extend(centres.iter().filter(|c| bounds.dist_sq(c.at) <= (c.radius * CULL_MARGIN).powi(2)));
+                    for v in leaf.vert_start..leaf.vert_end {
+                        if hidden.is_some_and(|hidden| hidden[v as usize]) {
+                            continue;
+                        }
+                        let w = relax_weight(mesh, p.front_facing, near, first, base, v);
+                        if w > 0.0 {
+                            verts.push(v);
+                            weights.push(w);
+                        }
+                    }
                 }
             });
-        });
+        };
+        let owned_by = |run: &[u32]| -> usize { run.iter().map(|&l| owned(&mesh.bvh.leaves[l as usize]).len()).sum() };
+        if owned_by(leaves) < PAR_MIN {
+            weigh(leaves, live, live_weights);
+        } else {
+            // A run of leaves to a task, and the runs put end to end in
+            // their order: the list is the same however they were shared out.
+            let runs: Vec<(Vec<u32>, Vec<f32>)> = leaves
+                .par_chunks(64)
+                .map(|run| {
+                    let most = owned_by(run);
+                    let (mut verts, mut weights) = (Vec::with_capacity(most), Vec::with_capacity(most));
+                    weigh(run, &mut verts, &mut weights);
+                    (verts, weights)
+                })
+                .collect();
+            for (verts, weights) in runs {
+                live.extend(verts);
+                live_weights.extend(weights);
+            }
+        }
     }
     let amount = (relax * 4.0 * dab_count as f32).min(16.0);
     let min_move = object_size / 20_000.0;
-    relax_passes(mesh, &leaves, scratch, amount, min_move * min_move);
+    listed_passes(mesh, live, live_weights, amount, min_move * min_move, movers, targets);
     // A vertex the stroke found on a mirror plane stays on it
     // (`share::held_on`): `images` are the stroke's mirror images.
     if !images.is_empty() {
-        let (weights, on_plane) = (&scratch.weights, super::share::on_plane(p.radius));
-        mesh.move_vertices(&leaves, |at, vt| {
-            if weights[at] <= 0.0 {
-                return None;
-            }
+        let on_plane = super::share::on_plane(p.radius);
+        mesh.move_listed(live, |_, vt| {
             let held = super::share::held_on(images, vt.start, vt.pos, on_plane);
             (held != vt.pos).then_some(held)
         });
