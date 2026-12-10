@@ -86,6 +86,11 @@ pub struct Mesh {
     stroke_leaves: BitSet,
 
     pending_normals: BitSet,
+    /// The leaves whose neighbours are in `pending_normals` on their
+    /// account, since it was last emptied: a leaf that moves again before
+    /// then (the dabs of one frame mostly lie on each other) has nothing
+    /// more to tell them.
+    spread: BitSet,
     /// Where each leaf starts in the order `edit_leaves` counts vertices.
     edit_starts: Vec<usize>,
     dirty_pos: BitSet,
@@ -385,6 +390,7 @@ impl Mesh {
             touched: Vec::new(),
             stroke_leaves: BitSet::with_len(leaf_count),
             pending_normals: BitSet::with_len(leaf_count),
+            spread: BitSet::with_len(leaf_count),
             edit_starts: Vec::new(),
             dirty_pos: BitSet::with_len(leaf_count),
             dirty_nrm: BitSet::with_len(leaf_count),
@@ -547,6 +553,7 @@ impl Mesh {
             *n = Self::vertex_normal(positions, indices, vt.row(v), *n);
         });
         self.pending_normals.clear();
+        self.spread.clear();
         let leaves = self.bvh.leaves.len();
         self.dirty_pos.set_all(leaves);
         self.dirty_nrm.set_all(leaves);
@@ -1088,6 +1095,10 @@ impl Mesh {
         // A moved vertex also changes the normals of neighbours owned by
         // adjacent leaves.
         for &l in leaves {
+            if self.spread.get(l as usize) {
+                continue;
+            }
+            self.spread.set(l as usize);
             for &o in self.bvh.leaf_neighbours(l) {
                 self.pending_normals.set(o as usize);
             }
@@ -1131,6 +1142,7 @@ impl Mesh {
         let mut leaves = Vec::new();
         self.pending_normals.for_each(|l| leaves.push(l as u32));
         self.pending_normals.clear();
+        self.spread.clear();
         {
             let positions = &self.positions;
             let indices = &self.indices;

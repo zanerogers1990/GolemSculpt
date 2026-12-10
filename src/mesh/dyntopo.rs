@@ -1801,6 +1801,7 @@ impl Mesh {
         for set in [
             &mut self.stroke_leaves,
             &mut self.pending_normals,
+            &mut self.spread,
             &mut self.dirty_pos,
             &mut self.dirty_nrm,
             &mut self.dirty_mask,
@@ -1808,6 +1809,9 @@ impl Mesh {
         ] {
             set.grow(leaves);
         }
+        // Which leaves neighbour which has changed: a leaf that moves again
+        // tells its neighbours again.
+        self.spread.clear();
         // The new vertices have never been sent to the renderer.
         for leaf in housed.start as usize..housed.end as usize {
             self.dirty_pos.set(leaf);
@@ -2110,6 +2114,7 @@ impl Mesh {
         for set in [
             &mut self.stroke_leaves,
             &mut self.pending_normals,
+            &mut self.spread,
             &mut self.dirty_pos,
             &mut self.dirty_nrm,
             &mut self.dirty_mask,
