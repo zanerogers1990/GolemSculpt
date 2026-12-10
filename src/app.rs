@@ -187,7 +187,8 @@ pub struct Args {
     /// `render_scale` times the window's size, `render_samples` samples,
     /// `render_transparent` no backdrop and `render_no_rays` without ray
     /// tracing, or `render_path` path traced (denoised unless
-    /// `render_no_denoise`).
+    /// `render_no_denoise`, with the built-in denoiser only if
+    /// `render_quick_denoise`).
     pub render_picture: Option<PathBuf>,
     pub render_scale: Option<u32>,
     pub render_samples: Option<u32>,
@@ -195,6 +196,7 @@ pub struct Args {
     pub render_no_rays: bool,
     pub render_path: bool,
     pub render_no_denoise: bool,
+    pub render_quick_denoise: bool,
     /// Import this picture as a matcap and shade with it, by the routine
     /// under Import Matcap (for visual checks; no file box is opened).
     pub demo_matcap: Option<PathBuf>,

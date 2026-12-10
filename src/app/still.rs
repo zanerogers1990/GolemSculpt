@@ -32,6 +32,12 @@ pub(super) struct StillRun {
     traced: bool,
     path_traced: bool,
     denoise: bool,
+    /// With `denoise`: Intel's denoiser (render/oidn.rs), if its files are there.
+    intel: bool,
+    /// While Intel's denoiser works on a worker thread: its result goes here.
+    denoising: Option<Arc<Mutex<Option<Denoised>>>>,
+    /// What Intel's denoiser ran on, once it has; or why it could not.
+    intel_ran: Option<Result<&'static str, String>>,
     path: PathBuf,
     /// When Render was pressed.
     started: Instant,
@@ -44,6 +50,20 @@ pub(super) struct StillRun {
     cancelled: bool,
     /// A render Claude asked for: answered when the picture is written, or it fails or is cancelled.
     reply: Option<Sender<Reply>>,
+}
+
+/// Intel's denoiser's result: the picture's light, denoised, and what it ran on.
+type Denoised = Result<(Vec<f32>, &'static str), String>;
+
+impl StillRun {
+    /// Whether the picture, now it has all its samples, goes to Intel's denoiser.
+    fn for_intel(&self) -> bool {
+        self.path_traced
+            && self.denoise
+            && self.intel
+            && self.shown >= crate::render::DENOISE_LEAST_SAMPLES
+            && crate::render::oidn::present()
+    }
 }
 
 /// Where rendered pictures go: the Sculpt folder in the user's Pictures.
@@ -86,6 +106,7 @@ impl Running {
                 s.ray_traced = !self.args.render_no_rays;
                 s.path_traced = self.args.render_path && s.ray_traced;
                 s.denoise = !self.args.render_no_denoise;
+                s.intel = !self.args.render_quick_denoise;
                 self.start_still(Some(path));
             }
         }
@@ -114,7 +135,7 @@ impl Running {
         // window's shape, so the same lens frames the same view.
         let (shot, fov_y) = (self.artist_shot(), self.doc.camera.fov_y);
         let still = &mut self.doc.still;
-        still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false });
+        still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false, denoising: false });
         still.status.clear();
         self.still = Some(StillRun {
             target: Target::new(&self.gpu, size),
@@ -125,6 +146,9 @@ impl Running {
             traced: settings.ray_traced && self.gpu.rays,
             path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
             denoise: settings.denoise,
+            intel: settings.intel,
+            denoising: None,
+            intel_ran: None,
             path,
             started: Instant::now(),
             drawn: 0,
@@ -166,6 +190,32 @@ impl Running {
             }
             return;
         }
+        // Intel's denoiser at work: once it is done, its picture in place of
+        // the built-in denoiser's (kept, should it fail), then saved.
+        if let Some(slot) = run.denoising.clone() {
+            let outcome = slot.lock().ok().and_then(|mut s| s.take());
+            let Some(outcome) = outcome else {
+                self.still = Some(run);
+                return;
+            };
+            run.denoising = None;
+            self.doc.still.progress =
+                Some(Progress { samples: run.shown, total: run.samples, saving: true, denoising: false });
+            run.intel_ran = Some(match outcome {
+                Ok((light, on)) => {
+                    let look = &self.doc.opts.look;
+                    self.renderer.show_denoised(&self.gpu, &mut run.target.side, &run.target.view, &light, run.target.size, look);
+                    Ok(on)
+                }
+                Err(e) => {
+                    log::warn!("Intel's denoiser: {e}");
+                    Err(e)
+                }
+            });
+            self.save_still(&mut run);
+            self.still = Some(run);
+            return;
+        }
         if let Some(saved) = &run.saved {
             let outcome = saved.lock().ok().and_then(|mut s| s.take());
             let Some(outcome) = outcome else {
@@ -179,13 +229,16 @@ impl Running {
                     let name = run.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let place = run.path.parent().map(|p| capture::tail(p, 2)).unwrap_or_default();
                     let (w, h) = run.target.size;
-                    let traced = match (run.traced, run.path_traced) {
-                        (true, true) if run.denoise && run.shown >= crate::render::DENOISE_LEAST_SAMPLES => {
-                            ", path traced, denoised"
+                    let denoised = run.denoise && run.shown >= crate::render::DENOISE_LEAST_SAMPLES;
+                    let traced = match (run.traced, run.path_traced, &run.intel_ran) {
+                        (true, true, Some(Ok(on))) => format!(", path traced, denoised by Intel's denoiser on {on}"),
+                        (true, true, Some(Err(e))) => {
+                            format!(", path traced, denoised by the built-in denoiser as Intel's failed: {e}")
                         }
-                        (true, true) => ", path traced",
-                        (true, false) => ", ray traced",
-                        _ => "",
+                        (true, true, None) if denoised => ", path traced, denoised".into(),
+                        (true, true, _) => ", path traced".into(),
+                        (true, false, _) => ", ray traced".into(),
+                        _ => String::new(),
                     };
                     still.status = format!("Saved {name} ({w} x {h}, {} samples{traced}) in {place}", run.shown);
                     still.status_ok = true;
@@ -229,26 +282,68 @@ impl Running {
         run.drawn += drawn;
         run.shown = shown.min(run.samples);
         let finished = done || run.drawn >= run.samples.saturating_mul(4);
-        self.doc.still.progress = Some(Progress { samples: run.shown, total: run.samples, saving: finished });
+        let intel = finished && run.for_intel();
+        self.doc.still.progress =
+            Some(Progress { samples: run.shown, total: run.samples, saving: finished, denoising: intel });
+        if intel {
+            // The samples' sums read back, and Intel's denoiser run on them
+            // on a worker thread; the picture is saved once it is done.
+            if let Some(sums) = self.renderer.read_path_sums(&self.gpu, run.target.size) {
+                self.renderer.release_rays();
+                let (size, samples) = (run.target.size, run.shown.max(1) as f32);
+                let slot = Arc::new(Mutex::new(None));
+                let into = slot.clone();
+                rayon::spawn(move || {
+                    let outcome = intel_denoise(&sums, size, samples);
+                    if let Ok(mut slot) = into.lock() {
+                        *slot = Some(outcome);
+                    }
+                });
+                run.denoising = Some(slot);
+                self.still = Some(run);
+                return;
+            }
+        }
         if finished {
             self.renderer.release_rays();
-            let picture = crate::render::read_texture_as(&self.gpu, &run.target.texture, run.transparent);
-            let slot = Arc::new(Mutex::new(None));
-            let (into, path, transparent) = (slot.clone(), run.path.clone(), run.transparent);
-            rayon::spawn(move || {
-                // Opaque pictures without the unused channel: a quarter less to write.
-                let written = if transparent {
-                    picture.save(&path)
-                } else {
-                    image::DynamicImage::ImageRgba8(picture).into_rgb8().save(&path)
-                };
-                let outcome = written.map_err(|e| format!("Could not write {}: {e}", path.display()));
-                if let Ok(mut slot) = into.lock() {
-                    *slot = Some(outcome);
-                }
-            });
-            run.saved = Some(slot);
+            self.save_still(&mut run);
         }
         self.still = Some(run);
     }
+
+    /// Reads the finished picture back and writes its PNG on a worker thread.
+    fn save_still(&mut self, run: &mut StillRun) {
+        let picture = crate::render::read_texture_as(&self.gpu, &run.target.texture, run.transparent);
+        let slot = Arc::new(Mutex::new(None));
+        let (into, path, transparent) = (slot.clone(), run.path.clone(), run.transparent);
+        rayon::spawn(move || {
+            // Opaque pictures without the unused channel: a quarter less to write.
+            let written = if transparent {
+                picture.save(&path)
+            } else {
+                image::DynamicImage::ImageRgba8(picture).into_rgb8().save(&path)
+            };
+            let outcome = written.map_err(|e| format!("Could not write {}: {e}", path.display()));
+            if let Ok(mut slot) = into.lock() {
+                *slot = Some(outcome);
+            }
+        });
+        run.saved = Some(slot);
+    }
+}
+
+/// Intel's denoiser on a path-traced picture of `size`, from the sums of
+/// its `samples` samples (path.wgsl's `pt_sums`, twelve floats a pixel):
+/// its average light, guided by the average colour and normal of what the
+/// camera's ray first met.
+fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
+    let pixels = sums.len() / 12;
+    let (mut light, mut albedo, mut normal) =
+        (Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3));
+    for p in sums.chunks_exact(12) {
+        light.extend([p[0], p[1], p[2]].map(|v| (v / samples).max(0.0)));
+        albedo.extend([p[4], p[5], p[6]].map(|v| (v / samples).clamp(0.0, 1.0)));
+        normal.extend([p[8], p[9], p[10]].map(|v| (v / samples).clamp(-1.0, 1.0)));
+    }
+    crate::render::oidn::denoise(size, &light, &albedo, &normal)
 }

@@ -477,7 +477,7 @@ impl Path {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("path sums"),
                 size: pixels * super::denoise::SUMS,
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             self.sums = Some((buffer, size));
@@ -567,6 +567,48 @@ impl Path {
         {
             self.denoise.run(gpu, encoder, sums, size, samples, target);
         }
+    }
+
+    /// The sums of a picture of `size` (path.wgsl's `pt_sums`: twelve floats
+    /// a pixel), read back from the card, for Intel's denoiser (oidn.rs).
+    /// Waits for the card.
+    pub fn read_sums(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<f32>> {
+        let (sums, at) = self.sums.as_ref()?;
+        if *at != size || !Self::can_denoise(&gpu.device, size) {
+            return None;
+        }
+        let bytes = size.0 as u64 * size.1 as u64 * super::denoise::SUMS;
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path sums read"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(sums, 0, &staging, 0, bytes);
+        gpu.queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (send, mapped) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
+        mapped.recv().ok()?.ok()?;
+        let data = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range().ok()?).to_vec();
+        staging.unmap();
+        Some(data)
+    }
+
+    /// Puts `light`, denoised by Intel's denoiser, into `target`'s colour.
+    pub fn show_light(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        light: &[f32],
+        size: (u32, u32),
+        target: &wgpu::TextureView,
+    ) {
+        self.denoise.show(gpu, encoder, light, size, target);
     }
 
     /// Lets go of the pool and the pass's picture once a render is done.

@@ -2857,6 +2857,7 @@ dependencies = [
  "env_logger",
  "glam",
  "image",
+ "libloading",
  "log",
  "miniz_oxide 0.8.9",
  "naga",

@@ -156,9 +156,19 @@ Copy each painted mesh's paint composite into the same shared buffers, and run t
 
 Measured on oni (clay, against 16,384 samples): 256 samples denoised 5.36e-3 against 7.66e-3 raw, as clean as 512 raw samples. 64 samples: 8.28e-3 against 10.07e-3. No added darkening (bias -0.4e-3, as raw). Tried and left out: stronger smoothing, lower normal power, no brightness test, which all lost detail. Glass inside a detailed model gains least (what shows through it is not in the guides).
 
-**Next: Intel Open Image Denoise as the high-quality choice.** It needs its DLLs downloaded (Zane's word first), loaded at run time if present, with the built-in one as the fallback. It should give a 1024-sample look from 64-128 samples.
+**Intel Open Image Denoise, the better choice (2026-12-09).** Version 2.5.1, Intel's own Windows release (checked against its published SHA-256), loaded at run time from an `oidn` folder beside the exe (`render/oidn.rs`, libloading, no link-time tie); `tools/fetch-oidn.ps1 -Exe <sculpt.exe>` fills the folder (78 MB: its libraries and licences). Where the folder is, the card shows **Best Denoiser (Intel)** under Denoise (on by default); `--render-quick-denoise` and the agent's `intel_denoiser` choose the built-in one. Without the folder, or if it fails, the built-in denoiser's picture is kept and the status line says why.
 
-Intel Open Image Denoise (Apache 2.0, the one Blender uses) on the CPU or GPU. It works from the averaged colour and also takes first-hit albedo and normal (written by the path pass) as guides. It runs once at the end of a render: a clean picture from 64-128 samples instead of 1024+. Choose between the `oidn` crate with the prebuilt DLL shipped beside the exe, or a small built-in fallback (SVGF-style à-trous filter) if the DLL is unwanted.
+At the last sample the path pass's sums are read back (48 bytes a pixel). A worker thread averages them into light, first-hit colour and normal and runs OIDN's RT filter (HDR, clean guides, high quality); the card says Denoising. The result goes into the scene picture in place of the average, and bloom, vignette and the tone curve run again before the PNG is written. It runs on CUDA on the RTX 4090 (HIP, SYCL or the processor elsewhere). That adds about 0.2-0.25 s to a 1280x800 render, the library's start included.
+
+Measured on oni (clay, against 16,384 samples):
+
+| | 64 samples | 256 samples |
+|---|---|---|
+| Raw | 10.07e-3 | 7.66e-3 |
+| Built-in | 8.28e-3 | 5.36e-3 |
+| Intel | 6.96e-3 | 4.95e-3 |
+
+Raw 1024 samples is 4.26e-3. Clay is the easy case. The difference shows on resin: at 256 samples the built-in denoiser leaves the blue specks of light seen through the resin, and Intel's leaves none. A glass sphere is clean from 64 samples. See-through backgrounds keep their alpha (the denoised colour is written under it).
 
 ### Stage 3: subsurface scattering and plastic
 

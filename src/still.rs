@@ -38,11 +38,14 @@ pub struct Settings {
     /// With `path_traced`: smooth away the noise left once the samples are
     /// in (render/denoise.rs).
     pub denoise: bool,
+    /// With `denoise`: Intel's denoiser (render/oidn.rs) where its files
+    /// are beside the exe, the built-in one otherwise.
+    pub intel: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true, denoise: true }
+        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true, denoise: true, intel: true }
     }
 }
 
@@ -91,6 +94,8 @@ pub struct Progress {
     pub total: u32,
     /// Every sample is in and the PNG is being written.
     pub saving: bool,
+    /// Every sample is in and Intel's denoiser is at work on them.
+    pub denoising: bool,
 }
 
 /// What the card's buttons ask the app to do; it picks these up each frame.
@@ -195,6 +200,12 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                         theme::checkbox(ui, &mut s.denoise, "Denoise", ACCENT()),
                         "Once every sample is in, smooths away the grain that is left, keeping edges, detail and the finish's pattern sharp: a clean picture from far fewer samples. Off shows the samples as they are.",
                     );
+                    if s.denoise && crate::render::oidn::present() {
+                        tip(
+                            theme::checkbox(ui, &mut s.intel, "Best Denoiser (Intel)", ACCENT()),
+                            "Intel's Open Image Denoise, the one Blender uses: cleaner still, glass and fine detail included, from fewer samples. It takes a moment more at the end. Off uses the quick built-in one.",
+                        );
+                    }
                 }
             }
         });
@@ -217,7 +228,11 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
             still.request = Some(if busy { Request::Cancel } else { Request::Render });
         }
         if let Some(p) = still.progress {
-            let line = if p.saving { "Saving the picture...".to_owned() } else { format!("Rendering {} / {}", p.samples, p.total) };
+            let line = match (p.denoising, p.saving) {
+                (true, _) => "Denoising...".to_owned(),
+                (false, true) => "Saving the picture...".to_owned(),
+                _ => format!("Rendering {} / {}", p.samples, p.total),
+            };
             theme::line(ui, &line, theme::HINT());
         } else if !still.status.is_empty() {
             let color = if still.status_ok { theme::OK } else { theme::ERROR };

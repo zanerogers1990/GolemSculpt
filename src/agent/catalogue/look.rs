@@ -150,6 +150,7 @@ pub static COMMANDS: &[Command] = &[
             flag("ray_traced", "Trace real light, on a graphics card that has ray tracing. Default: the card's setting."),
             flag("path_traced", "Trace all the light, every bounce, as Blender's Cycles does (slowest, most real; implies ray_traced). Off with ray_traced on gives the quicker ray traced picture. Default: the card's setting."),
             flag("denoise", "With path_traced: smooth away the grain left once the samples are in, keeping edges and detail sharp (a clean picture from far fewer samples). Default: the card's setting (on)."),
+            flag("intel_denoiser", "With denoise: use Intel's Open Image Denoise (cleaner, glass included; a moment slower) where its files are beside the app, the built-in denoiser otherwise. Default: the card's setting (on)."),
             text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
         ],
     },

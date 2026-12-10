@@ -27,6 +27,7 @@ pub use ltc::integral as ltc_integral;
 mod mips;
 pub mod paint;
 mod denoise;
+pub mod oidn;
 mod path;
 
 /// The fewest samples a path-traced render is denoised from.
@@ -1047,6 +1048,41 @@ impl Renderer {
         if let Some(path) = &mut self.path {
             path.release();
         }
+    }
+
+    /// The path tracer's sums for the picture just drawn into `side` at
+    /// `size` (twelve floats a pixel: light and its brightness squared,
+    /// surface colour and distance, normal), for Intel's denoiser. Before
+    /// `release_rays`. Waits for the card.
+    pub fn read_path_sums(&self, gpu: &Gpu, size: (u32, u32)) -> Option<Vec<f32>> {
+        self.path.as_ref()?.read_sums(gpu, size)
+    }
+
+    /// Puts `light` (three floats a pixel), denoised by Intel's denoiser,
+    /// in place of the path-traced picture in `side`, and finishes it again
+    /// (bloom, vignette, the tone curve) into `target`, as `draw` did.
+    pub fn show_denoised(
+        &mut self,
+        gpu: &Gpu,
+        side: &mut Side,
+        target: &wgpu::TextureView,
+        light: &[f32],
+        size: (u32, u32),
+        look: &crate::look::Look,
+    ) {
+        if self.path.is_none() {
+            return;
+        }
+        self.swap_side(side);
+        if let Some(targets) = self.targets.as_ref() {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            self.path.as_mut().unwrap().show_light(gpu, &mut encoder, light, size, &targets.scene);
+            let bloom = look.bloom && look.bloom_intensity > 0.0;
+            self.post.finish(&mut encoder, &targets.finished, bloom, true, &self.lut);
+            self.blit.draw(&mut encoder, &targets.blit_finished, target);
+            gpu.queue.submit([encoder.finish()]);
+        }
+        self.swap_side(side);
     }
 
     /// Whether the picture is still being refined: the app should draw

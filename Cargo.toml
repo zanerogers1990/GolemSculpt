@@ -11,6 +11,9 @@ egui-winit = "0.36"
 env_logger = "0.11.11"
 glam = { version = "0.34", features = ["bytemuck"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "hdr", "exr"] }
+# Loads Intel Open Image Denoise from an `oidn` folder beside the exe when it
+# is there (src/render/oidn.rs); already built for wgpu.
+libloading = "0.8"
 log = "0.4.34"
 # MikkTSpace tangents, the frame game engines read normal maps in (src/bake).
 bevy_mikktspace = "1.0"

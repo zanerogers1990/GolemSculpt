@@ -186,23 +186,7 @@ impl Denoise {
         target: &wgpu::TextureView,
     ) {
         let device = &gpu.device;
-        if self.buffers.as_ref().is_none_or(|b| b.size != size) {
-            let bytes = size.0 as u64 * size.1 as u64 * PIXEL;
-            let buffer = |label| {
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: bytes.max(PIXEL),
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                })
-            };
-            self.buffers = Some(Buffers {
-                size,
-                guides: buffer("denoise guides"),
-                colours: buffer("denoise colours"),
-                ping: [buffer("denoise a"), buffer("denoise b")],
-            });
-        }
+        self.ensure(device, size);
         let buffers = self.buffers.as_ref().unwrap();
         for (k, params) in self.params.iter().enumerate() {
             // The first pass reads its neighbours, the filter's pixels 1, 2, 4 ... apart.
@@ -242,6 +226,55 @@ impl Denoise {
             pass.set_bind_group(0, &group(&self.params[0], src, dst), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
+        self.write_out(device, encoder, target);
+    }
+
+    /// Puts `light` (three floats a pixel, a picture of `size`), denoised
+    /// elsewhere (oidn.rs), into `target`'s colour, as `run` does its own.
+    pub fn show(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        light: &[f32],
+        size: (u32, u32),
+        target: &wgpu::TextureView,
+    ) {
+        let device = &gpu.device;
+        self.ensure(device, size);
+        let p = Params { size: [size.0, size.1, 1, 0] };
+        gpu.queue.write_buffer(&self.params[0], 0, bytemuck::bytes_of(&p));
+        let pixels: Vec<[f32; 4]> = light.chunks_exact(3).map(|c| [c[0], c[1], c[2], 0.0]).collect();
+        let buffers = self.buffers.as_ref().unwrap();
+        gpu.queue.write_buffer(&buffers.ping[(PASSES + 1) % 2], 0, bytemuck::cast_slice(&pixels));
+        self.write_out(device, encoder, target);
+    }
+
+    /// The working buffers for a picture of `size`.
+    fn ensure(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.buffers.as_ref().is_some_and(|b| b.size == size) {
+            return;
+        }
+        let bytes = size.0 as u64 * size.1 as u64 * PIXEL;
+        let buffer = |label| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.max(PIXEL),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
+        self.buffers = Some(Buffers {
+            size,
+            guides: buffer("denoise guides"),
+            colours: buffer("denoise colours"),
+            ping: [buffer("denoise a"), buffer("denoise b")],
+        });
+    }
+
+    /// The finished light (the last ping buffer) into `target`'s colour,
+    /// its alpha (what is model, with no backdrop) left as it is.
+    fn write_out(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let buffers = self.buffers.as_ref().unwrap();
         let write = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("denoise write"),
             layout: &self.write_layout,
