@@ -31,7 +31,9 @@ struct PathParams {
     // Background), w how far a ray reaches
     params: vec4<f32>,
     // x the most light one bounce may add, as Cycles' Clamp Indirect (0 for
-    // no limit), y 1 while the samples are summed for the denoiser
+    // no limit), y 1 while the samples are summed for the denoiser, z the
+    // HDRI's ambient strength while its own lights are picked (`pt_env_pick`;
+    // 0 while they are not), w the level of the HDRI their table is made from
     more: vec4<f32>,
     // The glowing triangles (`pt_glow`): x how many triangles the objects
     // have between them, y in how many blocks of `PT_GLOW_BLOCK`, z how
@@ -85,6 +87,13 @@ struct ObjectRef {
 // x its sum and y the blocks' summed so far. Made by `cs_glow_power` and
 // `cs_glow_blocks` once a picture, when the glow is on.
 @group(1) @binding(9) var<storage, read_write> pt_glow: array<vec2<f32>>;
+// The HDRI's lights, for picking directions by how bright it is there
+// (render/envpick.rs): a texel wider and taller than the level of the HDRI
+// it is made from. Row y, column x: red how likely a pick in that row falls
+// left of cell x, green how dense the picks are in the cell (1 for picks
+// spread evenly over the picture). The last row, column y: red how likely a
+// pick falls above row y.
+@group(1) @binding(14) var pt_env: texture_2d<f32>;
 
 // What the camera's ray first met, for the denoiser: the surface's own
 // colour (what light it gives back), its normal, how far it was (0 for
@@ -651,7 +660,21 @@ fn pt_bsdf(m: MaterialSample, s: Surface, v: vec3<f32>, geo: vec3<f32>, least_a:
 // per unit of that light, times the cosine (rgb), and how likely
 // `pt_sample` picks `l` (a).
 fn pt_eval(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> vec4<f32> {
+    let parts = pt_eval_parts(b, v, l);
+    return vec4<f32>(parts.matte + parts.gloss, parts.pdf);
+}
+
+// The same with the matte light and the highlights' apart: an HDRI's
+// Ambient and Reflection strengths weigh them apart.
+struct PtParts {
+    matte: vec3<f32>,
+    gloss: vec3<f32>,
+    pdf: f32,
+};
+
+fn pt_eval_parts(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> PtParts {
     var f = vec3<f32>(0.0);
+    var lit = vec3<f32>(0.0);
     var pdf = 0.0;
     let h = normalize(v + l);
     let vh = saturate(dot(v, h));
@@ -678,7 +701,8 @@ fn pt_eval(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> vec4<f32> {
         if (b.coat > 0.0) {
             through = b.coat_through * (1.0 - b.coat * coat_fresnel(dot(b.coat_n, l)));
         }
-        f = (matte + spec + vec3<f32>(sheen)) * (nl * through);
+        lit = matte * (nl * through);
+        f = (spec + vec3<f32>(sheen)) * (nl * through);
         pdf = b.p_diffuse * nl / PT_PI + b.p_spec * pt_reflection_pdf_in(vf, hf, b.al) + b.p_sheen * p_sheen;
     }
     if (b.coat > 0.0) {
@@ -691,7 +715,7 @@ fn pt_eval(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> vec4<f32> {
             pdf += b.p_coat * pt_reflection_pdf(cnv, cnh, b.coat_a);
         }
     }
-    return vec4<f32>(f, pdf);
+    return PtParts(lit, f, pdf);
 }
 
 // A direction to carry the path on along, picked by one of the lobes, and
@@ -841,6 +865,111 @@ fn pt_sky(d: vec3<f32>) -> vec3<f32> {
     return max(eq + (look.ambient_sky.rgb - eq) * up + (look.ambient_ground.rgb - eq) * down, vec3<f32>(0.0));
 }
 
+// ---- the HDRI's own lights ---------------------------------------------------
+//
+// With HDRI Casts Shadows on, the picture that lights the scene is aimed at
+// from every surface, as the softboxes are: a direction is picked as often
+// as the picture is bright there (a sun, a window, a studio panel), its
+// light taken if nothing of the model is in the way. So the HDRI lights the
+// model from where its lights are and casts their shadows, where without
+// this a matte surface got it smoothed to an even glow (`pt_sky`). A bounce
+// that leaves the scene sees the same picture, weighed against the pick by
+// how likely each way finds that direction (the power heuristic), so no
+// light is counted twice. The pick takes its light from the level of the
+// picture the table was made from, a cell of it at a time, which is exactly
+// what it was picked by; a bounce reads the picture as fine as the pixel,
+// never coarser than that level, so nothing of a small sun is spread into
+// the cells beside it and met a second time.
+
+fn pt_env_lights() -> bool {
+    return pt.more.z > 0.0 && look.env_params.x > 0.5;
+}
+
+// The table's cell a direction falls in.
+fn pt_env_cell(dir: vec3<f32>) -> vec2<i32> {
+    let cells = vec2<i32>(textureDimensions(pt_env)) - vec2<i32>(1);
+    let uv = hdri_uv(dir, look.bg_params.y);
+    return clamp(vec2<i32>(uv * vec2<f32>(cells)), vec2<i32>(0), cells - vec2<i32>(1));
+}
+
+// How much of the sky a cell covers at `dir`'s height, against one at the
+// horizon: the picture's rows shrink toward its poles.
+fn pt_env_covers(dir: vec3<f32>) -> f32 {
+    return sqrt(max(1.0 - dir.y * dir.y, 1e-8));
+}
+
+// How likely `pt_env_pick` picks `dir`, per unit of solid angle.
+fn pt_env_pdf(dir: vec3<f32>) -> f32 {
+    return textureLoad(pt_env, pt_env_cell(dir), 0).g / (2.0 * PT_PI * PT_PI * pt_env_covers(dir));
+}
+
+// The HDRI's light from `dir` as a pick takes it: its cell's, with the
+// picture's exposure (the ambient or reflection strength is the caller's).
+fn pt_env_light(dir: vec3<f32>) -> vec3<f32> {
+    return textureLoad(hdri_tex, pt_env_cell(dir), i32(pt.more.w)).rgb * look.bg_params.z;
+}
+
+// The HDRI as a ray that leaves the scene sees it: as fine as a pixel of
+// the view, and never coarser than the table's level.
+fn pt_env_seen(dir: vec3<f32>) -> vec3<f32> {
+    let width = f32(textureDimensions(hdri_tex).x);
+    let pixel = select(2.0 * g.viewport.z / max(g.viewport.y, 1.0), 0.002, g.viewport.z <= 0.0) * 3.0;
+    let lod = min(max(log2(pixel * width / TAU), 0.0), pt.more.w);
+    return textureSampleLevel(hdri_tex, hdri_smp, hdri_uv(dir, look.bg_params.y), lod).rgb * look.bg_params.z;
+}
+
+// A direction toward the HDRI's light, picked as often as it is bright
+// there (xyz), and how likely per unit of solid angle (w). The row, then
+// the cell along it, are each found by halving, which keeps the picks as
+// evenly spread as `u` is.
+fn pt_env_pick(u: vec2<f32>) -> vec4<f32> {
+    let cells = vec2<i32>(textureDimensions(pt_env)) - vec2<i32>(1);
+    var lo = 0;
+    var hi = cells.y;
+    for (var k = 0; k < 16; k++) {
+        if (hi - lo <= 1) {
+            break;
+        }
+        let mid = (lo + hi) / 2;
+        if (textureLoad(pt_env, vec2<i32>(mid, cells.y), 0).r <= u.y) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let y = lo;
+    let y0 = textureLoad(pt_env, vec2<i32>(y, cells.y), 0).r;
+    let y1 = textureLoad(pt_env, vec2<i32>(y + 1, cells.y), 0).r;
+    lo = 0;
+    hi = cells.x;
+    for (var k = 0; k < 16; k++) {
+        if (hi - lo <= 1) {
+            break;
+        }
+        let mid = (lo + hi) / 2;
+        if (textureLoad(pt_env, vec2<i32>(mid, y), 0).r <= u.x) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let x = lo;
+    let here = textureLoad(pt_env, vec2<i32>(x, y), 0);
+    let x1 = textureLoad(pt_env, vec2<i32>(x + 1, y), 0).r;
+    let within = clamp(
+        vec2<f32>((u.x - here.r) / max(x1 - here.r, 1e-12), (u.y - y0) / max(y1 - y0, 1e-12)),
+        vec2<f32>(0.0), vec2<f32>(0.9999));
+    let uv = (vec2<f32>(f32(x), f32(y)) + within) / vec2<f32>(cells);
+    // Back into the world, the other way from `hdri_uv`.
+    let around = (uv.x - 0.5) * TAU;
+    let up = (0.5 - uv.y) * PT_PI;
+    let d = vec3<f32>(cos(around) * cos(up), sin(up), sin(around) * cos(up));
+    let s = sin(look.bg_params.y);
+    let c = cos(look.bg_params.y);
+    let dir = vec3<f32>(c * d.x + s * d.z, d.y, c * d.z - s * d.x);
+    return vec4<f32>(dir, here.g / (2.0 * PT_PI * PT_PI * pt_env_covers(dir)));
+}
+
 // The backdrop as the camera sees it through the pixel at `ndc` along
 // `dir`, as fs_background draws it.
 fn pt_background(dir_in: vec3<f32>, ndc: vec2<f32>) -> vec3<f32> {
@@ -950,6 +1079,23 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             sum += given * seen * max(wrapped - saturate(nl), 0.0) * b.scatter;
         }
     }
+    // The HDRI's own lights: one direction picked by how bright the picture
+    // is there, weighed against a bounce finding it.
+    if (pt_env_lights()) {
+        let pick = pt_env_pick(pt_random2());
+        let l = pick.xyz;
+        if (pick.w > 0.0 && dot(geo, l) > 0.0) {
+            let parts = pt_eval_parts(b, v, l);
+            let sent = parts.matte * pt.more.z + parts.gloss * look.env_params.y;
+            if (pt_max3(sent) > 0.0) {
+                var lit = pt_visibility(start, l, pt.params.w);
+                if (PT_FOG) {
+                    lit *= pt_fog_through(start, l, pt.params.w);
+                }
+                sum += pt_env_light(l) * sent * lit * (pt_mis(pick.w, parts.pdf) / pick.w);
+            }
+        }
+    }
     return sum;
 }
 
@@ -1005,7 +1151,30 @@ fn pt_floor_dark(at: vec3<f32>) -> vec3<f32> {
     if (given > 0.0) {
         lit = 1.0 - (1.0 - reaching / given) * look.floor.w;
     }
-    let open = pt_visibility(start, pt_cosine(up, pt_random2()), pt.params.w);
+    // The sky: one direction, as the floor takes light from it. With the
+    // HDRI's own lights picked, toward the one of a few picks that lights
+    // the floor most, so a sun in the picture lays its shadow on the floor;
+    // an open floor still comes out exactly unshadowed.
+    var toward = pt_cosine(up, pt_random2());
+    if (pt_env_lights()) {
+        var u = pt_random();
+        var total = 0.0;
+        for (var k = 0; k < 4; k++) {
+            let pick = pt_env_pick(pt_random2());
+            let w = max(pick.y, 0.0) * luminance(pt_env_light(pick.xyz)) / max(pick.w, 1e-12);
+            if (w > 0.0) {
+                total += w;
+                let share = w / total;
+                if (u < share) {
+                    toward = pick.xyz;
+                    u = u / share;
+                } else {
+                    u = (u - share) / max(1.0 - share, 1e-6);
+                }
+            }
+        }
+    }
+    let open = pt_visibility(start, toward, pt.params.w);
     return saturate(1.0 - lit * open) * floor_fade(at);
 }
 
@@ -1163,6 +1332,20 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
             continue;
         }
         sum += strength * lit * (pt_phase(dot(dir, l)) * weight * pt_fog_through(at, l, far));
+    }
+    // The HDRI's own lights, as a surface takes them (`pt_direct`): a sun in
+    // the picture cuts its beams through the haze too.
+    if (pt_env_lights()) {
+        let pick = pt_env_pick(pt_random2());
+        if (pick.w > 0.0) {
+            let l = pick.xyz;
+            let lit = pt_visibility(at, l, pt.params.w);
+            if (pt_max3(lit) > 0.0) {
+                let phase = pt_phase(dot(dir, l));
+                sum += pt_env_light(l) * lit
+                    * (pt.more.z * phase * pt_mis(pick.w, phase) / pick.w * pt_fog_through(at, l, pt.params.w));
+            }
+        }
     }
     return sum;
 }
@@ -1542,6 +1725,16 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     var inside = false;
     // Highlights are blurred (past a matte bounce).
     var least_a = 0.0;
+    // How strongly a ray that leaves sees the HDRI, with its own lights
+    // picked: its Ambient for what the surface it left sends on as matte
+    // light, its Reflection for what it sends on as a highlight.
+    var env_mix = vec3<f32>(look.env_params.y);
+    // The ray left a surface (or the fog) that aimed at the lights itself,
+    // so a light the ray meets is weighed against that; and it has gone
+    // through glass since, which that aim went straight through, tinted:
+    // a light it meets now was counted there already.
+    var aimed = false;
+    var counted = false;
     // What the camera's ray met first: nothing, unless set below.
     var guide = PtGuide(vec3<f32>(1.0), vec3<f32>(0.0), 0.0);
 
@@ -1569,7 +1762,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                 let t = pt_softbox_hit(i, origin, dir, far);
                 if (t > 0.0) {
                     var weight = 1.0;
-                    if (picked_pdf > 0.0) {
+                    if (counted) {
+                        weight = 0.0;
+                    } else if (picked_pdf > 0.0) {
                         let facing = -dot(dir, pt_softbox_facing(i));
                         weight = pt_mis(picked_pdf, pt_softbox_pdf(i, t, facing));
                     }
@@ -1602,6 +1797,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             dir = next;
             seen = false;
             matte = true;
+            env_mix = vec3<f32>(pt.more.z);
+            aimed = true;
+            counted = false;
             least_a = max(least_a, PT_SOFTEN);
             spread = max(spread, 0.3);
             if (bounce >= PT_ROULETTE_FROM) {
@@ -1628,6 +1826,15 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                 } else {
                     beyond = backdrop(dir);
                 }
+            } else if (pt_env_lights()) {
+                // The HDRI itself, weighed against the surface's own aim at it.
+                var weight = 1.0;
+                if (counted) {
+                    weight = 0.0;
+                } else if (aimed && picked_pdf > 0.0) {
+                    weight = pt_mis(picked_pdf, pt_env_pdf(dir));
+                }
+                beyond = pt_env_seen(dir) * env_mix * weight;
             } else if (matte) {
                 beyond = pt_sky(dir);
             } else {
@@ -1688,6 +1895,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                 seen = false;
                 matte = false;
                 picked_pdf = 0.0;
+                env_mix = vec3<f32>(look.env_params.y);
+                aimed = false;
+                counted = false;
                 continue;
             }
             light += carried * behind;
@@ -1755,6 +1965,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 origin = lifted;
                 seen = false;
+                aimed = false;
             } else {
                 next = refract(-v, m, eta);
                 if (dot(next, next) < 0.5 || dot(next, h.geo) >= 0.0) {
@@ -1762,7 +1973,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
                 origin = sunk;
                 inside = h.front;
+                counted = counted || aimed;
             }
+            env_mix = vec3<f32>(look.env_params.y);
             carried *= pt_g1(abs(dot(n, next)), a);
             dir = next;
             matte = false;
@@ -1818,11 +2031,15 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         if (dot(next.dir, h.geo) <= 0.0) {
             break;
         }
-        let f = pt_eval(b, v, next.dir);
+        let parts = pt_eval_parts(b, v, next.dir);
+        let f = vec4<f32>(parts.matte + parts.gloss, parts.pdf);
         if (f.a <= 0.0) {
             break;
         }
         carried *= f.rgb / f.a;
+        env_mix = (parts.matte * pt.more.z + parts.gloss * look.env_params.y) / max(f.rgb, vec3<f32>(1e-12));
+        aimed = true;
+        counted = false;
         origin = lifted;
         dir = next.dir;
         seen = false;

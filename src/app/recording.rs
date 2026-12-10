@@ -391,6 +391,11 @@ impl Running {
     /// Whether the pointer itself should be hidden: in the clean view, once
     /// it has rested. A presentation with an arrow parked on the model is
     /// not one. While a loop records it stays, for the Cancel button.
+    /// Whether a 360 loop is being recorded: the graphics card's time is its.
+    pub(super) fn recording_under_way(&self) -> bool {
+        self.recording.looping.is_some()
+    }
+
     pub(super) fn recording_hides_pointer(&self) -> bool {
         self.doc.opts.clean_view
             && self.recording.looping.is_none()

@@ -139,7 +139,9 @@ pub struct PathParams {
     /// ray reaches.
     pub params: [f32; 4],
     /// x the most light one bounce may add (0 for no limit), y 1 while the
-    /// samples are summed for the denoiser.
+    /// samples are summed for the denoiser, z the HDRI's ambient strength
+    /// while its own lights are picked (0 while they are not), w the level
+    /// of the HDRI their table is made from (render/envpick.rs).
     pub more: [f32; 4],
     /// The glowing triangles' table: x the objects' triangles between them,
     /// y in how many blocks, z how many objects, w 1 once it is made. The
@@ -173,15 +175,24 @@ const MOST_GROUPS: u64 = 65535;
 
 /// The pass's settings for a sample: `view_proj` the view as the sample
 /// draws it (moved a fraction of a pixel), `sample` its number,
-/// `transparent` no backdrop, `denoise` the samples summed for the denoiser.
-pub fn params(view_proj: &[[f32; 4]; 4], sample: u32, transparent: bool, denoise: bool, lens: [f32; 4]) -> PathParams {
+/// `transparent` no backdrop, `denoise` the samples summed for the denoiser,
+/// `env` the HDRI's ambient strength while its own lights are picked (0
+/// while they are not) and the level of it their table is made from.
+pub fn params(
+    view_proj: &[[f32; 4]; 4],
+    sample: u32,
+    transparent: bool,
+    denoise: bool,
+    lens: [f32; 4],
+    env: [f32; 2],
+) -> PathParams {
     // Inverted in double precision: with the near plane close the matrix is
     // far from even, and in single precision the rays it gives wander.
     let unproject = glam::Mat4::from_cols_array_2d(view_proj).as_dmat4().inverse().as_mat4();
     PathParams {
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
-        more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, 0.0, 0.0],
+        more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, env[0], env[1]],
         glow: [0; 4],
         lens,
     }
@@ -220,6 +231,8 @@ pub struct Inputs<'a> {
     pub dfg: &'a wgpu::TextureView,
     /// Bound as the view through resin (`SHARED`'s 19): a stand-in.
     pub through: &'a wgpu::TextureView,
+    /// The table the HDRI's lights are picked by (render/envpick.rs).
+    pub env_pick: &'a wgpu::TextureView,
 }
 
 /// Every traced mesh's positions, normals, curvature and faces one after
@@ -465,6 +478,16 @@ impl Path {
                 buffer_entry(11, storage),
                 buffer_entry(12, wgpu::BufferBindingType::Uniform),
                 buffer_entry(13, storage),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: compute,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: compute,
@@ -967,6 +990,7 @@ impl Path {
                     binding: 13,
                     resource: pool.paint.as_ref().unwrap_or(&self.paint_token).as_entire_binding(),
                 },
+                wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(inputs.env_pick) },
             ],
         });
         if make_glow
@@ -1242,12 +1266,12 @@ mod tests {
     #[test]
     fn params_carry_the_sample_and_the_backdrop() {
         let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
-        let p = params(&identity, 7, true, true, [0.0; 4]);
+        let p = params(&identity, 7, true, true, [0.0; 4], [0.0; 2]);
         assert_eq!(p.more[1], 1.0);
         assert_eq!(p.params[0], 7.0);
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
-        assert_eq!(params(&identity, 0, false, false, [0.0; 4]).params[2], 0.0);
+        assert_eq!(params(&identity, 0, false, false, [0.0; 4], [0.0; 2]).params[2], 0.0);
         assert_eq!(std::mem::size_of::<PathParams>(), 128);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 80);
     }

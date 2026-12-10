@@ -49,6 +49,11 @@ pub struct Env {
     pub hdri_sampler: wgpu::Sampler,
     /// A small copy of the HDRI for working out its ambient light.
     hdri_small: Option<(usize, usize, Vec<f32>)>,
+    /// The table the HDRI's own lights are picked by (envpick.rs), for the
+    /// path tracer, and the level of the HDRI it was made from: none with no
+    /// HDRI, or one taller than it is wide.
+    pub hdri_pick: wgpu::TextureView,
+    pub hdri_pick_level: Option<u32>,
     baked: Option<EnvParams>,
     /// Counts HDRI and cube changes, so the renderer knows to rebind.
     pub generation: u32,
@@ -150,6 +155,30 @@ fn hdri_texture(gpu: &Gpu, levels: &[(usize, usize, Vec<f32>)]) -> wgpu::Texture
             wgpu::Extent3d { width: *w as u32, height: *h as u32, depth_or_array_layers: 1 },
         );
     }
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The table a picture of `width` by `height` (RGBA) is picked by
+/// (envpick.rs), as the texture path.wgsl reads.
+fn pick_texture(gpu: &Gpu, width: usize, height: usize, pixels: &[f32]) -> wgpu::TextureView {
+    let table = super::envpick::table(width, height, pixels);
+    let size = wgpu::Extent3d { width: width as u32 + 1, height: height as u32 + 1, depth_or_array_layers: 1 };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("hdri lights"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        bytemuck::cast_slice(&table),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8 * size.width), rows_per_image: Some(size.height) },
+        size,
+    );
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
@@ -262,6 +291,8 @@ impl Env {
             hdri_view: hdri_texture(gpu, &[(1, 1, vec![0.0, 0.0, 0.0, 1.0])]),
             hdri_sampler,
             hdri_small: None,
+            hdri_pick: pick_texture(gpu, 1, 1, &[0.0, 0.0, 0.0, 1.0]),
+            hdri_pick_level: None,
             baked: None,
             generation: 0,
         }
@@ -286,6 +317,7 @@ impl Env {
         let Some(image) = image else {
             self.hdri_view = hdri_texture(gpu, &[(1, 1, vec![0.0, 0.0, 0.0, 1.0])]);
             self.hdri_small = None;
+            self.hdri_pick_level = None;
             return;
         };
         let mut level = (image.width as usize, image.height as usize, image.pixels);
@@ -299,6 +331,12 @@ impl Env {
             levels.push(halve(l.0, l.1, &l.2));
         }
         self.hdri_view = hdri_texture(gpu, &levels);
+        // Its lights, for the path tracer to aim at.
+        self.hdri_pick_level = levels.iter().position(|l| l.0 <= super::envpick::WIDEST && l.1 <= l.0).map(|at| at as u32);
+        if let Some(at) = self.hdri_pick_level {
+            let (w, h, pixels) = &levels[at as usize];
+            self.hdri_pick = pick_texture(gpu, *w, *h, pixels);
+        }
         // Ambient light is so smooth that a small level holds all of it.
         let small = levels.iter().position(|l| l.0 <= 128).unwrap_or(levels.len() - 1);
         self.hdri_small = Some(levels.swap_remove(small));

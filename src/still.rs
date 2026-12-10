@@ -118,9 +118,71 @@ pub enum Request {
     OpenFolder,
 }
 
+/// Rendered View: the viewport itself drawn by the path tracer, as a render
+/// with Path Traced on would come out, whenever nothing is changing. It
+/// starts again from one sample each time the view or the look changes and
+/// refines to the card's Samples; while the model itself changes (a stroke,
+/// a drag) the ordinary viewport shows. The app's side is in app/still.rs.
+#[derive(Default)]
+pub struct Live {
+    /// The switch: on the bottom bar, and the agent's `rendered_view`.
+    pub on: bool,
+    /// While the view is traced: the samples it holds, and how many it
+    /// refines to. `None` while the ordinary viewport shows.
+    pub progress: Option<(u32, u32)>,
+    /// The renderer's upload count last frame and how many frames it has
+    /// held: the view is traced once the meshes have stopped changing.
+    pub uploads: u64,
+    pub held: u32,
+    /// The app's clock when tracing began, held while it goes on: a moving
+    /// glow would start the samples again every frame.
+    pub clock: Option<f64>,
+    /// Asked for by an agent that waits for the view to finish refining:
+    /// called with what to answer once it has (app/bridge/look.rs).
+    pub answer: Option<Box<dyn FnOnce(Result<String, String>) + Send>>,
+    /// When that wait began: it is answered as it stands after a while.
+    pub asked: Option<std::time::Instant>,
+}
+
+impl Live {
+    /// What to tell an agent about the view.
+    pub fn said(&self) -> String {
+        match (self.on, self.progress) {
+            (false, _) => "Rendered View is off: the viewport draws the ordinary way.".into(),
+            (true, Some((shown, total))) if shown >= total => {
+                format!("Rendered View is on, path traced and finished at {total} samples.")
+            }
+            (true, Some((shown, total))) => format!("Rendered View is on, path traced: {shown} of {total} samples so far."),
+            (true, None) => "Rendered View is on, waiting for the model to hold still (or for a render to finish).".into(),
+        }
+    }
+}
+
+/// The Rendered View switch, for the bottom bar, with how far the view has
+/// refined beside it. Nothing on a graphics card that cannot trace rays.
+pub fn live_switch(ui: &mut egui::Ui, doc: &mut Doc) {
+    let tips = doc.opts.tooltips;
+    let still = &mut doc.still;
+    if !still.rays {
+        return;
+    }
+    let switch = theme::checkbox(ui, &mut still.live.on, "Rendered View", ACCENT());
+    theme::tip(
+        switch,
+        tips,
+        "Shows the view as a Path Traced render, live: real bounced light, soft shadows, reflections and glass, with the Look's finish in place of the matcap. It starts grainy and cleans up while you look, to the Samples on the Render Picture card. While you sculpt or move things the ordinary view shows.",
+    );
+    if let (true, Some((shown, total))) = (still.live.on, still.live.progress) {
+        let words = if shown >= total { format!("{total} samples") } else { format!("{shown} / {total}") };
+        ui.label(egui::RichText::new(words).font(theme::font(11.5)).color(theme::HINT()));
+    }
+}
+
 #[derive(Default)]
 pub struct Still {
     pub settings: Settings,
+    /// Rendered View: the viewport path traced as it stands.
+    pub live: Live,
     /// Set while a picture is being rendered.
     pub progress: Option<Progress>,
     /// One line for the card: where the last render went, or why it failed.

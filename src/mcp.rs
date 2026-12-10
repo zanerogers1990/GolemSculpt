@@ -869,6 +869,8 @@ fn tools() -> Value {
                 "matcap": boolean("Matcap shading; off is plain lit shading."),
                 "flat_shading": boolean("Faceted shading, which shows the triangles."),
                 "cavity": boolean("Darken valleys and brighten ridges."),
+                "wireframe": boolean("Draw the edges of the triangles over the model."),
+                "show_backfaces": boolean("Draw the inside of the surface too, tinted blue-grey."),
                 "symmetry_guides": boolean("Show the mirror planes and the radial symmetry sectors."),
                 "panels": boolean("Show the interface panels (false is the Tab clean view)."),
                 "interface_scale": number("Interface size, 0.75 to 3."),

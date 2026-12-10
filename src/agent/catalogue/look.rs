@@ -104,6 +104,7 @@ pub static COMMANDS: &[Command] = &[
             flag("hdri_on", "Light with the HDRI (once one is loaded)."),
             flag("clear_hdri", "Drop the HDRI."),
             flag("hdri_background", "Show the HDRI behind the model."),
+            flag("hdri_shadows", "HDRI Casts Shadows: in Path Traced renders and Rendered View the HDRI's own lights (sun, window, studio panels) light the model from where they are and cast their shadows. Off, it lights matte surfaces as an even glow. Default on."),
             number("hdri_rotation", "Turn the light about the model, 0 to 360 degrees."),
             choice("hdri_aim", &["left", "front", "right", "back"], "Turn the HDRI so its brightest light (sun, window) shines from that side of the current view: front lights the side seen, back makes a rim light. Sets hdri_rotation."),
             number("hdri_exposure", "0 to 4."),
@@ -146,6 +147,22 @@ pub static COMMANDS: &[Command] = &[
             text("lut", "The full path of a .cube colour table to grade the picture by. Never opens a file box."),
             flag("clear_lut", "Drop the colour table."),
             number("lut_strength", "How much of the table's grading shows, 0 to 1."),
+        ],
+    },
+    Command {
+        name: "rendered_view",
+        area: "look",
+        about: "Rendered View: show the viewport itself as a Path Traced render, live (the Rendered View switch on \
+                the bottom bar), on a graphics card that has ray tracing. The view starts grainy and refines while \
+                nothing changes; it starts again when the camera or the look changes, and the ordinary viewport \
+                shows while the model itself is changing. screenshot then shows the traced picture, so a look can be \
+                tuned by eye without writing a file each time; render_picture still makes the finished PNG. Lit \
+                shading only: the Look's finish shows in place of the matcap while it is on. Only what is given changes.",
+        settings: &[
+            flag("on", "Rendered View on or off. Default: the other one from what it is now."),
+            number("samples", "How many samples the view refines to, 1 or more (16, 64, 256 or 1024 are the card's). It is the Render Picture card's Samples, which renders use too."),
+            flag("denoise", "Smooth away the grain left once the samples are in (the Render Picture card's Denoise, which renders use too)."),
+            flag("wait", "Answer only once the view has all its samples (90 seconds at most), so a screenshot taken next shows the finished picture. Default: true."),
         ],
     },
     Command {

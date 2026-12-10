@@ -221,6 +221,7 @@ pub fn build(
                     );
                     let groups = theme::checkbox(ui, &mut doc.opts.groups.colours, "Group Colours", ACCENT());
                     tip(groups, tips, "Colour each face group of the model differently (Mesh tab, Face Groups card).");
+                    crate::still::live_switch(ui, doc);
                 });
             });
         doc.opts.folded = folded;

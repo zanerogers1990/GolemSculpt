@@ -424,6 +424,11 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         });
         if hdri.loaded {
             theme::checkbox(ui, &mut hdri.enabled, "Light with the HDRI", ACCENT());
+            tip(
+                theme::checkbox(ui, &mut hdri.shadows, "HDRI Casts Shadows", ACCENT()),
+                tips,
+                "In Path Traced renders and Rendered View, the picture's own lights (a sun, a window, studio panels) light the model from where they are and cast their own shadows, as in a photograph. Off, the picture lights matte surfaces as a soft even glow, as the viewport shows it.",
+            );
             theme::slider(ui, "HDRI Rotation", &mut hdri.rotation, 0.0..=360.0, |v| format!("{v:.0}\u{b0}"));
             if hdri.brightest.is_some() {
                 ui.label(egui::RichText::new("Brightest Light From").font(theme::font(12.0)).color(theme::TEXT()));

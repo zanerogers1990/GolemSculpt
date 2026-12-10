@@ -2198,6 +2198,8 @@ impl Running {
         self.recording_before_draw();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut globals = self.globals();
+        // Rendered View: this frame path traced, if nothing is changing (app/still.rs).
+        let live = self.live_frame(&mut globals);
         (globals.radial_axis, globals.radial_spoke) = self.radial_guide();
         self.doc.opts.look.track_camera(self.view.forward, self.view.up);
         let look = self.recording_look(self.look_uniform());
@@ -2231,8 +2233,11 @@ impl Running {
         let quality = &self.doc.opts.quality;
         self.renderer.refine_to = if self.doc.sculptor.is_active() { 1 } else { quality.refine_samples() };
         self.renderer.steady = quality.steady;
+        self.live_before_draw(live);
+        self.live_more_samples(live, &target, size, &globals, &look, &items);
         self.renderer.draw(&self.gpu, &mut encoder, &target, size, &globals, &look, &self.doc.opts, &items);
         self.redraw |= self.renderer.refining();
+        self.live_after_draw(live);
 
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [size.0, size.1],

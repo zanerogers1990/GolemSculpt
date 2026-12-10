@@ -194,6 +194,10 @@ impl Bridge {
                 "command" if key(text(&request.args, "name").unwrap_or_default()) == "renderpicture" => {
                     app.render_request(request)
                 }
+                // Rendered View answers once the view has refined (bridge/look.rs).
+                "command" if key(text(&request.args, "name").unwrap_or_default()) == "renderedview" => {
+                    app.rendered_view_request(request)
+                }
                 "quit" => {
                     let outcome = app.quit_for_claude(&request.args);
                     let closing = outcome.is_ok();
@@ -688,7 +692,10 @@ impl Running {
                 "matcap": doc.opts.matcap_on,
                 "flat_shading": doc.opts.flat_shading,
                 "cavity": doc.opts.cavity,
+                "wireframe": doc.opts.wireframe,
+                "show_backfaces": doc.opts.show_backfaces,
                 "panels": !doc.opts.clean_view,
+                "rendered_view": doc.still.live.on,
                 "remesh_resolution": doc.opts.remesh_resolution,
                 "remesh_smooth": doc.opts.remesh_smooth,
                 "new_shape_triangles": doc.opts.new_shape_tris,
@@ -1230,6 +1237,8 @@ impl Running {
         set("matcap", &mut opts.matcap_on);
         set("flat_shading", &mut opts.flat_shading);
         set("cavity", &mut opts.cavity);
+        set("wireframe", &mut opts.wireframe);
+        set("show_backfaces", &mut opts.show_backfaces);
         set("symmetry_guides", &mut opts.symmetry_guides);
         if let Some(panels) = flag(args, "panels") {
             opts.clean_view = !panels;

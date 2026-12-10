@@ -160,6 +160,7 @@ impl Running {
             "effects" => self.effects_call(args),
             // Answered when the picture is written, from the request loop (`render_request`).
             "renderpicture" => Err("Render Picture is answered when the picture is written, which needs a live request.".into()),
+            "renderedview" => self.rendered_view_call(args).map(|_| self.doc.still.live.said()),
             _ => return None,
         })
     }
@@ -211,7 +212,7 @@ impl Running {
         json!({
             "hdri": { "loaded": hdri.loaded, "on": hdri.enabled, "status": hdri.status, "path": hdri.path,
                       "background": look.hdri_background, "rotation": hdri.rotation, "exposure": hdri.exposure,
-                      "ambient": hdri.ambient, "reflection": hdri.reflection },
+                      "ambient": hdri.ambient, "reflection": hdri.reflection, "shadows": hdri.shadows },
             "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
             "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
             "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color) },
@@ -249,9 +250,15 @@ impl Running {
             .collect();
         let glows: Vec<Value> = look::GLOWS.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let lights: Vec<Value> = look::LIGHTING.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        let still = &self.doc.still;
+        let (shown, of) = still.live.progress.unwrap_or((0, still.settings.samples));
+        let rendered = json!({
+            "on": still.live.on, "can": self.gpu.rays, "traced_now": still.live.progress.is_some(),
+            "samples": shown, "refines_to": of, "denoise": still.settings.denoise,
+        });
         json!({
             "matcap": self.matcap_state(), "finish": self.finish_state(), "lighting": self.lighting_state(),
-            "environment": self.environment_state(), "effects": self.effects_state(),
+            "environment": self.environment_state(), "effects": self.effects_state(), "rendered_view": rendered,
             "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights },
         })
     }
@@ -531,6 +538,9 @@ impl Running {
         if let Some(v) = flag(args, "hdri_background") {
             o.look.hdri_background = v;
         }
+        if let Some(v) = flag(args, "hdri_shadows") {
+            o.look.hdri.shadows = v;
+        }
         if let Some(v) = between(args, "hdri_rotation", 0.0, 360.0) {
             o.look.hdri.rotation = v;
         }
@@ -668,6 +678,51 @@ impl Running {
         }
         self.redraw = true;
         Ok(json!({ "notes": said, "effects": self.effects_state() }).to_string())
+    }
+
+    // ---- Rendered View ----
+
+    /// `rendered_view`, from the request loop: sets the view as asked, and
+    /// answers once it has refined (or at once, if it was not asked to wait
+    /// or the view is off).
+    pub(super) fn rendered_view_request(&mut self, request: Request) {
+        let Request { args, reply, .. } = request;
+        match self.rendered_view_call(&args) {
+            Ok(true) => {
+                let live = &mut self.doc.still.live;
+                // An earlier wait is answered as things stand now.
+                if let Some(earlier) = live.answer.take() {
+                    earlier(Ok(live.said()));
+                }
+                live.answer = Some(Box::new(move |said| Reply::answer(&reply, said)));
+                live.asked = Some(std::time::Instant::now());
+            }
+            Ok(false) => Reply::answer(&reply, Ok(self.doc.still.live.said())),
+            Err(why) => Reply::answer(&reply, Err(why)),
+        }
+    }
+
+    /// Sets Rendered View as `args` ask. Gives back whether the answer
+    /// should wait for the view to finish refining.
+    fn rendered_view_call(&mut self, args: &Value) -> Result<bool, String> {
+        if !self.gpu.rays {
+            return Err("This graphics card has no ray tracing, so there is no Rendered View (nor Path Traced renders). \
+                        render_picture still renders the viewport's own picture."
+                .into());
+        }
+        let still = &mut self.doc.still;
+        still.live.on = flag(args, "on").unwrap_or(!still.live.on);
+        if let Some(samples) = num(args, "samples").filter(|s| s.is_finite() && *s >= 1.0) {
+            still.settings.samples = samples.round().min(100_000.0) as u32;
+        }
+        if let Some(denoise) = flag(args, "denoise") {
+            still.settings.denoise = denoise;
+        }
+        // How far it has got is against the samples as they are now.
+        let total = still.settings.samples.max(1);
+        still.live.progress = still.live.progress.filter(|_| still.live.on).map(|(shown, _)| (shown.min(total - 1), total));
+        self.redraw = true;
+        Ok(still.live.on && flag(args, "wait").unwrap_or(true))
     }
 
     // ---- Render Picture ----
