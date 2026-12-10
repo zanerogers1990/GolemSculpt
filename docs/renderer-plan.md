@@ -122,7 +122,7 @@ New files `render/path.rs` and `render/path.wgsl`. Shared files get only call-in
 - **Resin is real glass.** Index of refraction 1.5, Fresnel reflect/refract, colour absorbed with distance inside (Beer-Lambert), frost as a rough interface, haze as the chance of scattering diffusely.
 - **The world as the look sets it.** A ray that leaves the scene sees the sky's light (`sky_light`, SH or sky/equator/ground) when it left a diffuse bounce, and the surroundings (`environment`, the HDRI) when it left a reflection, so a picture keeps the balance the Look panel set. The camera sees the backdrop, or nothing under Transparent Background.
 - **The floor stays a shadow catcher.** The floor shows the backdrop darkened where the model takes light from it (traced lights and sky), with the model's reflection when Reflection is on.
-- **Paint.** Painted objects fall back to the Phase 4 hybrid until stage 1b reads the paint composite at hits.
+- **Paint.** Painted objects fell back to the Phase 4 hybrid until stage 1b (done 2026-12-10) read the paint composite at hits.
 - **Card setting.** Render Picture's "Ray Traced" tick becomes a three-way **Lighting** choice: *Viewport* (the raster render), *Ray Traced* (Phase 4) and *Path Traced* (new, the default on cards with ray queries). There is also `--render-path` for scripted runs, and `path_traced` on the agent's `look` command.
 - **Tests.** Shader validated with naga (as `ray.rs` does). A GPU test, ignored by default, renders a lit sphere and checks it converges: brighter facing the key, no NaNs, and the energy of a white furnace scene staying at 1. Times at 1M, 5M and 10M triangles go in `bench_render`.
 
@@ -142,9 +142,11 @@ New files `render/path.rs` and `render/path.wgsl`. Shared files get only call-in
 
 Together: 1.50 s at 3.67e-3, against 3.96 s at 4.26e-3 before, so about 3.5 times sooner to the same noise. Each finish's pipeline takes 0.5-1 s to make the first time it is rendered in a session.
 
-### Stage 1b: paint at hits
+### Stage 1b: paint at hits (done 2026-12-10)
 
-Copy each painted mesh's paint composite into the same shared buffers, and run the painted palette's material choice (`painted.wgsl`) at hits, so painted colour and painted materials show in path-traced pictures.
+Each painted mesh's paint composite (16 bytes a vertex) is copied into the pool beside its normals, and `ObjectRef.painted` marks an object drawn painted. A picture with paint is traced by a build of the pass made for the scene's palette (`Variant::paint`, a hash of paint.rs's `ModuleKey`): painted.wgsl, its three bindings moved into the pass's own group (10 to 12), paint.rs's generated `eval_slot`, and `pt_painted` (binding 13 the paint). `pt_painted` mixes the hit's three corners' paint as `vs_painted` prepares it, then `paint_from` and `evaluate_surface` run as for a painted pixel, with the Look's finish under the paint set by the `FINISH` override. A painted resin material is shaded opaque (only the Look's own resin is traced as glass).
+
+The pass now reads up to twelve storage buffers. A device with ray tracing asks for up to 16 (every such card has them). A card that cannot give them falls back to Ray Traced, as before. The paint's stand-in buffers must not be the glow table's stand-in, which is written: one buffer bound both read-only and read-write in a pass is refused, and that closes the app.
 
 ### Stage 2: denoiser
 
@@ -235,6 +237,22 @@ Four lighting presets were added at the end of the list (2026-12-10), so the pre
 - **Top Bar**: a long bar above and in front, as in a car studio, which puts a line along every top edge.
 
 Strips show best on smooth metal (smoothness 0.85 or more) or under Lacquer; on rough metal they blur into soft light. The presets set no background: a dark background suits them. The agent's `lighting` command and `--look light=` take the new ids: `strip_studio`, `rim_strips`, `neon_strips`, `top_bar`.
+
+### Stage 2f: depth of field through a lens (2026-12-10)
+
+Depth of field no longer sends Path Traced pictures to Ray Traced. Camera rays start on a lens disc at the eye and pass through the plane in focus (`PathParams.lens`, from `dof::traced_lens`). The lens is sized so the blur far behind the focus matches the viewport's post blur at about 1080 high, for the same Focus Distance and Aperture. An orthographic view sizes it by the orbit distance (`Frame.orbit`, sent as `cam_params.w`; `cam_params.z` carries the sample). The post blur stays off for path-traced pictures.
+
+### Stage 2g: Oil Slick (2026-12-10)
+
+A thin film over any finish but resin, as on oil, heat-blued steel or anodised titanium: Look settings Oil Slick, Film Colour and Swirl, under Brushed. `film_f0` (sculpt_pbr.wgsl) replaces F0 by Airy's two-beam sum through an oxide of index 2.2, at 650, 532 and 450 nm. It is used in the viewport, Ray Traced and Path Traced alike. Film Colour runs 25 to 260 nm as its 1.5th power, so the first-order colours get most of the slider: straw, bronze, purple, blue near 40%, pale blue, then gold, magenta and green. Swirl lets the thickness wander by fbm. `--look oil=,oilcolour=,oilswirl=`; on the agent's material command, `oil_slick`, `oil_colour` and `oil_swirl`.
+
+### Stage 2h: aim the HDRI (2026-12-10)
+
+Loading an HDRI finds its brightest light (`brightest_direction`). It works on a 64x32 grid weighted by solid angle and blurred over 3x3 cells, then takes the brightness-weighted middle of the winning patch. "Brightest Light From" (Left / Front / Right / Back, under HDRI Rotation) turns the picture so that light shines from that side of the current view, keeping its height. It is settled in the next frame, which has the camera (`settle_aim`). `--look hdriaim=`; on the agent's environment command, `hdri_aim`.
+
+### Stage 2i: Stop When Clean (2026-12-10)
+
+A Render card switch, on by default, for Path Traced pictures. With it on, the sample count is the most a picture takes. From 32 samples, and then at every quarter more, a small pass (`NOISE` in path.rs) reads the sums the tracer keeps for the denoiser. It counts the pixels showing something whose standard error of mean brightness, divided by the square root of that mean, is over a limit: 0.1 with a denoiser to come, 0.03 without. Once fewer than 0.5% are over, one more sample is the last, so the built-in denoiser still runs. Measured on Oni under Strip Studio: metal stopped at 191 of 1024 samples (0.67 s against 1.46 s), with error against a 2048-sample render between the 128- and 256-sample levels; clay stopped at 136. Fog is noisy before denoising, so it runs to its full sample count, although it looks clean after the denoiser by about 256. A better test once a denoiser is coming would let such scenes stop sooner. `--render-stop-clean`; on the render command, `stop_when_clean`.
 
 ### Stage 3: subsurface scattering and plastic
 
