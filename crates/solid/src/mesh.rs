@@ -452,6 +452,60 @@ mod tests {
         }
     }
 
+    /// Builds with groups in them: closed, the same whether space is skipped or every sample is
+    /// read, and an exact mirror image when mirrored (each group's twin is the whole group's).
+    #[test]
+    fn builds_with_groups_mesh_closed_and_mirror_exactly() {
+        for count in [9, 30] {
+            let build = crate::timing::crowd_in_groups(count);
+            assert!(!build.groups.is_empty());
+            let field = build.field();
+            let cell = build.cell_for(40.0);
+            let fast = build.surface(cell).unwrap();
+            let grid = grid_for(&field.bounds().expanded(cell), cell).unwrap();
+            let mut values = vec![0.0f32; grid.sample_count()];
+            for k in 0..grid.n[2] {
+                for j in 0..grid.n[1] {
+                    for i in 0..grid.n[0] {
+                        let d = field.distance(grid.position(i, j, k));
+                        let border = i == 0 || j == 0 || k == 0 || i + 1 == grid.n[0] || j + 1 == grid.n[1] || k + 1 == grid.n[2];
+                        values[grid.index(i, j, k)] = if border { d.abs().max(1e-20) } else if d <= 0.0 { d.min(-1e-20) } else { d };
+                    }
+                }
+            }
+            let dense = sculpt_volume::sdf::surface_from_sdf(&values, &grid, [false; 3]).unwrap();
+            assert_eq!(fast.stats.cells, dense.stats.cells, "{count} pieces");
+            assert_eq!(fast.indices.len(), dense.indices.len(), "{count} pieces");
+            let (a, b) = (closed(&fast).signed_volume(), closed(&dense).signed_volume());
+            assert!((a / b - 1.0).abs() < 0.05, "{a} vs {b}");
+        }
+        for axis in 0..3 {
+            let mut build = crate::timing::crowd_in_groups(17);
+            build.mirror[axis] = true;
+            let surface = build.surface(build.cell_for(50.0)).unwrap();
+            closed(&surface);
+            assert_exact_mirror(&surface, axis);
+        }
+    }
+
+    /// A crisp cut inside a group keeps its sharp rim, as a loose one does: the creases are found
+    /// through the groups.
+    #[test]
+    fn a_groups_own_cut_meshes_as_cleanly_as_a_loose_one() {
+        use crate::model::Group;
+        let block = crisp(Kind::Box).sized(Vec3::new(0.5, 0.3, 0.5));
+        let hole = crisp(Kind::Cylinder).sized(Vec3::new(0.2, 0.4, 0.2)).mode(Mode::Cut);
+        let loose = Build::new().with(block).with(hole);
+        let grouped = Build::new().with_group(Group { blend: 0.0, ..Group::new(1) }, [block, hole]);
+        let cell = loose.cell_for(60.0);
+        let (a, b) = (loose.surface(cell).unwrap(), grouped.surface(cell).unwrap());
+        assert_eq!(a.positions.len(), b.positions.len());
+        assert_eq!(a.indices, b.indices);
+        for (p, q) in a.positions.iter().zip(&b.positions) {
+            assert!(p.distance(*q) < 1e-6, "{p} vs {q}");
+        }
+    }
+
     #[test]
     fn hollow_and_overlapping_builds_stay_closed() {
         let mut shell = Piece::new(Kind::Ball).sized(Vec3::new(0.6, 0.5, 0.45));

@@ -371,7 +371,7 @@ fn a_new_build_still_being_made_is_scaffold_at_risk() {
 fn every_command_does_what_it_says() {
     let (mut bench, mut tool) = bench();
     let names: Vec<&str> = tool.commands().iter().map(|c| c.name).collect();
-    assert_eq!(names, ["list", "add", "set", "remove", "copy", "select", "save_part", "add_part", "add_sculpt", "set_down", "settings", "new", "edit", "done", "undo"]);
+    assert_eq!(names, ["list", "add", "set", "remove", "copy", "select", "group", "set_group", "ungroup", "save_part", "add_part", "add_sculpt", "set_down", "settings", "new", "edit", "done", "undo"]);
 
     assert!(bench.command(&mut tool, "add", &Saved::fields([])).unwrap().is_err(), "kind is needed");
     let text = ok(bench.command(&mut tool, "add", &args([("kind", "box".into())])));
@@ -477,7 +477,7 @@ fn the_panel_draws_every_card() {
 
 #[test]
 fn the_demos_build_and_finish() {
-    for what in ["mug", "robot", "cut", "hull", "casing"] {
+    for what in ["mug", "robot", "cut", "hull", "casing", "groups"] {
         let (mut bench, mut tool) = bench();
         bench.call(|cx| tool.demo(cx, &format!("{what}+made")));
         assert!(bench.framed.is_some());
@@ -704,4 +704,294 @@ fn shell_makes_the_whole_object_hollow_and_zero_makes_it_solid() {
     ok(bench.command(&mut tool, "settings", &args([("shell", 0.0f32.into())])));
     let field = sculpt_solid::Field::new(&tool.shapes().build);
     assert!(field.distance(tool.space.to_build(Vec3::ZERO)) < 0.0, "solid again");
+}
+
+/// A plate, and on it a bolt with a bore that goes down through both: shapes 1 to 3, all crisp.
+fn plate_bolt_and_bore(bench: &mut Bench, tool: &mut ShapesTool) {
+    let shape = |kind: &str, name: &str, mode: &str, at: [f32; 3], size: [f32; 3]| {
+        args([("kind", kind.into()), ("shape_name", name.into()), ("mode", mode.into()), ("position", Saved::numbers(&at)), ("size", Saved::numbers(&size)), ("blend", 0.0f32.into())])
+    };
+    ok(bench.command(tool, "add", &shape("Box", "Plate", "Add", [0.0, 0.0, 0.0], [4.0, 0.4, 4.0])));
+    ok(bench.command(tool, "add", &shape("Cylinder", "Bolt", "Add", [0.0, 0.4, 0.0], [1.0, 0.4, 1.0])));
+    ok(bench.command(tool, "add", &shape("Cylinder", "Bore", "Cut", [0.0, 0.2, 0.0], [0.4, 2.0, 0.4])));
+}
+
+/// Whether the build is solid at a point of the world.
+fn solid_at(tool: &ShapesTool, world: Vec3) -> bool {
+    sculpt_solid::Field::new(&tool.shapes().build).distance(tool.space.to_build(world)) < 0.0
+}
+
+fn shapes_2_and_3() -> Saved {
+    Saved::List(vec![2.into(), 3.into()])
+}
+
+#[test]
+fn g_groups_the_picked_shapes_and_shift_g_takes_the_group_apart() {
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    let (in_plate, in_bolt) = (Vec3::ZERO, Vec3::new(0.0, 0.4, 0.0));
+    assert!(!solid_at(&tool, in_plate) && !solid_at(&tool, in_bolt), "loose, the bore goes through both");
+    ok(bench.command(&mut tool, "select", &args([("shape", "Bolt".into()), ("also", Saved::List(vec!["Bore".into()]))])));
+    assert!(bench.key(&mut tool, Key::G));
+    assert_eq!(tool.shapes().group_names, ["Group 1"]);
+    let id = tool.session.picked_group().expect("the new group is picked whole");
+    assert_eq!(tool.shapes().members(id), [1, 2]);
+    assert!(solid_at(&tool, in_plate), "the bore cuts only its group now");
+    assert!(!solid_at(&tool, in_bolt));
+    assert!(bench.status.as_ref().is_some_and(|(text, good)| *good && text.contains("Group 1")), "{:?}", bench.status);
+    // G on a group that is picked already says so and changes nothing.
+    assert!(bench.key(&mut tool, Key::G));
+    assert!(bench.status.as_ref().is_some_and(|(_, good)| !*good), "{:?}", bench.status);
+    assert_eq!(tool.shapes().build.groups.len(), 1);
+    // One step, and the pick comes back with it.
+    assert!(bench.undo(&mut tool));
+    assert!(tool.shapes().build.groups.is_empty() && !solid_at(&tool, in_plate));
+    assert_eq!(tool.session.group(), vec![1, 2]);
+    assert!(bench.redo(&mut tool));
+    assert_eq!(tool.session.picked_group(), Some(id));
+    bench.env.mods.shift = true;
+    assert!(bench.key(&mut tool, Key::G));
+    bench.env.mods.shift = false;
+    let shapes = tool.shapes();
+    assert!(shapes.build.groups.is_empty() && shapes.group_names.is_empty());
+    assert_eq!((shapes.build.pieces[1].mode, shapes.build.pieces[2].mode), (Mode::Add, Mode::Cut));
+    assert_eq!(tool.session.group(), vec![1, 2], "its shapes stay picked");
+    assert!(!solid_at(&tool, in_plate));
+}
+
+#[test]
+fn a_click_picks_the_whole_group_and_a_second_click_the_shape() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("shape_name", "Left".into()), ("position", Saved::numbers(&[-1.5, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("shape_name", "Body".into()), ("position", Saved::numbers(&[1.0, 0.0, 0.0])), ("size", 1.0f32.into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("shape_name", "Knob".into()), ("position", Saved::numbers(&[1.0, 0.7, 0.0])), ("size", 0.6f32.into())])));
+    ok(bench.command(&mut tool, "group", &args([("shapes", Saved::List(vec![2.into(), "Knob".into()])), ("repeat", 2.into()), ("repeat_axis", "Z".into()), ("repeat_gap", (-3.0f32).into())])));
+    let id = tool.session.picked_group().expect("a new group is picked whole");
+    let grouped = tool.shapes().clone();
+    bench.click(&mut tool, Vec2::new(30.0, 30.0), Button::Left);
+    assert_eq!((tool.selected(), tool.session.picked_group()), (None, None));
+    let body = bench.px(Vec3::new(1.0, 0.0, 0.5));
+    bench.click(&mut tool, body, Button::Left);
+    assert_eq!((tool.session.picked_group(), tool.session.group()), (Some(id), vec![1, 2]), "a shape of a group picks the group");
+    bench.click(&mut tool, body, Button::Left);
+    assert_eq!((tool.session.picked_group(), tool.session.group()), (None, vec![1]), "clicked again, the shape itself");
+    bench.click(&mut tool, bench.px(Vec3::new(-1.5, 0.0, 0.5)), Button::Left);
+    assert_eq!(tool.session.group(), vec![0], "a loose shape is picked as ever");
+    assert_eq!(*tool.shapes(), grouped, "clicks change nothing");
+
+    // Dragged, the whole group goes, its own copies with it.
+    let was = |tool: &ShapesTool| (tool.shapes().build.pieces[1].position, tool.shapes().build.pieces[2].position, tool.shapes().build.group(id).unwrap().repeat.centre);
+    let before = was(&tool);
+    bench.drag(&mut tool, body, bench.px(Vec3::new(1.0, 0.8, 0.5)));
+    let after = was(&tool);
+    let by = after.0 - before.0;
+    assert!(by.y > 0.5, "moved up: {by:?}");
+    assert!((after.1 - before.1 - by).length() < 1e-4 && (after.2 - before.2 - by).length() < 1e-4);
+    assert_eq!(tool.session.picked_group(), Some(id));
+    assert_eq!(tool.shapes().build.pieces[0], grouped.build.pieces[0], "the loose shape stayed");
+    assert!(bench.undo(&mut tool));
+    assert_eq!(*tool.shapes(), grouped, "one step");
+
+    // The gizmo sits on the group's first shape and carries the rest.
+    ok(bench.command(&mut tool, "select", &args([("group", 1.into())])));
+    bench.frame(&mut tool);
+    let target = tool.gizmo().expect("a picked group has the gizmo");
+    let to = Placement { position: target.placement.position + Vec3::new(0.0, 0.0, 1.0), ..target.placement };
+    assert!(bench.gizmo(&mut tool, to));
+    let after = was(&tool);
+    for (now, then) in [(after.0, before.0), (after.1, before.1), (after.2, before.2)] {
+        assert!((now - then - Vec3::Z).length() < 1e-4, "{now:?} from {then:?}");
+    }
+}
+
+#[test]
+fn c_and_delete_copy_and_take_away_a_whole_group() {
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    ok(bench.command(&mut tool, "group", &args([("shapes", shapes_2_and_3()), ("group_name", "Bored Bolt".into())])));
+    let first = tool.session.picked_group().unwrap();
+    assert!(bench.key(&mut tool, Key::C));
+    let shapes = tool.shapes();
+    assert_eq!((shapes.len(), shapes.build.groups.len()), (5, 2));
+    let copy = tool.session.picked_group().expect("the copy is picked whole");
+    assert_ne!(copy, first);
+    assert_eq!((shapes.members(first), shapes.members(copy)), (vec![1, 2], vec![3, 4]));
+    assert_eq!(shapes.group_name(copy), "Group 1");
+    assert_eq!(shapes.build.pieces[4].mode, Mode::Cut);
+    assert!(shapes.build.pieces[3].position.x > shapes.build.pieces[1].position.x + 0.1, "a little to one side");
+    assert!(bench.key(&mut tool, Key::Delete));
+    assert_eq!((tool.shapes().len(), tool.shapes().build.groups.len()), (3, 1));
+    assert_eq!(tool.selected(), None);
+    assert!(bench.undo(&mut tool));
+    assert_eq!((tool.shapes().len(), tool.session.picked_group()), (5, Some(copy)));
+}
+
+#[test]
+fn a_shape_placed_while_one_of_a_groups_shapes_is_picked_joins_the_group() {
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    ok(bench.command(&mut tool, "group", &args([("shapes", shapes_2_and_3())])));
+    let id = tool.session.picked_group().unwrap();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("position", Saved::numbers(&[1.5, 0.4, 1.5])), ("size", 0.4f32.into())])));
+    assert_eq!(tool.shapes().build.pieces[3].group, 0, "an agent's shape is loose unless it names a group");
+    // The bore picked on its own: the user is working in its group.
+    ok(bench.command(&mut tool, "select", &args([("shape", "Bore".into())])));
+    place(&mut bench, &mut tool, Kind::Cone, CENTRE, None);
+    assert_eq!(tool.shapes().names, ["Plate", "Bolt", "Bore", "Cone 1", "Ball 1"]);
+    assert_eq!((tool.selected(), tool.shapes().build.pieces[3].group), (Some(3), id));
+    assert!(bench.status.as_ref().is_some_and(|(text, _)| text.contains("in Group 1")), "{:?}", bench.status);
+    // The whole group picked: the new shape is beside it, not in it.
+    ok(bench.command(&mut tool, "select", &args([("group", "Group 1".into())])));
+    place(&mut bench, &mut tool, Kind::Box, CENTRE, None);
+    assert_eq!((tool.selected(), tool.shapes().build.pieces[5].group), (Some(5), 0));
+}
+
+#[test]
+fn s_sets_a_whole_group_down_on_what_is_under_it() {
+    let (mut bench, mut tool) = bench();
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("position", Saved::numbers(&[0.0, 0.0, 0.0])), ("size", Saved::numbers(&[2.0, 0.2, 2.0]))])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("position", Saved::numbers(&[0.0, 1.0, 0.0])), ("size", 0.4f32.into())])));
+    ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("position", Saved::numbers(&[0.0, 1.3, 0.0])), ("size", 0.3f32.into())])));
+    ok(bench.command(&mut tool, "group", &args([("shapes", shapes_2_and_3())])));
+    assert!(bench.key(&mut tool, Key::S));
+    let y = |i: usize| tool.space.to_world(tool.shapes().build.pieces[i].position).y;
+    assert!((y(1) - 0.3).abs() < 0.01, "the group's first shape rests on the plate: {}", y(1));
+    assert!((y(2) - y(1) - 0.3).abs() < 1e-4, "and the rest of the group came down with it");
+    assert!(bench.status.as_ref().is_some_and(|(text, good)| *good && text.contains("Group 1")), "{:?}", bench.status);
+}
+
+#[test]
+fn the_group_commands_do_what_they_say() {
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    assert!(bench.command(&mut tool, "set_group", &args([("mode", "Cut".into())])).unwrap().is_err(), "no group is picked");
+    assert!(bench.command(&mut tool, "ungroup", &Saved::Null).unwrap().is_err());
+    assert!(bench.command(&mut tool, "group", &args([("shapes", Saved::List(vec![9.into()]))])).unwrap().is_err());
+
+    let text = ok(bench.command(
+        &mut tool,
+        "group",
+        &args([
+            ("shapes", Saved::List(vec!["Bolt".into(), 3.into()])),
+            ("group_name", "Fittings".into()),
+            ("blend", 0.2f32.into()),
+            ("join", "Chamfer".into()),
+            ("repeat", 3.into()),
+            ("repeat_axis", "X".into()),
+            ("repeat_gap", 1.2f32.into()),
+        ]),
+    ));
+    assert!(text.contains("Fittings") && text.contains("2 shapes"), "{text}");
+    let id = tool.session.picked_group().expect("picked whole");
+    let group = *tool.shapes().build.group(id).unwrap();
+    assert_eq!((group.mode, group.join, group.repeat.count, group.repeat.axis), (Mode::Add, Join::Chamfer, 3, 0));
+    assert!((group.blend - 0.2).abs() < 1e-6 && (tool.space.length_to_world(group.repeat.spacing) - 1.2).abs() < 1e-4);
+    assert!(solid_at(&tool, Vec3::ZERO), "the bore cuts only the bolt");
+    assert!(!solid_at(&tool, Vec3::new(1.2, 0.4, 0.0)) && solid_at(&tool, Vec3::new(1.55, 0.4, 0.0)), "each copy of the group is a bolt with its own bore");
+
+    let list = ok(bench.command(&mut tool, "list", &Saved::Null));
+    assert!(list.contains("\"groups\"") && list.contains("\"group_name\": \"Fittings\"") && list.contains("\"group\": \"Fittings\""), "{list}");
+
+    // By name, whatever its capitals, or by number.
+    ok(bench.command(&mut tool, "set_group", &args([("group", "fittings".into()), ("mode", "Cut".into()), ("shown", false.into()), ("group_name", "Bolts".into())])));
+    let group = *tool.shapes().build.group(id).unwrap();
+    assert_eq!((group.mode, group.shown, tool.shapes().group_name(id)), (Mode::Cut, false, "Bolts"));
+    assert_eq!(tool.session.picked_group(), Some(id), "it stays picked");
+    assert!(bench.command(&mut tool, "set_group", &args([("group", 7.into())])).unwrap().is_err());
+    assert!(bench.command(&mut tool, "set_group", &args([("group", "Teapots".into())])).unwrap().is_err());
+    assert!(bench.command(&mut tool, "set_group", &args([("group", 1.into()), ("mode", "Glue".into())])).unwrap().is_err());
+    ok(bench.command(&mut tool, "set_group", &args([("group", 1.into()), ("mode", "Add".into()), ("shown", true.into()), ("repeat", 1.into())])));
+    assert!(bench.undo(&mut tool) && tool.shapes().build.group(id).unwrap().mode == Mode::Cut, "one step");
+    assert!(bench.redo(&mut tool));
+
+    // A new shape straight into the group; a shape moved in, and out again.
+    let text = ok(bench.command(&mut tool, "add", &args([("kind", "Ball".into()), ("group", "Bolts".into()), ("position", Saved::numbers(&[0.0, 0.7, 0.0])), ("size", 0.3f32.into())])));
+    assert!(text.contains("shape 4"), "{text}");
+    assert_eq!(tool.shapes().members(id), [1, 2, 3]);
+    ok(bench.command(&mut tool, "add", &args([("kind", "Box".into()), ("shape_name", "Foot".into()), ("position", Saved::numbers(&[1.5, -0.4, 1.5])), ("size", 0.4f32.into())])));
+    ok(bench.command(&mut tool, "set", &args([("shape", "Foot".into()), ("group", 1.into())])));
+    assert_eq!((tool.shapes().members(id), tool.selected()), (vec![1, 2, 3, 4], Some(4)));
+    ok(bench.command(&mut tool, "set", &args([("shape", "Bolt".into()), ("group", "none".into())])));
+    assert_eq!(tool.shapes().names, ["Plate", "Bore", "Ball 1", "Foot", "Bolt"]);
+    assert_eq!(tool.shapes().members(id), [1, 2, 3]);
+
+    // Pick, copy and remove a whole group.
+    let text = ok(bench.command(&mut tool, "select", &args([("group", "Bolts".into())])));
+    assert!(text.contains("Bolts") && tool.session.picked_group() == Some(id), "{text}");
+    let text = ok(bench.command(&mut tool, "copy", &args([("group", 1.into()), ("offset", Saved::numbers(&[0.0, 0.0, 1.0]))])));
+    assert!(text.contains("Group 1"), "{text}");
+    assert_eq!((tool.shapes().len(), tool.shapes().build.groups.len()), (8, 2));
+    let copy = tool.session.picked_group().unwrap();
+    assert!((tool.shapes().build.pieces[5].position - tool.shapes().build.pieces[1].position - Vec3::Z).length() < 1e-4);
+    ok(bench.command(&mut tool, "remove", &args([("group", 2.into())])));
+    assert_eq!((tool.shapes().len(), tool.shapes().build.group(copy).is_none()), (5, true));
+    let text = ok(bench.command(&mut tool, "ungroup", &args([("group", "Bolts".into())])));
+    assert!(tool.shapes().build.groups.is_empty(), "{text}");
+    ok(bench.command(&mut tool, "undo", &Saved::Null));
+    assert_eq!(tool.shapes().build.groups.len(), 1, "one step");
+
+    // The object keeps the group, and so does a file.
+    ok(bench.command(&mut tool, "settings", &args([("detail", 100.0f32.into())])));
+    bench.leave(&mut tool);
+    settle(&mut bench, &mut tool);
+    let object = bench.doc.active_info().expect("the object was made").id;
+    let kept = tool.remembered(object).expect("its shapes are remembered").clone();
+    assert_eq!(kept.build.groups.len(), 1);
+    let saved = bench.save_tool(&tool);
+    let mesh = mesh_of(&mut bench, object);
+    let ids = bench.open(vec![("Shapes", mesh)]);
+    let mut fresh = ShapesTool::new();
+    bench.load_tool(&mut fresh, &ids, saved, Arrival::Replaced);
+    crate::saved::tests::assert_same(fresh.remembered(ids[0]).expect("the shapes came with the file"), &kept);
+}
+
+#[test]
+fn a_group_saved_as_a_part_comes_in_as_a_group() {
+    let library = std::env::temp_dir().join(format!("sculpt-library-groups-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&library);
+    let (mut bench, mut tool) = bench();
+    bench.env.library = Some(Box::leak(library.clone().into_boxed_path()));
+    bench.enter(&mut tool);
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    ok(bench.command(&mut tool, "group", &args([("shapes", shapes_2_and_3()), ("group_name", "Bored Bolt".into())])));
+    let text = ok(bench.command(&mut tool, "save_part", &args([("part_name", "Bored Bolt".into())])));
+    assert!(text.contains("Bored Bolt"), "{text}");
+    ok(bench.command(&mut tool, "add_part", &args([("part_name", "Bored Bolt".into()), ("position", Saved::numbers(&[1.5, 0.2, 1.5]))])));
+    let shapes = tool.shapes();
+    assert_eq!((shapes.len(), shapes.build.groups.len()), (5, 2), "only the picked group was saved, and it came in as a group");
+    let copy = tool.session.picked_group().expect("the part is picked whole");
+    assert_eq!(shapes.members(copy), [3, 4]);
+    assert!(solid_at(&tool, Vec3::new(1.5, 0.0, 1.5)), "its bore cuts only the part, not the plate it stands on");
+    assert!(!solid_at(&tool, Vec3::new(1.5, 0.4, 1.5)) && solid_at(&tool, Vec3::new(1.85, 0.4, 1.5)));
+    ok(bench.command(&mut tool, "undo", &Saved::Null));
+    assert_eq!((tool.shapes().len(), tool.shapes().build.groups.len()), (3, 1), "one step");
+    let _ = std::fs::remove_dir_all(&library);
+}
+
+#[test]
+fn the_panel_draws_a_group_and_its_shapes() {
+    fn draw(bench: &mut Bench, tool: &mut ShapesTool, ctx: &egui::Context) {
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                bench.call(|cx| tool.panel(ui, cx));
+            });
+            assert!(!output.shapes.is_empty());
+            output.textures_delta.clear();
+        }
+    }
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    ok(bench.command(&mut tool, "group", &args([("shapes", shapes_2_and_3()), ("mode", "Groove".into()), ("repeat", 3.into()), ("repeat_kind", "Circle".into())])));
+    let ctx = egui::Context::default();
+    sculpt_toolkit::theme::install(&ctx);
+    // The group picked whole, then its first shape, then another of its shapes, then a hidden group.
+    draw(&mut bench, &mut tool, &ctx);
+    for shape in [2, 3] {
+        ok(bench.command(&mut tool, "select", &args([("shape", shape.into())])));
+        draw(&mut bench, &mut tool, &ctx);
+    }
+    ok(bench.command(&mut tool, "set_group", &args([("group", 1.into()), ("shown", false.into()), ("mode", "Add".into())])));
+    ok(bench.command(&mut tool, "settings", &args([("fixed_edges", true.into())])));
+    ok(bench.command(&mut tool, "select", &args([("group", 1.into())])));
+    draw(&mut bench, &mut tool, &ctx);
 }

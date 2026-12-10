@@ -26,6 +26,8 @@ pub struct Snapshot {
     pub selected: Option<usize>,
     /// Every shape picked, the selected one first (see [`Session::group`]).
     pub group: Vec<usize>,
+    /// The group of shapes picked as a whole, if one was (see [`Session::picked_group`]).
+    pub whole: Option<u32>,
 }
 
 pub struct Session {
@@ -44,6 +46,10 @@ pub struct Session {
     /// count, so nothing that picks a shape needs to know about them.
     also: Vec<usize>,
     also_for: Option<usize>,
+    /// A group of shapes (`sculpt_solid::Group`) picked as a whole, and the pick it was made with:
+    /// like `also`, it no longer counts once `selected` is changed another way.
+    whole: Option<u32>,
+    whole_for: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     /// When the build last changed, so a slider drag is one step and builds draft previews.
@@ -74,6 +80,8 @@ impl Session {
             selected: None,
             also: Vec::new(),
             also_for: None,
+            whole: None,
+            whole_for: None,
             undo: Vec::new(),
             redo: Vec::new(),
             changed_at: f64::NEG_INFINITY,
@@ -104,7 +112,7 @@ impl Session {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        Snapshot { shapes: self.shapes.clone(), selected: self.selected, group: self.group() }
+        Snapshot { shapes: self.shapes.clone(), selected: self.selected, group: self.group(), whole: self.picked_group() }
     }
 
     /// Every shape picked: the selected one first, then those Shift+click added, in list order.
@@ -132,6 +140,32 @@ impl Session {
         self.also = picked.iter().skip(1).copied().collect();
         self.also.sort_unstable();
         self.also_for = self.selected;
+        self.whole = None;
+    }
+
+    /// The group of shapes that is picked as a whole, if one is: its row in the list was clicked,
+    /// or one of its shapes in the view. Every shape of it is picked then, and nothing else.
+    pub fn picked_group(&self) -> Option<u32> {
+        let id = self.whole.filter(|_| self.whole_for == self.selected)?;
+        let mut picked = self.group();
+        picked.sort_unstable();
+        (!picked.is_empty() && picked == self.shapes.members(id)).then_some(id)
+    }
+
+    /// Picks a group of shapes as a whole: every shape of it, the first the selected one.
+    pub fn pick_group(&mut self, id: u32) {
+        let members = self.shapes.members(id);
+        self.set_group(&members);
+        self.whole = (!members.is_empty()).then_some(id);
+        self.whole_for = self.selected;
+    }
+
+    /// Picks one shape on its own, even when it is all there is of its group; `None` picks nothing.
+    pub fn pick_one(&mut self, index: Option<usize>) {
+        self.selected = index.filter(|&i| i < self.shapes.len());
+        self.also.clear();
+        self.also_for = self.selected;
+        self.whole = None;
     }
 
     /// Adds a shape to what is picked, or takes it out (Shift+click). With nothing picked it becomes
@@ -189,6 +223,8 @@ impl Session {
         if snapshot.group.is_empty() {
             self.selected = snapshot.selected.filter(|&i| i < self.shapes.len());
         }
+        self.whole = snapshot.whole;
+        self.whole_for = self.selected;
         self.changed_at = now - COALESCE_SECONDS * 2.0;
         true
     }
@@ -268,5 +304,46 @@ mod tests {
         let clean = Session::of_object(ObjectId(4), shapes.clone(), Some(shapes), false);
         assert!(!clean.needs_bake());
         assert!(!Session::new_build(2, &Shapes::default()).needs_bake(), "an empty build makes nothing");
+    }
+
+    #[test]
+    fn a_group_is_picked_whole_until_one_of_its_shapes_is_picked() {
+        let mut s = session();
+        s.edit(1.0, |shapes, _| {
+            shapes.push(Piece::new(Kind::Box), None);
+            shapes.push(Piece::new(Kind::Cone), None);
+        });
+        let id = s.shapes.make_group(&[1, 2], None).unwrap().0;
+        s.pick_group(id);
+        assert_eq!((s.group(), s.picked_group(), s.selected), (vec![1, 2], Some(id), Some(1)));
+        s.pick_one(Some(1));
+        assert_eq!((s.group(), s.picked_group()), (vec![1], None), "the same shape, now on its own");
+        s.toggle(2);
+        assert_eq!((s.group(), s.picked_group()), (vec![1, 2], None), "every shape of it picked one by one is not the group picked whole");
+        s.pick_group(id);
+        s.selected = Some(0);
+        assert_eq!(s.picked_group(), None);
+        s.pick_group(99);
+        assert_eq!((s.group(), s.picked_group()), (vec![], None), "no such group picks nothing");
+    }
+
+    #[test]
+    fn undo_gives_back_a_group_that_was_picked_whole() {
+        let mut s = session();
+        s.edit(1.0, |shapes, _| {
+            shapes.push(Piece::new(Kind::Box), None);
+        });
+        let before = s.snapshot();
+        let id = s.shapes.make_group(&[0, 1], None).unwrap().0;
+        s.pick_group(id);
+        s.changed(before, 2.0, true);
+        s.edit(3.0, |shapes, _| shapes.remove_group(id));
+        assert!(s.shapes.is_empty() && s.picked_group().is_none());
+        assert!(s.step(false, 4.0));
+        assert_eq!((s.shapes.len(), s.picked_group()), (2, Some(id)));
+        assert!(s.step(false, 5.0));
+        assert!(s.shapes.build.groups.is_empty() && s.picked_group().is_none());
+        assert!(s.step(true, 6.0));
+        assert_eq!(s.shapes.build.groups.len(), 1);
     }
 }

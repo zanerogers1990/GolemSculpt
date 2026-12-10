@@ -5,9 +5,10 @@
 //! Each goes through the same code the panel and the viewport run: a change of shapes is one step of
 //! the tool's own history (Ctrl+Z, or `undo`), and `done` is the scene's one step, saying what the
 //! status line says. Shapes are numbered from 1, in the list's order: each acts on the ones before it.
+//! Groups are numbered from 1 too, in the order they come in the list.
 
 use glam::{EulerRot, Quat, Vec3};
-use sculpt_solid::{Join, Kind, Mode, Piece, RepeatKind};
+use sculpt_solid::{Group, Join, Kind, Mode, Piece, RepeatKind};
 use sculpt_solid::model::{MAX_RADIAL, MAX_REPEAT};
 use sculpt_toolkit::commands::{Setting, report};
 use sculpt_toolkit::{Args, CommandInfo, Ctx, ObjectId, Placement, Saved};
@@ -63,33 +64,84 @@ const SHAPE_SETTINGS: [Setting; SHARED] = [
 const SHAPE: Setting =
     Setting::text("shape", "Which shape: its number in the list (1 is the first) or its name, as list says. Leave out for the selected shape.");
 
-const ADD_SETTINGS: [Setting; SHARED + 1] = {
-    let mut all = [Setting::text("kind", KIND_WORDS); SHARED + 1];
+/// Which group a command is about.
+const GROUP: Setting =
+    Setting::text("group", "Which group: its number among the groups (1 is the first, as list answers them) or its name. Leave out for the group that is picked.");
+
+const ADD_SETTINGS: [Setting; SHARED + 2] = {
+    let mut all = [Setting::text("kind", KIND_WORDS); SHARED + 2];
     let mut i = 0;
     while i < SHARED {
         all[i + 1] = SHAPE_SETTINGS[i];
         i += 1;
     }
+    all[SHARED + 1] = Setting::text("group", "Put it in this group (its number or name, as list answers them), after the shapes the group has: it then acts only on those. Leave out for a shape on its own at the end of the list.");
     all
 };
 
-const SET_SETTINGS: [Setting; SHARED + 3] = {
-    let mut all = [SHAPE; SHARED + 3];
+const SET_SETTINGS: [Setting; SHARED + 4] = {
+    let mut all = [SHAPE; SHARED + 4];
     let mut i = 0;
     while i < SHARED {
         all[i + 1] = SHAPE_SETTINGS[i];
         i += 1;
     }
     all[SHARED + 1] = Setting::flag("shown", "Whether it takes part: a hidden shape is kept but makes nothing.");
-    all[SHARED + 2] = Setting::number("order", "Move it to this place in the list (1 is the first). Shapes later in the list act on more.");
+    all[SHARED + 2] = Setting::number("order", "Move it to this place in the list (1 is the first). Shapes later in the list act on more. A shape of a group stays among its group's shapes.");
+    all[SHARED + 3] = Setting::text("group", "Move it into this group (its number or name), after the shapes the group has; \"none\" takes it out of its group, to act on its own just after it.");
+    all
+};
+
+/// How many settings `group` and `set_group` share.
+const GROUP_SHARED: usize = 13;
+
+/// What a group is called and how it joins the rest, for `group` and `set_group`.
+const GROUP_SETTINGS: [Setting; GROUP_SHARED] = [
+    Setting::text("group_name", "A name for the group (it gets one like \"Group 2\" otherwise)."),
+    Setting::choice(
+        "mode",
+        &["Add", "Cut", "Overlap", "Raise", "Inset", "Groove"],
+        "What the group does, as one shape, to the shapes before it: Add joins them, Cut is taken out of them, Overlap keeps only where both are, Raise, Inset and Groove press into their surface as a shape does. A box that adds and a cylinder that cuts, in a group that cuts, make a pocket with an island left standing in it.",
+    ),
+    Setting::number("blend", "How wide and smooth the group's join with the shapes before it is; 0 is a crisp edge. 0 to 1 (a share of the thickness of its thickest shape), or, when settings' fixed_edges is on, a length in the scene's units."),
+    Setting::choice("join", &["Soft", "Chamfer"], "Soft rounds the group's join with the rest like clay; Chamfer makes it a flat bevel. Only shows with blend above 0."),
+    Setting::number("depth", "For a group that is Raise, Inset or Groove: how far in or out, in the scene's units."),
+    Setting::number("width", "For a group that is Groove: how wide the groove is, in the scene's units."),
+    Setting::flag("shown", "Whether the group takes part: hidden, none of its shapes makes anything."),
+    Setting::number("repeat", "How many copies of the whole group there are, itself counted, 1 (none) to 64: a row of slotted bolts, each cut only by its own slot."),
+    Setting::choice("repeat_kind", &["Line", "Circle"], "The copies go in a line (repeat_gap apart) or round a circle (repeat_spread degrees)."),
+    Setting::choice("repeat_axis", &["X", "Y", "Z"], "Along or round which of the object's axes the copies go."),
+    Setting::number("repeat_gap", "For a line: how far apart the copies are, in the scene's units; below zero goes the other way."),
+    Setting::number("repeat_spread", "For a circle: how far round the copies go in degrees, 1 to 360."),
+    Setting::list("repeat_around", "For a circle: a point on the axis it goes round, [x, y, z] in the scene's units (world space)."),
+];
+
+const NEW_GROUP_SETTINGS: [Setting; GROUP_SHARED + 2] = {
+    let mut all = [Setting::list("shapes", "The shapes to group, by number or name, e.g. [2, 3]. Leave out for the shapes that are picked."); GROUP_SHARED + 2];
+    all[1] = Setting::text("group", "Put the shapes into this group (its number or name) instead of making a new one.");
+    let mut i = 0;
+    while i < GROUP_SHARED {
+        all[i + 2] = GROUP_SETTINGS[i];
+        i += 1;
+    }
+    all
+};
+
+const SET_GROUP_SETTINGS: [Setting; GROUP_SHARED + 1] = {
+    let mut all = [GROUP; GROUP_SHARED + 1];
+    let mut i = 0;
+    while i < GROUP_SHARED {
+        all[i + 1] = GROUP_SETTINGS[i];
+        i += 1;
+    }
     all
 };
 
 /// Everything the tool offers.
-pub(crate) static COMMANDS: [CommandInfo; 15] = [
+pub(crate) static COMMANDS: [CommandInfo; 18] = [
     CommandInfo::new(
         "list",
-        "Answer every shape of the object being built (number, name, kind, mode, position, size, rotation, blend...), which is selected, the mirror and detail settings, the saved parts, and which object it is.",
+        "Answer every shape of the object being built (number, name, kind, mode, position, size, rotation, blend, the group it is in...), every group of shapes (number, name, how it joins the rest, which shapes are in it), which is selected, the mirror and detail settings, the saved parts, and which object it is.",
         &[],
     ),
     CommandInfo::new(
@@ -98,25 +150,48 @@ pub(crate) static COMMANDS: [CommandInfo; 15] = [
         &ADD_SETTINGS,
     ),
     CommandInfo::new("set", "Change a shape: any setting given is changed, as one undo step of the tool's own. Answers the shape as it is now.", &SET_SETTINGS),
-    CommandInfo::new("remove", "Delete a shape, as one undo step of the tool's own.", &[SHAPE]),
+    CommandInfo::new(
+        "remove",
+        "Delete a shape, or with group a whole group and every shape in it, as one undo step of the tool's own.",
+        &[SHAPE, Setting::text("group", "Delete this whole group (its number or name) instead of one shape.")],
+    ),
     CommandInfo::new(
         "copy",
-        "Copy a shape, as one undo step, and select the copy. Answers its number.",
-        &[SHAPE, Setting::list("offset", "How far from the original the copy goes, [x, y, z] in the scene's units; leave out for a little to one side.")],
+        "Copy a shape, as one undo step, and select the copy (a shape of a group is copied into its group); or with group, copy a whole group as a new group. Answers its number.",
+        &[
+            SHAPE,
+            Setting::list("offset", "How far from the original the copy goes, [x, y, z] in the scene's units; leave out for a little to one side."),
+            Setting::text("group", "Copy this whole group (its number or name) instead of one shape."),
+        ],
     ),
     CommandInfo::new(
         "select",
-        "Select a shape, as clicking it does; give shape 0 or \"none\" to select nothing. also picks more shapes with it, as Shift+click does: then the gizmo moves, turns and sizes them together, and delete, copy, set_down and save_part take them all.",
-        &[SHAPE, Setting::list("also", "More shapes to pick with it, by number or name, e.g. [3, 4].")],
+        "Select a shape, as clicking it does; give shape 0 or \"none\" to select nothing. also picks more shapes with it, as Shift+click does: then the gizmo moves, turns and sizes them together, and delete, copy, set_down and save_part take them all. group picks a whole group instead.",
+        &[
+            SHAPE,
+            Setting::list("also", "More shapes to pick with it, by number or name, e.g. [3, 4]."),
+            Setting::text("group", "Pick this whole group (its number or name): every shape of it, to move, copy, delete or save as a part together."),
+        ],
+    ),
+    CommandInfo::new(
+        "group",
+        "Make a group of shapes, as one undo step, and pick it: the shapes then act on each other first (a cutter among them cuts only them), and what they make joins the shapes before the group as one shape. They are brought together in the list where the first of them is. The group starts out joining the rest the way its first shape did (cutting them, if that was a cutter), and that shape then simply adds inside it; set mode to change it. Groups do not go inside groups. Answers the group.",
+        &NEW_GROUP_SETTINGS,
+    ),
+    CommandInfo::new("set_group", "Change a group: its name, how it joins the shapes before it, whether it is shown, copies of the whole group. Any setting given is changed, as one undo step. Answers the group.", &SET_GROUP_SETTINGS),
+    CommandInfo::new(
+        "ungroup",
+        "Take a group apart, as one undo step: its shapes stay where they are in the list and each acts on every shape before it again. The first of them takes over how the group joined the rest.",
+        &[GROUP],
     ),
     CommandInfo::new(
         "save_part",
-        "Save every shape of the build as a part called part_name, kept between runs (a part of that name is saved over), to put into any build with add_part. Answers the parts there are.",
+        "Save every shape of the build as a part called part_name, kept between runs (a part of that name is saved over), to put into any build with add_part. With several shapes or a whole group selected (select), only those are saved; a group is saved as a group. Answers the parts there are.",
         &[Setting::text("part_name", "What to call the part.")],
     ),
     CommandInfo::new(
         "add_part",
-        "Put the saved part part_name into the build as one undo step, its shapes at the end of the list (a cutter in it cuts what it lands on), the middle of its bottom at position, upright, the size it was saved at. Answers the first of its shapes, which is selected.",
+        "Put the saved part part_name into the build as one undo step, its shapes at the end of the list (a cutter in it cuts what it lands on, unless the part was saved as a group: then it comes in as a group and cuts only that), the middle of its bottom at position, upright, the size it was saved at. Answers the first of its shapes, which is selected.",
         &[
             Setting::text("part_name", "Which saved part (list answers them)."),
             Setting::list("position", "Where the middle of its bottom goes, [x, y, z] in world space. Leave out to put it beside the scene."),
@@ -226,7 +301,33 @@ fn shape_report(shapes: &Shapes, index: usize, world: Placement, selected: bool,
             },
         ),
         ("shown", piece.shown.into()),
+        ("group", shapes.build.group_of(piece).map_or(Saved::Null, |group| shapes.group_name(group.id).into())),
         ("selected", selected.into()),
+    ])
+}
+
+/// A group as an agent reads it: `number` is its place among the groups in the list.
+fn group_report(shapes: &Shapes, id: u32, number: usize, picked: bool, space: &crate::shapes::Space) -> Saved {
+    let Some(group) = shapes.build.group(id) else { return Saved::Null };
+    let length = |v: f32| Saved::from(space.length_to_world(v));
+    let repeat = group.repeat;
+    Saved::fields([
+        ("number", Saved::from(number as i32)),
+        ("group_name", shapes.group_name(id).into()),
+        ("mode", group.mode.name().into()),
+        ("blend", if group.fixed { length(group.blend) } else { Saved::from(group.blend) }),
+        ("join", group.join.name().into()),
+        ("depth", length(group.depth)),
+        ("width", length(group.width)),
+        ("shown", group.shown.into()),
+        ("repeat", (repeat.count as i32).into()),
+        ("repeat_kind", repeat.kind.name().into()),
+        ("repeat_axis", ["X", "Y", "Z"][repeat.axis.min(2) as usize].into()),
+        ("repeat_gap", length(repeat.spacing)),
+        ("repeat_spread", repeat.span.into()),
+        ("repeat_around", point(space.to_world(repeat.centre))),
+        ("shapes", Saved::List(shapes.members(id).into_iter().map(|i| Saved::from((i + 1) as i32)).collect())),
+        ("picked", picked.into()),
     ])
 }
 
@@ -393,11 +494,27 @@ impl ShapesTool {
             "list" => Ok(self.list_report(cx)),
             "add" => self.command_add(cx, args),
             "set" => self.command_set(cx, args),
-            "remove" => self.which(args).and_then(|index| {
-                self.session.selected = Some(index);
+            "remove" => (|| {
+                if let Some(id) = self.which_group(args)? {
+                    let name = self.session.shapes.group_name(id).to_owned();
+                    self.session.pick_group(id);
+                    self.delete_selected(cx);
+                    return Ok(format!("Removed the group {name} and its shapes. {} shape{} left.", self.session.shapes.len(), plural(self.session.shapes.len())));
+                }
+                let index = self.which(args)?;
+                self.session.pick_one(Some(index));
                 self.delete_selected(cx);
                 Ok(format!("Removed shape {}. {} shape{} left.", index + 1, self.session.shapes.len(), plural(self.session.shapes.len())))
-            }),
+            })(),
+            "group" => self.command_group(cx, args),
+            "set_group" => self.command_set_group(cx, args),
+            "ungroup" => (|| {
+                if let Some(id) = self.which_group(args)? {
+                    self.session.pick_group(id);
+                }
+                let text = self.ungroup_picked(cx)?;
+                Ok(format!("{text} {}", self.list_report(cx)))
+            })(),
             "copy" => self.command_copy(cx, args),
             "select" => self.command_select(args),
             "add_sculpt" => (|| {
@@ -437,7 +554,7 @@ impl ShapesTool {
                 ))
             })(),
             "set_down" => self.which(args).and_then(|index| {
-                self.session.selected = Some(index);
+                self.session.pick_one(Some(index));
                 if !self.sit_selected(cx) {
                     return Err(format!("There is nothing under shape {} to set it down on: turn it so its bottom (its own -Y) faces the surface.", index + 1));
                 }
@@ -478,7 +595,162 @@ impl ShapesTool {
             for piece in &mut shapes.build.pieces {
                 *piece = piece.sane();
             }
+            for group in &mut shapes.build.groups {
+                *group = group.sane();
+            }
         });
+    }
+
+    /// The groups in the order they come in the list: a group's number is its place here, from 1.
+    fn group_ids(&self) -> Vec<u32> {
+        self.session.shapes.rows().into_iter().filter_map(|(group, _)| group).fold(Vec::new(), |mut ids, id| {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            ids
+        })
+    }
+
+    /// The group a command names with `group`, by number or name; `None` when it names none.
+    fn which_group(&self, args: Args) -> Result<Option<u32>, String> {
+        let ids = self.group_ids();
+        let shapes = &self.session.shapes;
+        let numbered = |n: f64| -> Result<u32, String> {
+            let n = n.round();
+            if ids.is_empty() {
+                return Err("There are no groups yet: make one with group.".into());
+            }
+            if n < 1.0 || n > ids.len() as f64 {
+                return Err(format!("There is no group {n}: they are numbered 1 to {}.", ids.len()));
+            }
+            Ok(ids[n as usize - 1])
+        };
+        match args.get("group") {
+            None | Some(Saved::Null) => Ok(None),
+            Some(Saved::Number(n)) => numbered(*n).map(Some),
+            Some(Saved::Text(text)) => match text.trim().parse::<f64>() {
+                Ok(n) => numbered(n).map(Some),
+                Err(_) => shapes.find_group(text).map(Some).ok_or_else(|| {
+                    let names: Vec<&str> = ids.iter().map(|&id| shapes.group_name(id)).collect();
+                    if names.is_empty() { format!("There is no group named \"{}\": there are no groups yet.", text.trim()) } else { format!("There is no group named \"{}\". The groups are: {}.", text.trim(), names.join(", ")) }
+                }),
+            },
+            Some(_) => Err("group is a number (1 is the first group) or a name.".into()),
+        }
+    }
+
+    /// The group a command is about: the one it names, or the one that is picked.
+    fn this_group(&self, args: Args) -> Result<u32, String> {
+        match self.which_group(args)? {
+            Some(id) => Ok(id),
+            None => self.session.picked_group().ok_or_else(|| "No group is picked: say which, by number or name (list answers them).".to_owned()),
+        }
+    }
+
+    fn report_group(&self, id: u32) -> Saved {
+        let number = self.group_ids().iter().position(|&g| g == id).map_or(0, |at| at + 1);
+        group_report(&self.session.shapes, id, number, self.session.picked_group() == Some(id), &self.space)
+    }
+
+    /// A group with the given values put on it.
+    fn apply_group(&self, group: Group, given: &Given) -> Group {
+        let space = &self.space;
+        let mut out = group;
+        if let Some(mode) = given.mode {
+            out.mode = mode;
+        }
+        if let Some(blend) = given.blend {
+            out.blend = if out.fixed { space.length_to_build(blend) } else { blend.min(1.0) };
+        }
+        if let Some(join) = given.join {
+            out.join = join;
+        }
+        if let Some(depth) = given.depth {
+            out.depth = space.length_to_build(depth);
+        }
+        if let Some(width) = given.width {
+            out.width = space.length_to_build(width);
+        }
+        if let Some(count) = given.repeat {
+            out.repeat.count = count;
+        }
+        if let Some(kind) = given.repeat_kind {
+            out.repeat.kind = kind;
+        }
+        if let Some(axis) = given.repeat_axis {
+            out.repeat.axis = axis;
+        }
+        if let Some(gap) = given.repeat_gap {
+            out.repeat.spacing = space.length_to_build(gap.abs()) * gap.signum();
+        }
+        if let Some(spread) = given.repeat_spread {
+            out.repeat.span = spread;
+        }
+        if let Some(around) = given.repeat_around {
+            out.repeat.centre = space.to_build(around);
+        }
+        out.sane()
+    }
+
+    /// The settings of `group` and `set_group` put on the group `id`, inside a step.
+    fn change_group(shapes: &mut Shapes, id: u32, changed: Group, shown: Option<bool>, name: Option<String>) {
+        let at = shapes.build.groups.iter().position(|group| group.id == id);
+        if let Some(group) = shapes.build.group_mut(id) {
+            *group = Group { id, shown: shown.unwrap_or(group.shown), ..changed };
+        }
+        if let (Some(at), Some(name)) = (at, name) {
+            if let Some(slot) = shapes.group_names.get_mut(at) {
+                *slot = name;
+            }
+        }
+    }
+
+    fn command_group(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
+        let one = |item: &Saved| self.which(Args(&Saved::fields([("shape", item.clone())])));
+        let picked: Vec<usize> = match args.get("shapes") {
+            None | Some(Saved::Null) => self.session.group(),
+            Some(Saved::List(items)) => items.iter().map(one).collect::<Result<_, _>>()?,
+            Some(item) => vec![one(item)?],
+        };
+        if picked.is_empty() {
+            return Err("Say which shapes to group, shapes: [2, 3], or select them first.".into());
+        }
+        let into = self.which_group(args)?;
+        let given = read_given(args)?;
+        let shown = args.flag("shown");
+        let name = args.text("group_name").map(crate::shapes::clean_name).filter(|n| !n.is_empty());
+        let before = self.session.snapshot();
+        let id = match into {
+            Some(id) => {
+                self.session.shapes.add_to_group(id, &picked);
+                id
+            }
+            None => self.session.shapes.make_group(&picked, None).ok_or("There is nothing to group.")?.0,
+        };
+        if let Some(group) = self.session.shapes.build.group(id).copied() {
+            let changed = self.apply_group(group, &given);
+            Self::change_group(&mut self.session.shapes, id, changed, shown, name);
+        }
+        self.session.pick_group(id);
+        self.session.changed(before, cx.time, true);
+        self.armed = None;
+        let count = self.session.shapes.members(id).len();
+        Ok(format!("{} is a group of {count} shape{}. {}", self.session.shapes.group_name(id), plural(count), report(&[("group", self.report_group(id))])))
+    }
+
+    fn command_set_group(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
+        let id = self.this_group(args)?;
+        let given = read_given(args)?;
+        let shown = args.flag("shown");
+        let name = args.text("group_name").map(crate::shapes::clean_name).filter(|n| !n.is_empty());
+        let group = self.session.shapes.build.group(id).copied().ok_or("That group has gone.")?;
+        let changed = self.apply_group(group, &given);
+        let whole = self.session.picked_group();
+        self.panel_or_command_edit(cx, |shapes, _| Self::change_group(shapes, id, changed, shown, name));
+        if whole == Some(id) {
+            self.session.pick_group(id);
+        }
+        Ok(format!("{} set. {}", self.session.shapes.group_name(id), report(&[("group", self.report_group(id))])))
     }
 
     /// The shape a command names, or the selected one.
@@ -515,6 +787,7 @@ impl ShapesTool {
         report(&[
             ("object", self.editing_name(cx).as_deref().map_or(Saved::Null, Saved::from)),
             ("shapes", Saved::List(list)),
+            ("groups", Saved::List(self.group_ids().into_iter().map(|id| self.report_group(id)).collect())),
             ("selected", self.session.selected.map_or(Saved::Null, |i| Saved::from((i + 1) as i32))),
             ("picked", Saved::List(self.session.group().iter().map(|&i| Saved::from((i + 1) as i32)).collect())),
             ("mirror_x", mirror[0].into()),
@@ -556,6 +829,7 @@ impl ShapesTool {
             return Err(format!("This object has {MAX_SHAPES} shapes, the most one may have."));
         }
         let given = read_given(args)?;
+        let into = self.which_group(args)?;
         let radius = self.default_radius(cx);
         let radius_world = self.space.length_to_world(radius);
         let centre = match given.position {
@@ -564,7 +838,7 @@ impl ShapesTool {
         };
         let mut piece = self.make_piece(kind, centre, radius);
         piece = self.apply(piece, &given);
-        let index = self.add_piece(cx, piece, given.name.clone());
+        let index = self.add_piece(cx, piece, given.name.clone(), into);
         let name = self.session.shapes.names[index].clone();
         let world = self.space.piece_to_world(&self.session.shapes.build.pieces[index]);
         Ok(format!(
@@ -659,6 +933,12 @@ impl ShapesTool {
                 Some((n.max(1) as usize - 1).min(self.session.shapes.len() - 1))
             }
         };
+        // Into a group, or out of the one it is in.
+        let into = match args.get("group") {
+            Some(Saved::Text(word)) if same_word(word, "none") || word.trim() == "0" => Some(None),
+            Some(Saved::Number(n)) if *n < 0.5 => Some(None),
+            _ => self.which_group(args)?.map(Some),
+        };
         let piece = self.apply(self.session.shapes.build.pieces[index], &given);
         let name = given.name.as_deref().map(crate::shapes::clean_name).filter(|n| !n.is_empty());
         let mut at = index;
@@ -671,8 +951,12 @@ impl ShapesTool {
                 shapes.names[index] = name;
             }
             if let Some(to) = order {
-                shapes.move_to(index, to);
-                at = to;
+                at = shapes.move_to(index, to);
+            }
+            match into {
+                Some(Some(id)) if shapes.build.pieces[at].group != id => at = shapes.add_to_group(id, &[at]).last().copied().unwrap_or(at),
+                Some(None) => at = shapes.take_out(at),
+                _ => {}
             }
             *selected = Some(at);
         });
@@ -681,15 +965,25 @@ impl ShapesTool {
     }
 
     fn command_copy(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
-        let index = self.which(args)?;
-        if self.session.shapes.len() >= MAX_SHAPES {
-            return Err(format!("This object has {MAX_SHAPES} shapes, the most one may have."));
-        }
         let offset = match args.get("offset") {
             None => None,
             Some(value) => Some(value.array::<3>().map(Vec3::from).filter(|v| v.is_finite()).ok_or("offset is three numbers, [x, y, z].")?),
         };
-        self.session.selected = Some(index);
+        if let Some(id) = self.which_group(args)? {
+            let name = self.session.shapes.group_name(id).to_owned();
+            if self.session.shapes.len() + self.session.shapes.members(id).len() > MAX_SHAPES {
+                return Err(format!("This object has no room for a copy of {name}: it may have {MAX_SHAPES} shapes at most."));
+            }
+            self.session.pick_group(id);
+            self.copy_selected(cx, offset).ok_or("There was nothing to copy.")?;
+            let made = self.session.picked_group().ok_or("The copy was not made.")?;
+            return Ok(format!("Copied the group {name} as {}. {}", self.session.shapes.group_name(made), report(&[("group", self.report_group(made))])));
+        }
+        let index = self.which(args)?;
+        if self.session.shapes.len() >= MAX_SHAPES {
+            return Err(format!("This object has {MAX_SHAPES} shapes, the most one may have."));
+        }
+        self.session.pick_one(Some(index));
         let made = self.copy_selected(cx, offset).ok_or("There was nothing to copy.")?;
         let world = self.space.piece_to_world(&self.session.shapes.build.pieces[made]);
         Ok(format!("Copied shape {} as shape {}. {}", index + 1, made + 1, report(&[("shape", shape_report(&self.session.shapes, made, world, true, &self.space))])))
@@ -702,6 +996,12 @@ impl ShapesTool {
             Some(Saved::Text(t)) => same_word(t, "none") || t.trim() == "0",
             Some(_) => false,
         };
+        if let Some(id) = self.which_group(args)? {
+            self.session.pick_group(id);
+            self.armed = None;
+            let count = self.session.group().len();
+            return Ok(format!("Selected the group {}: its {count} shape{}.", self.session.shapes.group_name(id), plural(count)));
+        }
         if none {
             self.session.selected = None;
             return Ok("No shape is selected.".to_owned());
@@ -758,10 +1058,7 @@ impl ShapesTool {
                     shapes.build.radial.axis = axis;
                 }
                 if let Some(fixed) = fixed {
-                    shapes.fixed_edges = fixed;
-                    for piece in &mut shapes.build.pieces {
-                        *piece = piece.with_fixed(fixed);
-                    }
+                    shapes.set_fixed_edges(fixed);
                 }
                 for (axis, flag) in flags.into_iter().enumerate() {
                     if let Some(on) = flag {

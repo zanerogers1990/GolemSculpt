@@ -1,9 +1,10 @@
 //! The pointer, the keys and the gizmo while the tool is up, and the edits they share with the panel
-//! and the agent's commands: placing a shape, picking one, moving it, copying and deleting it.
+//! and the agent's commands: placing a shape, picking one, moving it, copying and deleting it, and
+//! putting shapes in a group and taking them out.
 
 use glam::{Quat, Vec2, Vec3};
 use sculpt_solid::field::piece_raycast;
-use sculpt_solid::{Kind, Mode, Piece};
+use sculpt_solid::{Kind, Piece};
 use sculpt_toolkit::{Ctx, GizmoPhase, Placement};
 
 use crate::session::Snapshot;
@@ -22,8 +23,9 @@ pub enum Gesture {
     /// A shape was just placed with its centre at `centre` (in the world); the drag sizes it.
     Placing { index: usize, centre: Vec3, press: Vec2, before: Snapshot, sized: bool },
     /// A shape is being moved: the pointer grabbed it at `grab` on the plane facing the camera through
-    /// its centre, which was at `from`.
-    Moving { grab: Vec3, from: Vec3, before: Snapshot },
+    /// its centre, which was at `from`. `drill` is the shape pressed on when its group was picked
+    /// whole already: let go without a drag, that shape alone is picked.
+    Moving { grab: Vec3, from: Vec3, before: Snapshot, press: Vec2, drill: Option<usize> },
 }
 
 impl Gesture {
@@ -32,8 +34,8 @@ impl Gesture {
     }
 }
 
-/// Every copy of a piece the field makes (itself first): its repeats, its radial copies and its
-/// mirror twins.
+/// Every copy of a piece the field makes (itself first): its repeats, its group's, its radial copies
+/// and its mirror twins.
 pub(crate) fn twins(piece: &Piece, build: &Build) -> Vec<Piece> {
     build.instances(piece)
 }
@@ -58,7 +60,9 @@ impl ShapesTool {
             }
         }
         for (index, piece) in shapes.build.pieces.iter().enumerate() {
-            let ghost = (piece.shown && piece.mode != Mode::Add) || self.session.selected == Some(index);
+            // What cannot be seen in the build: a cutter, a shape of a group that cuts. A hidden
+            // shape, or one of a hidden group, is not there to click.
+            let ghost = (shapes.build.takes_part(index) && !shapes.build.adds(index)) || self.session.selected == Some(index);
             if !ghost {
                 continue;
             }
@@ -129,15 +133,29 @@ impl ShapesTool {
         self.space.length_to_build(reference_size(cx) * 0.4)
     }
 
-    /// Adds a shape as one undo step and selects it: an agent's `add`, and the demo's.
-    pub(crate) fn add_piece(&mut self, cx: &Ctx, mut piece: Piece, name: Option<String>) -> usize {
+    /// Adds a shape as one undo step and selects it: an agent's `add`, and the demo's. Into the
+    /// group `into` (after its shapes) when one is given, else at the end of the list.
+    pub(crate) fn add_piece(&mut self, cx: &Ctx, mut piece: Piece, name: Option<String>, into: Option<u32>) -> usize {
         let before = self.session.snapshot();
         self.centre_on_first(&mut piece);
-        let index = self.session.shapes.push(piece, name);
-        self.session.selected = Some(index);
+        let index = match into {
+            Some(id) => self.session.shapes.push_into(id, piece, name),
+            None => self.session.shapes.push(piece, name),
+        };
+        self.session.pick_one(Some(index));
         self.session.changed(before, cx.time, true);
         self.armed = None;
         index
+    }
+
+    /// The group a shape placed now goes into: the one the picked shape is in, when that shape is
+    /// picked on its own (so the user is working inside that group). None with a whole group picked,
+    /// several shapes, or a loose one.
+    pub(crate) fn group_for_new(&self) -> Option<u32> {
+        if self.session.picked_group().is_some() || self.session.group().len() != 1 {
+            return None;
+        }
+        self.session.selected.and_then(|index| self.session.shapes.group_of(index)).map(|group| group.id)
     }
 
     /// The first shape of a new object is where its middle is: the build's origin (and so the planes
@@ -190,11 +208,15 @@ impl ShapesTool {
         if let Some(kind) = self.armed {
             let (centre, normal) = self.spot_on(cx, cx.pointer);
             let before = self.session.snapshot();
+            let into = self.group_for_new();
             let mut piece = self.make_piece(kind, centre, self.default_radius(cx));
             piece.rotation = self.standing_turn(normal);
             self.centre_on_first(&mut piece);
-            let index = self.session.shapes.push(piece, None);
-            self.session.selected = Some(index);
+            let index = match into {
+                Some(id) => self.session.shapes.push_into(id, piece, None),
+                None => self.session.shapes.push(piece, None),
+            };
+            self.session.pick_one(Some(index));
             self.session.changed_at = cx.time;
             self.armed = None;
             self.placing_at = None;
@@ -207,13 +229,20 @@ impl ShapesTool {
             self.session.toggle(index);
             return true;
         }
-        // A shape already picked keeps the others with it: they move together.
-        if !self.session.group().contains(&index) {
-            self.session.selected = Some(index);
+        // A shape already picked keeps the others with it: they move together. A shape of a group
+        // picks its whole group, which then moves as one; pressed again without a drag, the shape
+        // itself is picked (see `release`).
+        let was_picked = self.session.group().contains(&index);
+        let drill = (was_picked && self.session.picked_group().is_some()).then_some(index);
+        if !was_picked {
+            match self.session.shapes.group_of(index) {
+                Some(group) => self.session.pick_group(group.id),
+                None => self.session.pick_one(Some(index)),
+            }
         }
         let from = self.space.to_world(self.session.shapes.build.pieces[index].position);
         let grab = cx.view.on_facing_plane(cx.pointer, from).unwrap_or(from);
-        self.gesture = Gesture::Moving { grab, from, before: self.session.snapshot() };
+        self.gesture = Gesture::Moving { grab, from, before: self.session.snapshot(), press: cx.pointer, drill };
         true
     }
 
@@ -252,6 +281,12 @@ impl ShapesTool {
                         piece.repeat.centre = space.to_build(space.to_world(was.repeat.centre) + by);
                     }
                 }
+                // A whole group's own copies go with it.
+                if let Some(id) = self.session.picked_group() {
+                    if let (Some(was), Some(group)) = (before.shapes.build.group(id), self.session.shapes.build.group_mut(id)) {
+                        group.repeat.centre = space.to_build(space.to_world(was.repeat.centre) + by);
+                    }
+                }
                 self.session.changed_at = cx.time;
             }
         }
@@ -263,9 +298,24 @@ impl ShapesTool {
             Gesture::Placing { index, before, .. } => {
                 self.session.changed(before, cx.time, true);
                 let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
-                self.say(cx, format!("Placed {name}. Use the gizmo to move, turn or size it."), true);
+                match self.session.shapes.group_of(index) {
+                    Some(group) => {
+                        let group = self.session.shapes.group_name(group.id).to_owned();
+                        self.say(cx, format!("Placed {name} in {group}, the group of the shape that was picked. Use the gizmo to move, turn or size it."), true);
+                    }
+                    None => self.say(cx, format!("Placed {name}. Use the gizmo to move, turn or size it."), true),
+                }
             }
-            Gesture::Moving { before, .. } => self.session.changed(before, cx.time, true),
+            Gesture::Moving { before, press, drill, .. } => {
+                // A click, not a drag, on a shape of the group that was picked already: that shape
+                // alone, where it was.
+                if let Some(index) = drill.filter(|_| press.distance(cx.pointer) <= SIZE_SLOP) {
+                    self.session.shapes = before.shapes;
+                    self.session.pick_one(Some(index));
+                    return;
+                }
+                self.session.changed(before, cx.time, true)
+            }
         }
     }
 
@@ -287,7 +337,9 @@ impl ShapesTool {
 
     /// A click on nothing of the tool's: lets go of the selected shape.
     pub(crate) fn click(&mut self, _cx: &mut Ctx) -> bool {
-        self.session.selected.take().is_some()
+        let had = self.session.selected.is_some();
+        self.session.pick_one(None);
+        had
     }
 
     pub(crate) fn gizmo_event(&mut self, cx: &mut Ctx, placement: Placement, phase: GizmoPhase) {
@@ -303,6 +355,15 @@ impl ShapesTool {
                     let Some(was) = start.get(i) else { continue };
                     let moved = if i == index { self.space.piece_from_world(was, placement) } else { self.carried(was, from, placement) };
                     self.session.shapes.build.pieces[i] = moved;
+                }
+                // A whole group's own copies are carried with it.
+                if let Some(id) = self.session.picked_group() {
+                    if let Some(centre) = before.shapes.build.group(id).map(|group| group.repeat.centre) {
+                        let to = self.space.to_build(follow(self.space.to_world(centre), from, placement));
+                        if let Some(group) = self.session.shapes.build.group_mut(id) {
+                            group.repeat.centre = to;
+                        }
+                    }
                 }
                 self.session.changed_at = cx.time;
             }
@@ -323,7 +384,7 @@ impl ShapesTool {
         let k = to.scale / from.scale.max(Vec3::splat(1e-9));
         let back = from.rotation.inverse();
         let turn = to.rotation * back;
-        let follow = |p: Vec3| to.position + to.rotation * ((back * (p - from.position)) * k);
+        let follow = |p: Vec3| follow(p, from, to);
         // Each of the piece's own axes, stretched as much as the gizmo stretches it in the picked
         // shape's frame.
         let stretch = Vec3::from_array([Vec3::X, Vec3::Y, Vec3::Z].map(|axis| ((back * (world.rotation * axis)) * k).length()));
@@ -337,8 +398,11 @@ impl ShapesTool {
     pub(crate) fn delete_selected(&mut self, cx: &mut Ctx) -> bool {
         let mut group = self.session.group();
         let Some(&index) = group.first() else { return false };
-        let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
-        let count = group.len();
+        let name = match self.session.picked_group() {
+            Some(id) => self.session.shapes.group_name(id).to_owned(),
+            None => self.session.shapes.names.get(index).cloned().unwrap_or_default(),
+        };
+        let count = if self.session.picked_group().is_some() { 1 } else { group.len() };
         group.sort_unstable_by(|a, b| b.cmp(a));
         self.session.edit(cx.time, |shapes, selected| {
             for &i in &group {
@@ -374,13 +438,127 @@ impl ShapesTool {
             })
             .collect();
         let before = self.session.snapshot();
-        let made: Vec<usize> = copies.into_iter().map(|(copy, _)| self.session.shapes.push(copy, None)).collect();
-        self.session.set_group(&made);
+        let whole = self.session.picked_group();
+        let shapes = &mut self.session.shapes;
+        // A whole group is copied as a group of its own, after everything; a shape of a group is
+        // copied into its group.
+        let fresh = whole.and_then(|id| shapes.build.group(id).copied()).map(|group| {
+            let mut copy = sculpt_solid::Group { id: shapes.build.fresh_group_id(), ..group };
+            copy.repeat.centre = space.to_build(space.to_world(copy.repeat.centre) + step);
+            (group.id, copy)
+        });
+        let made: Vec<usize> = copies
+            .into_iter()
+            .map(|(mut copy, _)| {
+                if let Some((from, to)) = fresh {
+                    if copy.group == from {
+                        copy.group = to.id;
+                    }
+                }
+                shapes.push(copy, None)
+            })
+            .collect();
+        if let Some((_, group)) = fresh {
+            let name = shapes.fresh_group_name();
+            shapes.build.groups.push(group);
+            shapes.group_names.push(name);
+        }
+        let went = shapes.gather_groups();
+        let made: Vec<usize> = made.into_iter().map(|index| went[index]).collect();
+        match fresh {
+            Some((_, group)) => self.session.pick_group(group.id),
+            None => self.session.set_group(&made),
+        }
         self.session.changed(before, cx.time, true);
-        let first = made[0];
-        let text = if made.len() == 1 { format!("Copied it as {}.", self.session.shapes.names[first]) } else { format!("Copied the {} shapes.", made.len()) };
+        let first = self.session.selected.unwrap_or(made[0]);
+        let text = match fresh {
+            Some((_, group)) => format!("Copied the group as {}.", self.session.shapes.group_name(group.id)),
+            None if made.len() == 1 => format!("Copied it as {}.", self.session.shapes.names[first]),
+            None => format!("Copied the {} shapes.", made.len()),
+        };
         self.say(cx, text, true);
         Some(first)
+    }
+
+    /// Makes a group of the picked shapes, as one step, and picks it whole: they then act on each
+    /// other first, and what they make joins the rest as one shape. Loose shapes picked along with
+    /// shapes of one group go into that group. What to say.
+    pub(crate) fn group_selected(&mut self, cx: &mut Ctx) -> Result<String, String> {
+        let picked = self.session.group();
+        if picked.is_empty() {
+            return Err("Pick the shapes to group first: click one, then Shift+click the others.".into());
+        }
+        if let Some(id) = self.session.picked_group() {
+            return Err(format!("{} is a group already.", self.session.shapes.group_name(id)));
+        }
+        let shapes = &self.session.shapes;
+        let mut groups: Vec<u32> = picked.iter().filter_map(|&i| shapes.group_of(i)).map(|group| group.id).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let loose: Vec<usize> = picked.iter().copied().filter(|&i| shapes.group_of(i).is_none()).collect();
+        let before = self.session.snapshot();
+        let (id, joined) = match (groups.as_slice(), loose.is_empty()) {
+            (&[id], false) => {
+                self.session.shapes.add_to_group(id, &loose);
+                (id, Some(loose.len()))
+            }
+            _ => (self.session.shapes.make_group(&picked, None).ok_or("There is nothing picked to group.")?.0, None),
+        };
+        self.session.pick_group(id);
+        let unchanged = before.shapes == self.session.shapes;
+        self.session.changed(before, cx.time, true);
+        self.armed = None;
+        let name = self.session.shapes.group_name(id).to_owned();
+        let count = self.session.shapes.members(id).len();
+        Ok(match joined {
+            _ if unchanged => format!("{name} is a group already: it is picked whole now."),
+            Some(n) => format!("Put {n} more shape{} into {name}.", if n == 1 { "" } else { "s" }),
+            None if count == 1 => format!("Made {name} of the shape. Pick it in the list, add a shape, and that shape joins the group."),
+            None => format!("Made {name} of the {count} shapes: they act on each other first, then join the rest as one."),
+        })
+    }
+
+    /// Takes a group apart, as one step: the one picked whole, or the one the selected shape is in.
+    /// Its shapes stay picked. What to say.
+    pub(crate) fn ungroup_picked(&mut self, cx: &mut Ctx) -> Result<String, String> {
+        let id = self
+            .session
+            .picked_group()
+            .or_else(|| self.session.selected.and_then(|index| self.session.shapes.group_of(index)).map(|group| group.id))
+            .ok_or("Pick a group, or a shape of one, to take apart.")?;
+        let name = self.session.shapes.group_name(id).to_owned();
+        let before = self.session.snapshot();
+        let members = self.session.shapes.ungroup(id);
+        self.session.set_group(&members);
+        self.session.changed(before, cx.time, true);
+        Ok(format!("Took {name} apart: its shapes act on their own again, each on every shape above it."))
+    }
+
+    /// Takes the selected shape out of its group, as one step: it goes just after the group in the
+    /// list and acts on its own. What to say.
+    pub(crate) fn take_out_selected(&mut self, cx: &mut Ctx) -> Result<String, String> {
+        let index = self.session.selected.ok_or("Pick a shape of a group first.")?;
+        let group = self.session.shapes.group_of(index).ok_or("That shape is not in a group.")?;
+        let (name, of) = (self.session.shapes.names[index].clone(), self.session.shapes.group_name(group.id).to_owned());
+        let before = self.session.snapshot();
+        let at = self.session.shapes.take_out(index);
+        self.session.pick_one(Some(at));
+        self.session.changed(before, cx.time, true);
+        Ok(format!("Took {name} out of {of}: it acts on every shape above it now."))
+    }
+
+    /// Moves a row of the list one place up or down, as one step: the shape at `index`, or with
+    /// `whole` its whole group. What is picked stays picked.
+    pub(crate) fn move_row(&mut self, cx: &Ctx, index: usize, down: bool, whole: bool) -> bool {
+        let before = self.session.snapshot();
+        let (picked, whole_pick) = (self.session.group(), self.session.picked_group());
+        let Some(went) = self.session.shapes.move_row(index, down, whole) else { return false };
+        match whole_pick {
+            Some(id) => self.session.pick_group(id),
+            None => self.session.set_group(&picked.iter().map(|&i| went[i]).collect::<Vec<_>>()),
+        }
+        self.session.changed(before, cx.time, true);
+        true
     }
 
     /// Sets the selected shape down on what is under it: moved along its own -Y (its bottom, for a
@@ -389,8 +567,21 @@ impl ShapesTool {
     pub(crate) fn sit_selected(&mut self, cx: &mut Ctx) -> bool {
         let Some(index) = self.session.selected else { return false };
         let Some(piece) = self.session.shapes.build.pieces.get(index).copied() else { return false };
-        let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
-        match sit_on(&self.session.shapes.build, index) {
+        let whole = self.session.picked_group();
+        let name = match whole {
+            Some(id) => self.session.shapes.group_name(id).to_owned(),
+            None => self.session.shapes.names.get(index).cloned().unwrap_or_default(),
+        };
+        // A whole group goes down as one, on its first shape: the rest of it is not what it lands on.
+        let mut under = self.session.shapes.build.clone();
+        if let Some(id) = whole {
+            let mut at = 0;
+            under.pieces.retain(|other| {
+                at += 1;
+                other.group != id || at - 1 == index
+            });
+        }
+        match sit_on(&under, index) {
             Some(to) => {
                 // The others picked with it go down with it.
                 let by = to - piece.position;
@@ -399,6 +590,9 @@ impl ShapesTool {
                     for &i in &group {
                         shapes.build.pieces[i].position += by;
                         shapes.build.pieces[i].repeat.centre += by;
+                    }
+                    if let Some(of) = whole.and_then(|id| shapes.build.group_mut(id)) {
+                        of.repeat.centre += by;
                     }
                 });
                 let moved = self.space.length_to_world(to.distance(piece.position));
@@ -451,15 +645,17 @@ impl ShapesTool {
         let file = crate::parts::file_name(name).ok_or("Give the part a name.")?;
         let shapes = &self.session.shapes;
         let unit = self.space.length_to_world(1.0);
-        // The shapes picked, when more than one is; otherwise all of them.
-        let group = self.session.group();
-        let (build, names) = if group.len() > 1 {
+        // The shapes picked, when more than one is (or a whole group), in the list's order;
+        // otherwise all of them. A group picked whole is saved as a group, and comes back as one.
+        let mut group = self.session.group();
+        group.sort_unstable();
+        let (build, names) = if group.len() > 1 || self.session.picked_group().is_some() {
             let pieces = group.iter().map(|&i| shapes.build.pieces[i]).collect();
             (sculpt_solid::Build { pieces, ..shapes.build.clone() }, group.iter().map(|&i| shapes.names[i].clone()).collect::<Vec<_>>())
         } else {
             (shapes.build.clone(), shapes.names.clone())
         };
-        let part = crate::parts::part_of(&build, &names, unit).ok_or("There are no shapes to save as a part yet.")?;
+        let part = crate::parts::part_of(&build, &names, &shapes.group_names, unit).ok_or("There are no shapes to save as a part yet.")?;
         let replaced = self.parts.iter().any(|p| p.eq_ignore_ascii_case(&file));
         crate::parts::save(&folder, &file, &part, shapes.fixed_edges)?;
         self.refresh_parts(cx);
@@ -480,10 +676,24 @@ impl ShapesTool {
         let scale = part.unit / self.space.length_to_world(1.0).max(1e-12);
         let turn = if crate::parts::repeats(&part) { Quat::IDENTITY } else { self.standing_turn(normal) };
         let first = self.session.shapes.len();
-        for (piece, piece_name) in part.pieces.iter().zip(&part.names) {
-            let piece = crate::parts::moved(piece, turn, anchor.position, scale);
-            self.session.shapes.push(piece, Some(piece_name.clone()).filter(|n| !n.is_empty()));
+        // The part's groups come in as groups of their own, under ids this build has not used.
+        let shapes = &mut self.session.shapes;
+        let mut ids: Vec<(u32, u32)> = Vec::new();
+        for (group, group_name) in part.groups.iter().zip(&part.group_names) {
+            let id = shapes.build.fresh_group_id();
+            ids.push((group.id, id));
+            let taken = group_name.is_empty() || shapes.find_group(group_name).is_some();
+            let group_name = if taken { shapes.fresh_group_name() } else { group_name.clone() };
+            shapes.build.groups.push(sculpt_solid::Group { id, ..crate::parts::moved_group(group, turn, anchor.position, scale) });
+            shapes.group_names.push(group_name);
         }
+        for (piece, piece_name) in part.pieces.iter().zip(&part.names) {
+            let mut piece = crate::parts::moved(piece, turn, anchor.position, scale);
+            piece.group = ids.iter().find(|(old, _)| *old == piece.group).map_or(0, |(_, new)| *new);
+            shapes.push(piece, Some(piece_name.clone()).filter(|n| !n.is_empty()));
+        }
+        // A group no piece came in for is dropped again, and each group's pieces brought together.
+        shapes.tidy_groups();
         for sculpt in &part.sculpts {
             let sculpts = &mut self.session.shapes.build.sculpts;
             if !sculpts.iter().any(|s| s.key() == sculpt.key()) {
@@ -492,6 +702,12 @@ impl ShapesTool {
         }
         let placed: Vec<usize> = (first..self.session.shapes.len()).collect();
         self.session.set_group(&placed);
+        // A part that is one group comes in picked as that group.
+        if let [(_, id)] = ids.as_slice() {
+            if self.session.shapes.members(*id) == placed {
+                self.session.pick_group(*id);
+            }
+        }
         self.session.changed(before, cx.time, true);
         self.armed = None;
         Ok(first)
@@ -508,11 +724,24 @@ impl ShapesTool {
         if self.session.shapes.is_empty() {
             return "Pick a shape to start a new object.".to_owned();
         }
+        if self.session.picked_group().is_some() {
+            return "The whole group is picked: the gizmo moves, turns and sizes it as one. Click one of its shapes again to pick just that shape.".to_owned();
+        }
+        if self.session.group().len() > 1 {
+            return "The gizmo moves them together. G groups them, so they act on each other first: a cutter then cuts only its group.".to_owned();
+        }
         if self.session.selected.is_some() {
             return "Use the gizmo to move, turn or size it. S sets it down on the surface, C copies it, Delete removes it.".to_owned();
         }
         "Click a shape to pick it, or pick a shape above to add one.".to_owned()
     }
+}
+
+/// Where a point in the world goes when the shape the gizmo holds goes from `from` to `to`: carried
+/// along as if fixed to it, turned about it and stretched as it is stretched.
+fn follow(point: Vec3, from: Placement, to: Placement) -> Vec3 {
+    let k = to.scale / from.scale.max(Vec3::splat(1e-9));
+    to.position + to.rotation * ((from.rotation.inverse() * (point - from.position)) * k)
 }
 
 /// Where piece `index` of `build` stands once set down on the shapes before it in the list (all the

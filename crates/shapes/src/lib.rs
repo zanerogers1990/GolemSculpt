@@ -17,7 +17,7 @@
 //! | `outline.rs` | The board an Outline's outline or a Turned shape's profile is drawn on |
 //! | `commands.rs` | What an agent can do |
 //! | `saved.rs` | What a file keeps |
-//! | `demo.rs` | `--demo-tool shapes:mug`, `robot`, `cut`, `+made` |
+//! | `demo.rs` | `--demo-tool shapes:mug`, `robot`, `cut`, `hull`, `casing`, `groups`, `+made` |
 
 mod bake;
 mod commands;

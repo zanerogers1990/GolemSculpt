@@ -8,7 +8,7 @@ use std::time::Instant;
 use wasm_clock::Instant;
 
 use glam::{Mat4, Vec3};
-use sculpt_solid::{Build, Kind, Mode, Piece, Radial};
+use sculpt_solid::{Build, Group, Kind, Mode, Piece, Radial, Repeat};
 use sculpt_toolkit::{Color32, Draw, Preview, PreviewData, Style};
 use sculpt_volume::Surface;
 
@@ -48,9 +48,9 @@ pub struct Look {
     /// Triangles in the full preview, for the estimate of the finished object.
     pub triangles: usize,
     pub error: Option<String>,
-    /// One per piece, by index: the piece, mirror and radial copies a ghost was made from, and the
-    /// ghost.
-    ghosts: Vec<Option<(Piece, [bool; 3], Radial, Preview)>>,
+    /// One per piece, by index: the piece, mirror, radial copies and copies of its group a ghost was
+    /// made from, and the ghost.
+    ghosts: Vec<Option<(Piece, [bool; 3], Radial, Repeat, Preview)>>,
     /// A piece of each kind one unit across, for the shape a tile is about to place.
     unit: Vec<(Kind, Preview)>,
 }
@@ -103,18 +103,20 @@ impl Look {
         (self.triangles as f32 * ratio * ratio) as usize
     }
 
-    /// The ghost of piece `index` and its copies, made again if the piece, the mirror or the radial
-    /// copies changed.
-    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3], radial: Radial) -> Option<&Preview> {
+    /// The ghost of piece `index` and its copies, made again if the piece, the mirror, the radial
+    /// copies or its group's own copies (`copies`) changed.
+    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3], radial: Radial, copies: Repeat) -> Option<&Preview> {
         if self.ghosts.len() <= index {
             self.ghosts.resize_with(index + 1, || None);
         }
-        let stale = !matches!(&self.ghosts[index], Some((made, m, r, _)) if made == piece && *m == mirror && *r == radial);
+        let stale = !matches!(&self.ghosts[index], Some((made, m, r, c, _)) if made == piece && *m == mirror && *r == radial && *c == copies);
         if stale {
             let cell = (piece.half.max_element() * 2.0 / GHOST_DETAIL).max(1e-4);
             let grow = piece.half.max_element() * GHOST_GROW;
+            // In a group of its own that is copied as its group is, so every copy has its ghost.
             let alone = Build {
-                pieces: vec![Piece { mode: Mode::Add, shown: true, blend: 0.0, half: piece.half + Vec3::splat(grow), ..*piece }],
+                pieces: vec![Piece { mode: Mode::Add, shown: true, blend: 0.0, half: piece.half + Vec3::splat(grow), group: 1, ..*piece }],
+                groups: vec![Group { blend: 0.0, repeat: copies, ..Group::new(1) }],
                 mirror,
                 radial,
                 ..Build::default()
@@ -126,31 +128,34 @@ impl Look {
             if let Ok(surface) = alone.surface(cell) {
                 preview.set_parts(preview_data(surface));
             }
-            self.ghosts[index] = Some((*piece, mirror, radial, preview));
+            self.ghosts[index] = Some((*piece, mirror, radial, copies, preview));
         }
-        self.ghosts[index].as_ref().map(|(_, _, _, preview)| preview)
+        self.ghosts[index].as_ref().map(|(_, _, _, _, preview)| preview)
     }
 
     /// Draws the ghosts of the build's cutters and overlaps, and of the picked shapes (`picked`), at
-    /// `matrix`.
+    /// `matrix`. A shape that adds to a group that cuts (or overlaps, or raises) is drawn as the
+    /// group's doing: it cannot be seen in the build either.
     pub fn draw_ghosts(&mut self, draw: &mut Draw, build: &Build, picked: &[usize], matrix: Mat4) {
         self.ghosts.truncate(build.pieces.len());
         for (index, piece) in build.pieces.iter().enumerate() {
             let is_picked = picked.contains(&index);
-            if !piece.shown && !is_picked {
+            if !build.takes_part(index) && !is_picked {
                 continue;
             }
+            let group = build.group_of(piece);
             let color = if is_picked {
                 PICKED_GHOST
             } else {
-                match piece.mode {
+                match group.filter(|_| piece.mode == Mode::Add).map_or(piece.mode, |group| group.mode) {
                     Mode::Add => continue,
                     Mode::Cut | Mode::Inset | Mode::Groove => CUT_GHOST,
                     Mode::Overlap => OVERLAP_GHOST,
                     Mode::Raise => RAISE_GHOST,
                 }
             };
-            if let Some(ghost) = self.ghost(index, piece, build.mirror, build.radial) {
+            let copies = group.map_or(Repeat::default(), |group| group.repeat);
+            if let Some(ghost) = self.ghost(index, piece, build.mirror, build.radial, copies) {
                 draw.instances(ghost, Style::shell(color), &[matrix]);
             }
         }

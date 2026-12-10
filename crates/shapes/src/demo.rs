@@ -3,7 +3,9 @@
 //! for a handle; `robot` a blockout mirrored left to right, soft joins and a chamfered head; `cut` a
 //! box with crisp cuts; `hull` a hard-surface panel: fixed edge sizes, a raised plate held down by a
 //! circle of hex bolts, a panel line round a row of vent slots, a pipe, a wedge fin, a raised arrow
-//! drawn as an outline and a knob turned from a profile. Add `+made` to
+//! drawn as an outline and a knob turned from a profile; `groups` a plate with a pocket cut into it
+//! that leaves an island standing (a group that cuts) and a row of slotted bolts, each cut only by
+//! its own slot (a group repeated). Add `+made` to
 //! finish it into an object, as Done does, and `+away` as well to put the tool away after.
 
 use glam::Vec3;
@@ -91,6 +93,31 @@ pub(crate) fn demo(tool: &mut ShapesTool, cx: &mut Ctx, what: &str) {
         );
         tool.demo_command(cx, "settings", Saved::fields([("shell", len(0.05))]));
         tool.demo_command(cx, "select", Saved::fields([("shape", 2.into()), ("also", Saved::List(vec![3.into()]))]));
+    } else if words.contains(&"groups") {
+        let len = |x: f32| Saved::from(x * s);
+        let these = |a: i32, b: i32| Saved::List(vec![a.into(), b.into()]);
+        tool.demo_command(cx, "settings", Saved::fields([("fixed_edges", true.into())]));
+        tool.demo_command(cx, "add", shape("Box", at(0.0, 0.0, 0.0), size(1.4, 0.24, 0.9), vec![("round", len(0.03)), ("blend", len(0.0)), ("shape_name", "Plate".into())]));
+        // A pocket that leaves an island: the box and the cylinder cut out of it make one shape,
+        // which the group then cuts out of the plate.
+        tool.demo_command(cx, "add", shape("Box", at(-0.3, 0.09, -0.12), size(0.6, 0.12, 0.42), vec![("round", len(0.04)), ("blend", len(0.0)), ("shape_name", "Pocket".into())]));
+        tool.demo_command(cx, "add", shape("Cylinder", at(-0.3, 0.09, -0.12), size(0.18, 0.2, 0.18), vec![("mode", "Cut".into()), ("blend", len(0.0)), ("shape_name", "Island".into())]));
+        tool.demo_command(cx, "group", Saved::fields([("shapes", these(2, 3)), ("group_name", "Pocket with Island".into()), ("mode", "Cut".into()), ("blend", len(0.0))]));
+        // A row of bolts, each with its own slot: the slot is wider than the bolt, and cuts only it.
+        tool.demo_command(cx, "add", shape("Cylinder", at(-0.45, 0.15, 0.3), size(0.16, 0.08, 0.16), vec![("round", len(0.01)), ("blend", len(0.006)), ("shape_name", "Bolt".into())]));
+        tool.demo_command(cx, "add", shape("Box", at(-0.45, 0.185, 0.3), size(0.22, 0.04, 0.028), vec![("mode", "Cut".into()), ("blend", len(0.0)), ("shape_name", "Slot".into())]));
+        tool.demo_command(
+            cx,
+            "group",
+            Saved::fields([
+                ("shapes", these(4, 5)),
+                ("group_name", "Slotted Bolt".into()),
+                ("repeat", 4.into()),
+                ("repeat_kind", "Line".into()),
+                ("repeat_axis", "X".into()),
+                ("repeat_gap", len(0.3)),
+            ]),
+        );
     } else if words.contains(&"hull") {
         let len = |x: f32| Saved::from(x * s);
         tool.demo_command(cx, "settings", Saved::fields([("fixed_edges", true.into())]));

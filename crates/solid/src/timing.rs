@@ -44,6 +44,34 @@ pub(crate) fn crowd(count: usize) -> Build {
     build
 }
 
+/// [`crowd`] with every other run of four pieces made a group: groups that add, cut, raise, inset
+/// and groove, softly, crisply and chamfered, one in three repeated.
+pub(crate) fn crowd_in_groups(count: usize) -> Build {
+    use crate::model::{Group, Repeat};
+    let mut build = crowd(count);
+    let mut at = 1;
+    while at + 4 <= build.pieces.len() {
+        let n = build.groups.len();
+        let mut group = Group::new(n as u32 + 1);
+        group.mode = [Mode::Add, Mode::Cut, Mode::Add, Mode::Raise, Mode::Inset, Mode::Add, Mode::Groove][n % 7];
+        group.blend = [0.3, 0.0, 0.5, 0.15][n % 4];
+        if n % 3 == 1 {
+            group.join = Join::Chamfer;
+        }
+        if n % 3 == 2 {
+            group.repeat = Repeat { count: 3, spacing: 0.22, axis: (n % 3) as u8, ..Repeat::default() };
+        }
+        for piece in &mut build.pieces[at..at + 4] {
+            piece.group = group.id;
+        }
+        // What a group makes starts from one of its pieces that adds.
+        build.pieces[at].mode = Mode::Add;
+        build.groups.push(group);
+        at += 8;
+    }
+    build
+}
+
 fn time(label: &str, build: &Build, detail: f32) {
     let cell = build.cell_for(detail);
     // Once to warm the thread pool and the caches, then the best of a few.
@@ -65,6 +93,18 @@ fn times_builds_at_preview_and_final_detail() {
     for detail in [128.0, 400.0, 800.0] {
         for count in [1, 10, 50, 200] {
             time(&format!("{count} pieces, {detail} across"), &crowd(count), detail);
+        }
+    }
+}
+
+/// The same pieces loose and in groups, side by side: groups should cost next to nothing.
+#[test]
+#[ignore]
+fn times_builds_in_groups() {
+    for detail in [128.0, 400.0] {
+        for count in [10, 50, 200] {
+            time(&format!("{count} loose, {detail} across"), &crowd(count), detail);
+            time(&format!("{count} in groups, {detail} across"), &crowd_in_groups(count), detail);
         }
     }
 }
