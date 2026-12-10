@@ -10,11 +10,15 @@
 //!                           "sides": 6, "depth": 0.06, "width": 0.03, "fixed": false,
 //!                           "repeat": { "count": 1, "kind": "Line", "axis": 0, "spacing": 0.5,
 //!                                       "span": 360, "centre": [0, 0, 0] } } ],
-//!             "radial": { "count": 1, "axis": 1 }, "fixed_edges": false, "shell": 0 }
+//!             "radial": { "count": 1, "axis": 1 }, "fixed_edges": false, "shell": 0,
+//!             "groups": [ { "id": 1, "name": "Group 1", "mode": "Add", "blend": 0.25, "join": "Soft",
+//!                           "depth": 0.06, "width": 0.03, "fixed": false, "shown": true,
+//!                           "repeat": { ... } } ] }
 //! ```
 //!
 //! Version 1 had no sides, depth, width, fixed, repeat, radial, fixed_edges or shell: read as a new piece
-//! has them.
+//! has them. Version 3 added groups: a piece's `"group"` is the `"id"` of the group it is in, 0 or
+//! missing for none.
 //!
 //! Reading is lenient, as for any stranger's file: a piece of a kind this version does not know, or
 //! whose place is not three numbers, is skipped; a setting that is missing or damaged takes the value
@@ -24,13 +28,13 @@
 use glam::{Quat, Vec3};
 use std::sync::Arc;
 
-use sculpt_solid::{Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind, Sculpted};
+use sculpt_solid::{Group, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind, Sculpted};
 use sculpt_toolkit::Saved;
 
 use crate::memory::Signature;
 use crate::shapes::{MAX_SHAPES, Shapes};
 
-pub const VERSION: i32 = 2;
+pub const VERSION: i32 = 3;
 
 /// What the file keeps for one object.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +70,52 @@ pub fn to_saved(kept: &Kept) -> Saved {
         ("fixed_edges", shapes.fixed_edges.into()),
         ("shell", shapes.build.shell.into()),
         ("sculpts", sculpts_to_saved(&shapes.build.pieces, &shapes.build.sculpts)),
+        ("groups", groups_to_saved(&shapes.build.groups, &shapes.group_names)),
     ])
+}
+
+/// Groups as a file keeps them, each with its name.
+pub(crate) fn groups_to_saved(groups: &[Group], names: &[String]) -> Saved {
+    let one = |(at, group): (usize, &Group)| {
+        Saved::fields([
+            ("id", (group.id as f64).into()),
+            ("name", names.get(at).map_or("", String::as_str).into()),
+            ("mode", group.mode.name().into()),
+            ("blend", group.blend.into()),
+            ("join", group.join.name().into()),
+            ("depth", group.depth.into()),
+            ("width", group.width.into()),
+            ("fixed", group.fixed.into()),
+            ("shown", group.shown.into()),
+            ("repeat", repeat_to_saved(&group.repeat)),
+        ])
+    };
+    Saved::List(groups.iter().enumerate().map(one).collect())
+}
+
+/// The groups a file kept and their names, in step. One with no id of its own is skipped; a setting
+/// that is missing or damaged is a new group's.
+pub(crate) fn groups_from_saved(saved: Option<&Saved>) -> (Vec<Group>, Vec<String>) {
+    let (mut groups, mut names) = (Vec::new(), Vec::new());
+    for item in saved.and_then(Saved::list).unwrap_or(&[]).iter().take(MAX_SHAPES) {
+        let Some(id) = whole(item, "id").filter(|&id| id != 0) else { continue };
+        let mut group = Group::new(id);
+        let word = |name: &str| item.get(name).and_then(Saved::text);
+        let number = |name: &str| item.get(name).and_then(Saved::number).map(|n| n as f32);
+        group.mode = word("mode").and_then(Mode::from_name).unwrap_or(group.mode);
+        group.join = word("join").and_then(Join::from_name).unwrap_or(group.join);
+        group.blend = number("blend").unwrap_or(group.blend);
+        group.depth = number("depth").unwrap_or(group.depth);
+        group.width = number("width").unwrap_or(group.width);
+        group.fixed = item.get("fixed").and_then(Saved::bool).unwrap_or(false);
+        group.shown = item.get("shown").and_then(Saved::bool).unwrap_or(true);
+        if let Some(repeat) = item.get("repeat") {
+            group.repeat = repeat_from_saved(repeat);
+        }
+        groups.push(group.sane());
+        names.push(word("name").unwrap_or_default().to_owned());
+    }
+    (groups, names)
 }
 
 /// The sculpts `pieces` use, each its key and its mesh ([`Sculpted::bytes`] as base 64).
@@ -158,6 +207,7 @@ pub(crate) fn piece_to_saved(piece: &Piece, name: &str) -> Saved {
         ("width", piece.width.into()),
         ("fixed", piece.fixed.into()),
         ("repeat", repeat_to_saved(&piece.repeat)),
+        ("group", (piece.group as f64).into()),
         ("outline", outline_to_saved(&piece.outline)),
         ("sculpt", if piece.kind == Kind::Sculpt { key_text(piece.sculpt).as_str().into() } else { Saved::Null }),
     ])
@@ -191,6 +241,11 @@ fn repeat_to_saved(repeat: &Repeat) -> Saved {
 /// A whole number a file keeps, in `0..=255`, or `None`.
 fn small(saved: &Saved, name: &str) -> Option<u8> {
     saved.get(name).and_then(Saved::number).filter(|n| n.is_finite()).map(|n| n.round().clamp(0.0, 255.0) as u8)
+}
+
+/// A whole number a file keeps, as an id: `None` unless it is one, 0 or above.
+fn whole(saved: &Saved, name: &str) -> Option<u32> {
+    saved.get(name).and_then(Saved::number).filter(|n| n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(n)).map(|n| n as u32)
 }
 
 fn repeat_from_saved(saved: &Saved) -> Repeat {
@@ -233,6 +288,8 @@ pub fn from_saved(saved: &Saved) -> Option<Kept> {
     shapes.fixed_edges = saved.get("fixed_edges").and_then(Saved::bool).unwrap_or(false);
     shapes.build.shell = saved.get("shell").and_then(Saved::number).filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v as f32);
     shapes.build.sculpts = sculpts_from_saved(saved.get("sculpts"), &mut shapes.build.pieces);
+    // A piece that names a group the file does not keep is on its own (`Shapes::sanitized`).
+    (shapes.build.groups, shapes.group_names) = groups_from_saved(saved.get("groups"));
     let signature = saved.get("signature").and_then(signature_from_saved);
     let pending = saved.get("pending").and_then(Saved::bool).unwrap_or(false);
     Some(Kept { shapes: shapes.sanitized(), signature, pending })
@@ -272,6 +329,7 @@ pub(crate) fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)>
     if let Some(repeat) = saved.get("repeat") {
         piece.repeat = repeat_from_saved(repeat);
     }
+    piece.group = whole(saved, "group").unwrap_or(0);
     if let Some(outline) = saved.get("outline").and_then(outline_from_saved) {
         piece.outline = outline;
     }
@@ -300,6 +358,11 @@ pub(crate) mod tests {
         let mut lathe = Piece::new(Kind::Turned);
         lathe.outline = Outline::from_corners(&[[0.0, -1.0], [0.5, -0.9], [0.7, 0.2], [0.0, 1.0]]);
         shapes.push(lathe, None);
+        // The nut and the lathe as a group that cuts, copied round a circle.
+        let (id, _) = shapes.make_group(&[2, 3], Some("Fittings".to_owned())).unwrap();
+        let group = shapes.build.group_mut(id).unwrap();
+        (group.mode, group.blend, group.join, group.shown) = (Mode::Cut, 0.4, Join::Chamfer, false);
+        group.repeat = Repeat { count: 4, kind: RepeatKind::Circle, axis: 1, spacing: 0.2, span: 360.0, centre: Vec3::new(0.0, 0.5, 0.0) };
         shapes.build.radial = Radial { count: 6, axis: 0 };
         shapes.build.shell = 0.05;
         shapes.fixed_edges = true;
@@ -313,6 +376,7 @@ pub(crate) mod tests {
     pub(crate) fn assert_same(a: &Shapes, b: &Shapes) {
         assert_eq!((&a.names, a.detail, a.offset, a.build.mirror, a.build.radial, a.fixed_edges, a.build.shell), (&b.names, b.detail, b.offset, b.build.mirror, b.build.radial, b.fixed_edges, b.build.shell));
         assert_eq!(a.len(), b.len());
+        assert_eq!((&a.build.groups, &a.group_names), (&b.build.groups, &b.group_names));
         for (p, q) in a.build.pieces.iter().zip(&b.build.pieces) {
             assert!(p.rotation.angle_between(q.rotation) < 1e-5, "{p:?} {q:?}");
             assert_eq!(Piece { rotation: q.rotation, ..*p }, *q);
@@ -347,6 +411,34 @@ pub(crate) mod tests {
         assert_eq!(read.shapes.names[4], "Ball 1");
         assert_eq!(read.shapes.detail, crate::shapes::MAX_DETAIL);
         assert_eq!(read.signature, None);
+    }
+
+    #[test]
+    fn groups_come_back_and_a_damaged_one_is_put_right() {
+        let kept = kept();
+        let mut saved = to_saved(&kept);
+        let read = from_saved(&saved).unwrap();
+        assert_eq!(read.shapes.build.groups.len(), 1);
+        assert_eq!(read.shapes.group_names, ["Fittings"]);
+        assert_eq!(read.shapes.members(read.shapes.build.groups[0].id), vec![2, 3]);
+        // A file from before groups has none, and its pieces are loose.
+        if let Saved::Fields(fields) = &mut saved {
+            fields.retain(|(name, _)| name != "groups");
+        }
+        let old = from_saved(&saved).unwrap();
+        assert!(old.shapes.build.groups.is_empty() && old.shapes.group_names.is_empty());
+        assert!(old.shapes.build.pieces.iter().all(|p| p.group == 0));
+        // Groups that are damaged: no id, an id twice, one no piece is in, a wild blend, no name.
+        let mut saved = to_saved(&kept);
+        if let Saved::Fields(fields) = &mut saved {
+            let good = |id: i32| Saved::fields([("id", id.into()), ("blend", 9.0.into()), ("mode", "Sideways".into())]);
+            fields.iter_mut().find(|(n, _)| n == "groups").unwrap().1 = Saved::List(vec![Saved::fields([("name", "No Id".into())]), good(1), good(1), good(8), "group".into()]);
+        }
+        let read = from_saved(&saved).unwrap();
+        assert_eq!(read.shapes.build.groups.len(), 1, "{:?}", read.shapes.build.groups);
+        let group = read.shapes.build.groups[0];
+        assert_eq!((group.id, group.blend, group.mode), (1, 1.0, Mode::Add));
+        assert_eq!(read.shapes.group_names, ["Group 1"]);
     }
 
     #[test]

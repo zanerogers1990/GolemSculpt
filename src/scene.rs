@@ -155,6 +155,9 @@ pub struct Scene {
     /// saved with it, but not objects, so nothing here that reads the
     /// objects (bounds, picking, the rebuilds) ever meets them.
     pub references: crate::references::References,
+    /// The scene's shots and the camera move through them (see `shots.rs`):
+    /// saved with it, as the pictures are.
+    pub shots: crate::shots::Set,
 }
 
 /// An independent copy of a mesh with everything the user can see of it: its
@@ -255,6 +258,7 @@ impl Scene {
             baselines: HashMap::new(),
             symmetry: HashMap::new(),
             references: Default::default(),
+            shots: Default::default(),
         }
     }
 

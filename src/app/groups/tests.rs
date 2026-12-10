@@ -424,6 +424,7 @@ fn doc_of(mesh: Mesh) -> (crate::doc::Doc, View) {
         turntable: Default::default(),
         timelapse: Default::default(),
         still: Default::default(),
+        shots: Default::default(),
     };
     doc.history.target = doc.scene.active_mesh();
     doc.sculptor.settings.symmetry = [false; 3];

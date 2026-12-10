@@ -1492,6 +1492,13 @@ pub struct HdriSettings {
     pub exposure: f32,
     pub ambient: f32,
     pub reflection: f32,
+    /// HDRI Casts Shadows: in Path Traced renders the picture's own lights
+    /// (a sun, a window, studio panels) are aimed at from every surface, so
+    /// they light the model from where they are and cast their shadows
+    /// (render/envpick.rs). Off, the picture lights matte surfaces as an
+    /// even glow, as the viewport shows it.
+    #[serde(default = "yes")]
+    pub shadows: bool,
     /// Where the loaded picture's brightest light is, as a direction in the
     /// picture before it is turned (`brightest_direction`).
     #[serde(skip)]
@@ -1941,6 +1948,7 @@ impl Default for Look {
                 exposure: 1.0,
                 ambient: 1.0,
                 reflection: 1.0,
+                shadows: true,
                 brightest: None,
                 aim: None,
             },
@@ -2862,6 +2870,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "sharpen" => look.sharpen = number.unwrap_or(0.0),
             "rotation" => look.rotation = number.unwrap_or(0.0),
             "hdriaim" => look.hdri.aim = LightSide::from_key(value),
+            "hdrishadows" => look.hdri.shadows = on,
             "metallic" => look.metallic = number.unwrap_or(0.0),
             "smoothness" => opts.smoothness = number.unwrap_or(0.4),
             "normal" => look.normal_strength = number.unwrap_or(0.0),

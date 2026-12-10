@@ -389,6 +389,8 @@ pub struct Piece {
     pub flip: [bool; 3],
     /// A Sculpt piece's sculpt ([`crate::Sculpted::key`]); 0 for none.
     pub sculpt: u64,
+    /// The group it belongs to ([`Group::id`]); 0 for none, when it acts on the whole build.
+    pub group: u32,
 }
 
 impl Piece {
@@ -421,6 +423,7 @@ impl Piece {
             outline: Outline::from_corners(outline_presets(kind == Kind::Turned)[0].1),
             flip: [false; 3],
             sculpt: 0,
+            group: 0,
         }
     }
 
@@ -476,7 +479,7 @@ impl Piece {
     }
 
     /// The piece's thickness: the sum of its two smaller half sizes.
-    fn thickness(&self) -> f32 {
+    pub fn thickness(&self) -> f32 {
         let h = self.half.abs();
         h.x + h.y + h.z - h.max_element()
     }
@@ -595,11 +598,88 @@ impl Radial {
     }
 }
 
+/// Pieces that act on each other first and then join the rest of the build as one: a bolt whose
+/// slot cuts only the bolt, a pocket with an island left standing in it. Its pieces are the ones
+/// that carry its [`Group::id`] in [`Piece::group`], next to each other in the list; the group acts
+/// where they stand in it.
+///
+/// Inside a group the first piece starts from nothing, as the first piece of a build does. What the
+/// pieces make together is then one shape, which joins, cuts or presses into everything before the
+/// group exactly as a single piece would, with the group's own join.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Group {
+    /// Above zero, and its own within a build.
+    pub id: u32,
+    /// What the group does to everything before it.
+    pub mode: Mode,
+    /// How wide its join with the rest is: 0 is a crisp edge. A fraction 0 to 1 of the thickness of
+    /// its thickest piece, or a length when the group is [`Group::fixed`].
+    pub blend: f32,
+    pub join: Join,
+    /// How far it lifts, sinks or grooves when it presses into the surface, as a length.
+    pub depth: f32,
+    /// How wide a groove is, as a length.
+    pub width: f32,
+    /// The blend is a length, kept whatever the pieces' sizes.
+    pub fixed: bool,
+    /// A group that is not shown takes no part in the build, whatever its pieces say.
+    pub shown: bool,
+    /// Copies of the whole group, each doing what it does.
+    pub repeat: Repeat,
+}
+
+impl Group {
+    /// A group that adds, joining softly.
+    pub fn new(id: u32) -> Group {
+        Group { id, mode: Mode::Add, blend: 0.25, join: Join::Soft, depth: 0.06, width: 0.03, fixed: false, shown: true, repeat: Repeat::default() }
+    }
+
+    /// The group with every number put in range.
+    pub fn sane(&self) -> Group {
+        let number = |v: f32, otherwise: f32| if v.is_finite() { v } else { otherwise };
+        let length = |v: f32| number(v, 0.0).clamp(0.0, MAX_LENGTH);
+        Group {
+            blend: if self.fixed { length(self.blend) } else { number(self.blend, 0.0).clamp(0.0, 1.0) },
+            depth: length(self.depth).max(MIN_HALF),
+            width: length(self.width).max(MIN_HALF),
+            repeat: self.repeat.sane(),
+            ..*self
+        }
+    }
+
+    /// How wide the join with the rest is, as a length, for a group whose thickest piece is
+    /// `thickness` thick ([`Build::group_thickness`]).
+    pub fn blend_length(&self, thickness: f32) -> f32 {
+        if self.fixed { self.blend.max(0.0) } else { self.blend.clamp(0.0, 1.0) * thickness }
+    }
+
+    /// The blend as the other kind of value, keeping its look: what switching [`Group::fixed`]
+    /// turns it into.
+    pub fn with_fixed(&self, fixed: bool, thickness: f32) -> Group {
+        if fixed == self.fixed {
+            return *self;
+        }
+        let blend = if fixed { self.blend_length(thickness) } else { (self.blend / thickness.max(MIN_HALF)).clamp(0.0, 1.0) };
+        Group { fixed, blend, ..*self }
+    }
+}
+
+/// One entry of a build's list as the field folds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    /// The piece at this place in the list, acting on its own.
+    Piece(usize),
+    /// A group and the places of its pieces in the list.
+    Group(Group, std::ops::Range<usize>),
+}
+
 /// An ordered list of pieces, each acting on everything before it, and the planes the whole is
 /// mirrored across.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Build {
     pub pieces: Vec<Piece>,
+    /// The groups some of the pieces belong to (see [`Group`]), in no order of their own.
+    pub groups: Vec<Group>,
     /// Mirror across x = 0, y = 0, z = 0 of the build's own space: every piece gets a twin on the
     /// other side that does what it does.
     pub mirror: [bool; 3],
@@ -623,17 +703,109 @@ impl Build {
         self
     }
 
-    /// Whether there is anything to see: a shown piece that adds.
-    pub fn has_solid(&self) -> bool {
-        self.pieces.iter().any(|piece| piece.shown && piece.mode == Mode::Add)
+    /// The build with `pieces` at the end as a group that joins the rest as `group` says. The
+    /// group's id is given afresh.
+    pub fn with_group(mut self, group: Group, pieces: impl IntoIterator<Item = Piece>) -> Build {
+        let id = self.fresh_group_id();
+        self.groups.push(Group { id, ..group });
+        self.pieces.extend(pieces.into_iter().map(|piece| Piece { group: id, ..piece }));
+        self
     }
 
-    /// Every copy a piece has in the field, itself first: its repeat's copies, each turned round the
-    /// radial axis, each with its mirror twins.
+    /// Whether there is anything to see: a shown piece that adds, on its own or in a shown group
+    /// that adds.
+    pub fn has_solid(&self) -> bool {
+        (0..self.pieces.len()).any(|index| self.takes_part(index) && self.adds(index))
+    }
+
+    /// The group with this id. Never one for 0, which is a piece's "none".
+    pub fn group(&self, id: u32) -> Option<&Group> {
+        self.groups.iter().find(|group| id != 0 && group.id == id)
+    }
+
+    pub fn group_mut(&mut self, id: u32) -> Option<&mut Group> {
+        self.groups.iter_mut().find(|group| id != 0 && group.id == id)
+    }
+
+    /// The group a piece belongs to, if it names one the build has.
+    pub fn group_of(&self, piece: &Piece) -> Option<&Group> {
+        self.group(piece.group)
+    }
+
+    /// The places in the list of a group's pieces, in order.
+    pub fn members(&self, id: u32) -> Vec<usize> {
+        (0..self.pieces.len()).filter(|&index| id != 0 && self.pieces[index].group == id).collect()
+    }
+
+    /// An id no group of the build has yet.
+    pub fn fresh_group_id(&self) -> u32 {
+        self.groups.iter().map(|group| group.id).max().unwrap_or(0).saturating_add(1)
+    }
+
+    /// Whether the piece at `index` takes part in the build: it is shown, and so is its group.
+    pub fn takes_part(&self, index: usize) -> bool {
+        self.pieces.get(index).is_some_and(|piece| piece.shown && self.group_of(piece).is_none_or(|group| group.shown))
+    }
+
+    /// Whether the piece at `index` ends up adding to the build: it adds, and its group does.
+    pub fn adds(&self, index: usize) -> bool {
+        self.pieces.get(index).is_some_and(|piece| piece.mode == Mode::Add && self.group_of(piece).is_none_or(|group| group.mode == Mode::Add))
+    }
+
+    /// What a group's blend is a share of: the thickness of its thickest piece, the ones that add
+    /// if any do. The same however the group is turned.
+    pub fn group_thickness(&self, id: u32) -> f32 {
+        let thickest = |adding: bool| {
+            self.pieces.iter().filter(|p| p.group == id && p.shown && (!adding || p.mode == Mode::Add)).map(|p| p.sane().thickness()).fold(0.0f32, f32::max)
+        };
+        let found = thickest(true);
+        if found > 0.0 { found } else { thickest(false).max(MIN_HALF) }
+    }
+
+    /// The build's list as the field folds it: each piece on its own, and each run of pieces next to
+    /// each other that share a group as that group. A piece that names no group the build has is on
+    /// its own.
+    pub fn items(&self) -> Vec<Item> {
+        let mut items = Vec::new();
+        let mut at = 0;
+        while at < self.pieces.len() {
+            let id = self.pieces[at].group;
+            match self.group(id) {
+                None => {
+                    items.push(Item::Piece(at));
+                    at += 1;
+                }
+                Some(group) => {
+                    let end = (at..self.pieces.len()).find(|&i| self.pieces[i].group != id).unwrap_or(self.pieces.len());
+                    items.push(Item::Group(*group, at..end));
+                    at = end;
+                }
+            }
+        }
+        items
+    }
+
+    /// A piece and its copies before the build's radial copies and mirror twins: its own repeat's,
+    /// each copied again by its group's repeat. Each stands alone, its own repeat switched off.
+    pub fn copies_of(&self, piece: &Piece) -> Vec<Piece> {
+        let own = piece.copies();
+        let Some(repeat) = self.group_of(piece).map(|group| group.repeat.sane()).filter(Repeat::is_on) else { return own };
+        let mut out = Vec::with_capacity(own.len() * repeat.count as usize);
+        for copy in own {
+            for c in 0..repeat.count {
+                let (turn, pivot, shift) = repeat.copy(c);
+                out.push(if c == 0 { copy } else { copy.moved(turn, pivot, shift) });
+            }
+        }
+        out
+    }
+
+    /// Every copy a piece has in the field, itself first: its repeat's copies (and its group's),
+    /// each turned round the radial axis, each with its mirror twins.
     pub fn instances(&self, piece: &Piece) -> Vec<Piece> {
         let radial = self.radial.sane();
         let mut out = Vec::new();
-        for copy in piece.copies() {
+        for copy in self.copies_of(piece) {
             for r in 0..radial.count {
                 let turned = if r == 0 { copy } else { copy.moved(radial.turn(r), Vec3::ZERO, Vec3::ZERO) };
                 for mask in 0..8u8 {
@@ -642,6 +814,45 @@ impl Build {
                         continue;
                     }
                     out.push(turned.mirrored(axes));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every whole copy of a group the field makes, the group itself first: one for each of its
+    /// repeat's copies, each turned round the radial axis, each with its mirror twins. Each is the
+    /// group's shown pieces in list order (put in range, their own repeats' copies after them),
+    /// with the place in the list each came from.
+    ///
+    /// The group is copied whole, so a cutter in it cuts only the copy it belongs to: a twin across
+    /// a mirror plane is the mirror image of the finished group, not a second set of cutters let
+    /// loose on the first.
+    pub fn group_instances(&self, group: &Group, members: std::ops::Range<usize>) -> Vec<Vec<(usize, Piece)>> {
+        let own: Vec<(usize, Piece)> = members
+            .filter(|&index| self.pieces.get(index).is_some_and(|piece| piece.shown))
+            .flat_map(|index| self.pieces[index].sane().copies().into_iter().map(move |copy| (index, copy)))
+            .collect();
+        let mut out = Vec::new();
+        if own.is_empty() {
+            return out;
+        }
+        let radial = self.radial.sane();
+        let repeat = group.repeat.sane();
+        for c in 0..repeat.count {
+            let (turn, pivot, shift) = repeat.copy(c);
+            for r in 0..radial.count {
+                for mask in 0..8u8 {
+                    let axes = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+                    if (0..3).any(|axis| axes[axis] && !self.mirror[axis]) {
+                        continue;
+                    }
+                    let copy = own.iter().map(|&(index, piece)| {
+                        let piece = if c == 0 { piece } else { piece.moved(turn, pivot, shift) };
+                        let piece = if r == 0 { piece } else { piece.moved(radial.turn(r), Vec3::ZERO, Vec3::ZERO) };
+                        (index, piece.mirrored(axes))
+                    });
+                    out.push(copy.collect());
                 }
             }
         }

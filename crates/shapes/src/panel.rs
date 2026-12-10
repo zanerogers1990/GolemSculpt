@@ -1,13 +1,14 @@
 //! The left panel while the tool is up: the shape tiles, mirror, radial copies, snapping, edge sizes,
 //! detail and Done; the selected shape's settings (how it joins, its own edges, its depth when it
-//! presses into the surface, its repeat); and the list of shapes. Every change is a step of the
-//! tool's own Ctrl+Z (a slider drag is one step).
+//! presses into the surface, its repeat), or the selected group's (how the group joins the rest, its
+//! own copies); and the list of shapes, each group's shapes under its own row. Every change is a
+//! step of the tool's own Ctrl+Z (a slider drag is one step).
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use glam::Vec3;
 use sculpt_geom::units::{self, LengthUnit};
 use sculpt_solid::model::{MAX_RADIAL, MAX_REPEAT, MAX_SIDES, MIN_SIDES};
-use sculpt_solid::{Join, Kind, Mode, Piece, RepeatKind};
+use sculpt_solid::{Join, Kind, Mode, Piece, Repeat, RepeatKind};
 use sculpt_toolkit::theme::{self, ACCENT, ButtonStyle};
 use sculpt_toolkit::{Ctx, Placement, SnapSteps};
 
@@ -24,10 +25,16 @@ const RAISE_INK: Color32 = Color32::from_rgb(120, 204, 132);
 const DEFAULT_WALL: f32 = 0.2;
 /// Tiles across a row.
 const TILES_ACROSS: usize = 4;
+/// A finished preview on its way for longer than this is said to be, in place of the triangle count.
+const SAY_FINISHING_SECONDS: f64 = 0.6;
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Tile, then click", "Place a shape (drag to size)"),
-    ("Click a shape", "Pick it"),
+    ("Click a shape", "Pick it, or its group"),
+    ("Click it again", "Pick the shape in the group"),
+    ("Shift+click", "Pick more than one"),
+    ("G", "Group the picked shapes"),
+    ("Shift+G", "Take the group apart"),
     ("Drag a shape", "Move it"),
     ("Gizmo", "Move, turn, size"),
     ("S", "Set the picked shape down on the surface"),
@@ -92,6 +99,18 @@ fn mode_tip(mode: Mode) -> &'static str {
     }
 }
 
+/// What a mode does when it is a whole group's.
+fn group_mode_tip(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Add => "What the group makes joins the shapes above it.",
+        Mode::Cut => "What the group makes is taken out of the shapes above it: a pocket, with whatever the group's own cutters left standing in it.",
+        Mode::Overlap => "Keeps only where what the group makes and the shapes above it overlap.",
+        Mode::Raise => "Lifts the surface inside what the group makes by the Depth, following its curve.",
+        Mode::Inset => "Sinks the surface inside what the group makes by the Depth, following its curve.",
+        Mode::Groove => "Cuts a thin groove where the outline of what the group makes crosses the surface. Set its Width and Depth.",
+    }
+}
+
 fn mode_icon(mode: Mode) -> Option<&'static str> {
     match mode {
         Mode::Add => Some("bool_union"),
@@ -147,6 +166,137 @@ fn three_boxes(ui: &mut egui::Ui, cx: &Ctx, label: &str, texts: &mut [String; 3]
     submitted
 }
 
+/// What a Repeat's sliders set: one shape's copies, or a whole group's.
+#[derive(Clone, Copy)]
+enum Repeated {
+    Piece(usize),
+    Group(u32),
+}
+
+/// What a mode's mark in the list says, and its ink; nothing for a shape or a group that adds.
+fn mode_mark(mode: Mode) -> Option<(&'static str, Color32)> {
+    match mode {
+        Mode::Add => None,
+        Mode::Cut => Some(("Cut", CUT_INK)),
+        Mode::Overlap => Some(("Overlap", OVERLAP_INK)),
+        Mode::Raise => Some(("Raise", RAISE_INK)),
+        Mode::Inset => Some(("Inset", CUT_INK)),
+        Mode::Groove => Some(("Groove", CUT_INK)),
+    }
+}
+
+/// One row of the list: a shape, or a group's own row above its shapes.
+struct ListRow<'a> {
+    name: &'a str,
+    /// A shape's icon. A group has none: its mark is drawn in its place.
+    icon: Option<egui::TextureId>,
+    /// A group's own row.
+    heads_group: bool,
+    /// A shape of a group is set in under its group's row.
+    in_group: bool,
+    shown: bool,
+    picked: bool,
+    /// Picked only as one of its whole group: marked more quietly than a shape picked itself.
+    quiet: bool,
+    mode: Mode,
+    copies: u8,
+    /// Said faintly after the name: how many shapes a group holds.
+    note: &'a str,
+    can_up: bool,
+    can_down: bool,
+    /// What the eye and the two arrows say.
+    tips: [&'a str; 3],
+}
+
+#[derive(Default)]
+struct RowClicks {
+    row: bool,
+    eye: bool,
+    up: bool,
+    down: bool,
+}
+
+fn list_row(ui: &mut egui::Ui, cx: &Ctx, look: ListRow) -> RowClicks {
+    let (whole, row) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+    let rect = if look.in_group { Rect::from_min_max(pos2(whole.left() + 14.0, whole.top()), whole.max) } else { whole };
+    let button = |ui: &mut egui::Ui, at: Rect, salt: &str| ui.interact(at, row.id.with(salt), Sense::click());
+    let down_at = Rect::from_min_size(pos2(rect.right() - 22.0, rect.top() + 3.0), vec2(20.0, 20.0));
+    let up_at = down_at.translate(vec2(-22.0, 0.0));
+    let eye_at = up_at.translate(vec2(-24.0, 0.0));
+    let eye = button(ui, eye_at, "eye");
+    let up = button(ui, up_at, "up");
+    let down = button(ui, down_at, "down");
+    let gap = ui.spacing().item_spacing.y;
+    let p = ui.painter();
+    let fill = if look.picked || look.quiet { theme::lit(theme::CONTROL()) } else { theme::FIELD() };
+    p.rect_filled(rect, 4.0, fill);
+    if look.picked {
+        p.rect_stroke(rect, 4.0, Stroke::new(1.0, ACCENT_SHAPES), egui::StrokeKind::Inside);
+    } else if row.hovered() {
+        p.rect_filled(rect, 4.0, Color32::from_white_alpha(14));
+    }
+    if look.in_group {
+        // A line down the side ties a group's shapes to its row.
+        let x = whole.left() + 6.0;
+        p.line_segment([pos2(x, whole.top() - gap), pos2(x, whole.bottom())], Stroke::new(2.0, ACCENT_SHAPES.gamma_multiply(0.45)));
+    }
+    let ink = if look.shown { theme::TEXT() } else { theme::HINT() };
+    let mark_at = pos2(rect.left() + 14.0, rect.center().y);
+    if let Some(icon) = look.icon {
+        let r = Rect::from_center_size(mark_at, vec2(18.0, 18.0));
+        p.image(icon, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), if look.shown { Color32::WHITE } else { theme::HINT() });
+    } else if look.heads_group {
+        // A group's mark: one square behind another.
+        let color = if look.shown { ACCENT_SHAPES } else { theme::HINT() };
+        p.rect_stroke(Rect::from_center_size(mark_at + vec2(-2.0, -2.0), vec2(10.0, 10.0)), 2.0, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+        p.rect_filled(Rect::from_center_size(mark_at + vec2(2.5, 2.5), vec2(9.0, 9.0)), 2.0, color);
+    }
+    let text_at = pos2(rect.left() + 28.0, rect.center().y);
+    let font = if look.heads_group { theme::bold(12.0) } else { theme::font(12.0) };
+    let galley = p.layout_no_wrap(look.name.to_owned(), font, ink);
+    let name_width = galley.size().x;
+    p.galley(pos2(text_at.x, text_at.y - galley.size().y * 0.5), galley, ink);
+    let mut after = text_at.x + name_width + 8.0;
+    if let Some((word, color)) = mode_mark(look.mode) {
+        let r = p.text(pos2(after, text_at.y), Align2::LEFT_CENTER, word, theme::bold(10.0), color);
+        after = r.right() + 6.0;
+    }
+    if look.copies > 1 {
+        let r = p.text(pos2(after, text_at.y), Align2::LEFT_CENTER, format!("x{}", look.copies), theme::bold(10.0), theme::HINT());
+        after = r.right() + 6.0;
+    }
+    if !look.note.is_empty() && after + 50.0 < eye_at.left() {
+        p.text(pos2(after, text_at.y), Align2::LEFT_CENTER, look.note, theme::font(10.0), theme::HINT());
+    }
+    let icon = if look.shown { "eye" } else { "eye_off" };
+    if let Some(texture) = cx.icon(icon) {
+        let tint = if eye.hovered() { Color32::WHITE } else { Color32::from_white_alpha(170) };
+        p.image(texture, eye_at.shrink(2.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+    }
+    let arrow = |at: Rect, pointing_up: bool, live: bool, hovered: bool| {
+        let c = at.center();
+        let (dy, color) = (if pointing_up { -1.0 } else { 1.0 }, if !live { Color32::from_white_alpha(40) } else if hovered { Color32::WHITE } else { Color32::from_white_alpha(170) });
+        let points = vec![pos2(c.x - 5.0, c.y - 3.0 * dy), pos2(c.x + 5.0, c.y - 3.0 * dy), pos2(c.x, c.y + 4.0 * dy)];
+        p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    };
+    arrow(up_at, true, look.can_up, up.hovered());
+    arrow(down_at, false, look.can_down, down.hovered());
+    let eye = theme::tip(eye, cx.tips, look.tips[0]);
+    let up = theme::tip(up, cx.tips, look.tips[1]);
+    let down = theme::tip(down, cx.tips, look.tips[2]);
+    let mut clicks = RowClicks::default();
+    if eye.clicked() {
+        clicks.eye = true;
+    } else if up.clicked() && look.can_up {
+        clicks.up = true;
+    } else if down.clicked() && look.can_down {
+        clicks.down = true;
+    } else if row.clicked() {
+        clicks.row = true;
+    }
+    clicks
+}
+
 /// A caption to the left of a row of equal buttons, one lit; the index of the one clicked.
 fn choice_row(ui: &mut egui::Ui, cx: &Ctx, caption: &str, labels: &[&str], lit: Option<usize>, tips: &[&str]) -> Option<usize> {
     let gap = 6.0;
@@ -181,7 +331,23 @@ impl ShapesTool {
                 *piece = piece.sane();
             }
         }
+        for group in &mut self.session.shapes.build.groups {
+            *group = group.sane();
+        }
         self.session.shapes.build.radial = self.session.shapes.build.radial.sane();
+    }
+
+    /// Changes a repeat through the panel: a shape's, or a group's.
+    fn edit_repeat(&mut self, cx: &Ctx, fresh: bool, of: Repeated, change: impl FnOnce(&mut Repeat)) {
+        self.panel_edit(cx, fresh, |shapes, _| {
+            let repeat = match of {
+                Repeated::Piece(index) => shapes.build.pieces.get_mut(index).map(|piece| &mut piece.repeat),
+                Repeated::Group(id) => shapes.build.group_mut(id).map(|group| &mut group.repeat),
+            };
+            if let Some(repeat) = repeat {
+                change(repeat);
+            }
+        });
     }
 
     pub(crate) fn show_panel(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
@@ -189,7 +355,9 @@ impl ShapesTool {
             self.warning_card(ui, cx);
         }
         self.main_card(ui, cx);
-        if self.session.selected_piece().is_some() {
+        if let Some(id) = self.session.picked_group() {
+            self.group_card(ui, cx, id);
+        } else if self.session.selected_piece().is_some() {
             self.selected_card(ui, cx);
         }
         if !self.session.shapes.is_empty() {
@@ -315,12 +483,19 @@ impl ShapesTool {
 
             let mut detail = self.session.shapes.detail;
             let r = theme::slider(ui, "Detail", &mut detail, MIN_DETAIL..=MAX_DETAIL, |v| format!("{:.0}", v.round()));
-            if theme::tip(r, cx.tips, "How finely the finished object is made: more detail keeps small shapes and sharp edges, and makes a heavier object.").changed() {
+            if theme::tip(r, cx.tips, "How finely the finished object is made: more detail keeps small shapes and sharp edges, and makes a heavier object. Leave the shapes alone for a moment and the view shows the object at this detail.").changed() {
                 self.panel_edit(cx, false, |shapes, _| shapes.detail = detail.round().clamp(MIN_DETAIL, MAX_DETAIL));
             }
-            let estimate = self.look.estimate(self.session.shapes.detail);
-            if estimate > 0 {
-                theme::line(ui, &format!("About {} triangles when done", theme::count(estimate)), theme::HINT());
+            // One line whatever it says, so nothing below it jumps as the preview comes and goes.
+            let size = match self.look.triangles(&self.session.shapes.build, self.session.shapes.detail) {
+                Some((triangles, true)) => Some(format!("{} triangles, shown as it will be made", theme::count(triangles))),
+                // A finished preview that takes a while is worth a word: the view is about to sharpen.
+                Some(_) if self.look.finishing().is_some_and(|seconds| seconds > SAY_FINISHING_SECONDS) => Some("Making the full-detail preview...".to_owned()),
+                Some((triangles, false)) if triangles > 0 => Some(format!("About {} triangles when done", theme::count(triangles))),
+                _ => None,
+            };
+            if let Some(size) = size {
+                theme::line(ui, &size, theme::HINT());
             }
 
             ui.horizontal(|ui| {
@@ -383,12 +558,7 @@ impl ShapesTool {
             let r = theme::checkbox(ui, &mut fixed, "Fixed Edge Sizes", ACCENT_SHAPES);
             let help = "Blend and Round become real lengths that stay the same however a shape is sized, so every edge of a part matches: good for hard surface. Off, they are a share of each shape's size and grow with it, as clay does.";
             if theme::tip(r, cx.tips, help).changed() {
-                self.panel_edit(cx, true, |shapes, _| {
-                    shapes.fixed_edges = fixed;
-                    for piece in &mut shapes.build.pieces {
-                        *piece = piece.with_fixed(fixed);
-                    }
-                });
+                self.panel_edit(cx, true, |shapes, _| shapes.set_fixed_edges(fixed));
             }
         });
     }
@@ -518,9 +688,12 @@ impl ShapesTool {
         let mut copy = false;
         let mut delete = false;
         let mut sit = false;
+        let mut take_out = false;
         let unit = cx.unit;
         let length = self.show_length(unit);
         let longest = self.longest(&piece);
+        // The group it is in, by name, and whether it is the first shape of it.
+        let of = self.session.shapes.group_of(index).map(|of| (self.session.shapes.group_name(of.id).to_owned(), self.session.shapes.members(of.id).first() == Some(&index)));
         // Everything picked: the join settings go to all of them, the rest to this one.
         let group = self.session.group();
         let summary = if group.len() > 1 { format!("{} shapes", group.len()) } else { name.clone() };
@@ -533,6 +706,18 @@ impl ShapesTool {
                 );
             } else {
                 theme::line(ui, &name, theme::TEXT());
+            }
+            if let Some((of, first)) = &of {
+                let words = if *first && piece.mode != Mode::Add {
+                    format!("In {of}, as its first shape: it has nothing to act on yet. Set it to Add, or move it down the group.")
+                } else if *first {
+                    format!("In {of}, as its first shape: the group's other shapes act on it. How the group joins the rest is the group's setting: click {of} in the list.")
+                } else {
+                    format!("In {of}: it acts only on the shapes above it in the group. What the group makes then joins the rest as one shape.")
+                };
+                theme::hint(ui, &words);
+                let r = theme::button(ui, ui.available_width(), "Take Out of Group", ButtonStyle::default());
+                take_out = theme::tip(r, cx.tips, "Take this shape out of its group. It goes just after the group in the list and acts on every shape above it again.").clicked();
             }
             let gap = 6.0;
             for row in Mode::ALL.chunks(3) {
@@ -648,7 +833,7 @@ impl ShapesTool {
             }
 
             self.size_and_position(ui, cx, index, &piece);
-            self.repeat_rows(ui, cx, index, &piece, longest);
+            self.repeat_rows(ui, cx, Repeated::Piece(index), piece.repeat, longest);
 
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
@@ -670,16 +855,143 @@ impl ShapesTool {
         if delete {
             self.delete_selected(cx);
         }
+        if take_out {
+            match self.take_out_selected(cx) {
+                Ok(text) => self.say(cx, text, true),
+                Err(e) => self.say(cx, e, false),
+            }
+        }
     }
 
-    /// The selected shape's repeat: how many, in a line or round a circle, which way, how far apart.
-    fn repeat_rows(&mut self, ui: &mut egui::Ui, cx: &mut Ctx, index: usize, piece: &Piece, longest: f32) {
-        let repeat = piece.repeat;
+    /// Changes the group `id` through the panel.
+    fn edit_group(&mut self, cx: &Ctx, fresh: bool, id: u32, change: impl FnOnce(&mut sculpt_solid::Group)) {
+        self.panel_edit(cx, fresh, |shapes, _| {
+            if let Some(group) = shapes.build.group_mut(id) {
+                change(group);
+            }
+        });
+    }
+
+    /// The group picked whole: how what its shapes make joins the rest of the build, copies of the
+    /// whole group, and taking it apart.
+    fn group_card(&mut self, ui: &mut egui::Ui, cx: &mut Ctx, id: u32) {
+        let Some(group) = self.session.shapes.build.group(id).copied() else { return };
+        let name = self.session.shapes.group_name(id).to_owned();
+        let members = self.session.shapes.members(id);
+        let Some(lead) = members.first().and_then(|&first| self.session.shapes.build.pieces.get(first)).copied() else { return };
+        let length = self.show_length(cx.unit);
+        let longest = self.longest(&lead);
+        let (mut ungroup, mut copy, mut delete, mut sit) = (false, false, false, false);
+        theme::category_as(ui, "Selected Shape", "Selected Group", ACCENT_SHAPES, &name, true, |ui| {
+            theme::line(ui, &format!("{name}: {} shape{}", members.len(), if members.len() == 1 { "" } else { "s" }), theme::TEXT());
+            theme::hint(
+                ui,
+                "Its shapes act on each other first, so a cutter in it cuts only the group. What they make then joins the shapes above the group as one shape, the way chosen here. To change one of its shapes, click it in the list, or click it again in the view.",
+            );
+            let gap = 6.0;
+            for row in Mode::ALL.chunks(3) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let width = theme::row_width(ui, 3, gap);
+                    for &mode in row {
+                        let style = ButtonStyle { icon: mode_icon(mode).and_then(|i| cx.icon(i)), active: (group.mode == mode).then_some(ACCENT_SHAPES), ..Default::default() };
+                        let r = theme::button(ui, width, mode.name(), style);
+                        if theme::tip(r, cx.tips, group_mode_tip(mode)).clicked() && group.mode != mode {
+                            self.edit_group(cx, true, id, |group| group.mode = mode);
+                        }
+                    }
+                });
+            }
+            if group.mode.has_depth() {
+                let mut depth = group.depth;
+                let r = theme::slider(ui, "Depth", &mut depth, 0.0..=longest * 0.5, &length);
+                let help = match group.mode {
+                    Mode::Raise => "How far the surface is lifted inside what the group makes.",
+                    Mode::Inset => "How far the surface is sunk inside what the group makes.",
+                    _ => "How deep the groove is cut.",
+                };
+                if theme::tip(r, cx.tips, help).changed() {
+                    self.edit_group(cx, false, id, |group| group.depth = depth);
+                }
+                if group.mode == Mode::Groove {
+                    let mut width = group.width;
+                    let r = theme::slider(ui, "Width", &mut width, 0.0..=longest * 0.25, &length);
+                    if theme::tip(r, cx.tips, "How wide the groove is.").changed() {
+                        self.edit_group(cx, false, id, |group| group.width = width);
+                    }
+                }
+            }
+            let mut blend = group.blend;
+            let r = if group.fixed {
+                theme::slider(ui, "Blend", &mut blend, 0.0..=longest * 0.5, &length)
+            } else {
+                theme::slider(ui, "Blend", &mut blend, 0.0..=1.0, percent)
+            };
+            let help = "How what the group makes meets the shapes above the group: 0 is a crisp edge, more makes a wider, smoother join. The joins between the group's own shapes are theirs.";
+            if theme::tip(r, cx.tips, help).changed() {
+                self.edit_group(cx, false, id, |group| group.blend = blend);
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let width = theme::row_width(ui, 2, gap);
+                let joins = [(Join::Soft, "Soft", "The join is rounded, like clay pressed together."), (Join::Chamfer, "Chamfer", "The join is a flat bevel, like a machined edge.")];
+                for (join, label, help) in joins {
+                    let style = ButtonStyle { active: (group.join == join).then_some(ACCENT_SHAPES), ..Default::default() };
+                    let r = theme::button(ui, width, label, style);
+                    if theme::tip(r, cx.tips, help).clicked() && group.join != join {
+                        self.edit_group(cx, true, id, |group| group.join = join);
+                    }
+                }
+            });
+            self.repeat_rows(ui, cx, Repeated::Group(id), group.repeat, longest);
+
+            let r = theme::button(ui, ui.available_width(), "Ungroup", ButtonStyle::default());
+            let help = "Take the group apart. Its shapes stay where they are and each acts on every shape above it again; the first of them takes over how the group joined the rest. Ctrl+Z puts the group back.";
+            ungroup = theme::tip(r, cx.tips, help).clicked();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let width = theme::row_width(ui, 3, gap);
+                let r = theme::button(ui, width, "Set Down", ButtonStyle { badge: "S", ..Default::default() });
+                sit = theme::tip(r, cx.tips, "Moves the whole group straight down until the bottom of its first shape rests on the shapes above the group in the list.").clicked();
+                let r = theme::button(ui, width, "Copy", ButtonStyle { badge: "C", ..Default::default() });
+                copy = theme::tip(r, cx.tips, "Make a copy of the whole group beside it, as a group of its own.").clicked();
+                let r = theme::button(ui, width, "Delete", ButtonStyle { icon: cx.icon("trash"), badge: "Del", ..Default::default() });
+                delete = theme::tip(r, cx.tips, "Delete the group and every shape in it. Ctrl+Z brings it back.").clicked();
+            });
+        });
+        if ungroup {
+            match self.ungroup_picked(cx) {
+                Ok(text) => self.say(cx, text, true),
+                Err(e) => self.say(cx, e, false),
+            }
+        }
+        if sit {
+            self.sit_selected(cx);
+        }
+        if copy {
+            self.copy_selected(cx, None);
+        }
+        if delete {
+            self.delete_selected(cx);
+        }
+    }
+
+    /// A repeat's rows, for the selected shape or the selected group: how many, in a line or round
+    /// a circle, which way, how far apart.
+    fn repeat_rows(&mut self, ui: &mut egui::Ui, cx: &mut Ctx, of: Repeated, repeat: Repeat, longest: f32) {
+        // The first shape the repeat copies: a circle can go round the shape above that in the list.
+        let (index, help) = match of {
+            Repeated::Piece(index) => (index, "Copies of this shape, each doing what it does: rivets in a row, bolts round a flange, vent slots. Off is 1."),
+            Repeated::Group(id) => (
+                self.session.shapes.members(id).first().copied().unwrap_or(0),
+                "Copies of the whole group, each doing what the group does: a row of bolts, each with its own slot cut in it. Off is 1.",
+            ),
+        };
         let mut count = repeat.count as f32;
         let r = theme::slider(ui, "Repeat", &mut count, 1.0..=MAX_REPEAT as f32, |v| if v.round() <= 1.0 { "Off".to_owned() } else { format!("{:.0}", v.round()) });
-        if theme::tip(r, cx.tips, "Copies of this shape, each doing what it does: rivets in a row, bolts round a flange, vent slots. Off is 1.").changed() {
+        if theme::tip(r, cx.tips, help).changed() {
             let n = count.round().clamp(1.0, MAX_REPEAT as f32) as u8;
-            self.panel_edit(cx, false, |shapes, _| shapes.build.pieces[index].repeat.count = n);
+            self.edit_repeat(cx, false, of, |repeat| repeat.count = n);
         }
         if !repeat.is_on() {
             return;
@@ -689,14 +1001,14 @@ impl ShapesTool {
         let lit = RepeatKind::ALL.iter().position(|k| *k == repeat.kind);
         if let Some(i) = choice_row(ui, cx, "", &kinds, lit, &tips) {
             let kind = RepeatKind::ALL[i];
-            self.panel_edit(cx, true, |shapes, _| shapes.build.pieces[index].repeat.kind = kind);
+            self.edit_repeat(cx, true, of, |repeat| repeat.kind = kind);
         }
         let (caption, tips) = match repeat.kind {
             RepeatKind::Line => ("Along", ["Along the object's left-right (X) axis.", "Along the object's up-down (Y) axis.", "Along the object's front-back (Z) axis."]),
             RepeatKind::Circle => ("Round", ["Round the object's left-right (X) axis.", "Round the object's up-down (Y) axis.", "Round the object's front-back (Z) axis."]),
         };
         if let Some(axis) = choice_row(ui, cx, caption, &["X", "Y", "Z"], Some(repeat.axis as usize), &tips) {
-            self.panel_edit(cx, true, |shapes, _| shapes.build.pieces[index].repeat.axis = axis as u8);
+            self.edit_repeat(cx, true, of, |repeat| repeat.axis = axis as u8);
         }
         match repeat.kind {
             RepeatKind::Line => {
@@ -704,7 +1016,7 @@ impl ShapesTool {
                 let length = self.show_length(cx.unit);
                 let r = theme::slider(ui, "Gap", &mut spacing, -longest..=longest, &length);
                 if theme::tip(r, cx.tips, "How far apart the copies are, middle to middle. Below zero they go the other way.").changed() {
-                    self.panel_edit(cx, false, |shapes, _| shapes.build.pieces[index].repeat.spacing = spacing);
+                    self.edit_repeat(cx, false, of, |repeat| repeat.spacing = spacing);
                 }
             }
             RepeatKind::Circle => {
@@ -712,7 +1024,7 @@ impl ShapesTool {
                 let r = theme::slider(ui, "Spread", &mut span, 1.0..=360.0, |v| format!("{:.0} deg", v.round()));
                 if theme::tip(r, cx.tips, "How far round the copies go: 360 is all the way round, evenly; less is an arc with a copy at each end.").changed() {
                     let span = span.round().clamp(1.0, 360.0);
-                    self.panel_edit(cx, false, |shapes, _| shapes.build.pieces[index].repeat.span = span);
+                    self.edit_repeat(cx, false, of, |repeat| repeat.span = span);
                 }
                 let above = index.checked_sub(1).and_then(|i| self.session.shapes.build.pieces.get(i)).map(|p| p.position);
                 let centred_on_above = above.is_some_and(|p| p.distance(repeat.centre) < 1e-5);
@@ -720,8 +1032,8 @@ impl ShapesTool {
                 let tips = ["The circle goes round the object's middle.", "The circle goes round the middle of the shape just above this one in the list: bolts round a flange you made first."];
                 if let Some(i) = choice_row(ui, cx, "About", &["Middle", "Shape Above"], lit, &tips) {
                     match (i, above) {
-                        (0, _) => self.panel_edit(cx, true, |shapes, _| shapes.build.pieces[index].repeat.centre = Vec3::ZERO),
-                        (_, Some(centre)) => self.panel_edit(cx, true, |shapes, _| shapes.build.pieces[index].repeat.centre = centre),
+                        (0, _) => self.edit_repeat(cx, true, of, |repeat| repeat.centre = Vec3::ZERO),
+                        (_, Some(centre)) => self.edit_repeat(cx, true, of, |repeat| repeat.centre = centre),
                         _ => self.say(cx, "There is no shape above this one in the list to go round.", false),
                     }
                 }
@@ -775,88 +1087,126 @@ impl ShapesTool {
             Select(usize),
             Toggle(usize),
             Show(usize),
-            Up(usize),
-            Down(usize),
+            /// The row of this shape (or with `true` last, its whole group) one place down, or up.
+            Move(usize, bool, bool),
+            PickGroup(u32),
+            ShowGroup(u32),
+            Group,
+            Ungroup,
         }
         let mut act = None;
         let picked = self.session.group();
-        theme::category(ui, "Shapes", ACCENT_SHAPES, &count.to_string(), true, |ui| {
+        let whole = self.session.picked_group();
+        let rows = self.session.shapes.rows();
+        let groups = self.session.shapes.build.groups.len();
+        let summary = if groups == 0 { count.to_string() } else { format!("{count} in {groups} group{}", if groups == 1 { "" } else { "s" }) };
+        let in_a_group = whole.is_some() || self.session.selected.is_some_and(|index| self.session.shapes.group_of(index).is_some());
+        theme::category(ui, "Shapes", ACCENT_SHAPES, &summary, true, |ui| {
             theme::line(ui, "Each shape acts on the ones above it. Shift+click to pick more than one.", theme::HINT());
-            for index in 0..count {
-                let piece = self.session.shapes.build.pieces[index];
-                let name = &self.session.shapes.names[index];
-                let selected = picked.contains(&index);
-                let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-                let button = |ui: &mut egui::Ui, at: Rect, salt: &str| ui.interact(at, row.id.with(salt), Sense::click());
-                let down_at = Rect::from_min_size(pos2(rect.right() - 22.0, rect.top() + 3.0), vec2(20.0, 20.0));
-                let up_at = down_at.translate(vec2(-22.0, 0.0));
-                let eye_at = up_at.translate(vec2(-24.0, 0.0));
-                let eye = button(ui, eye_at, "eye");
-                let up = button(ui, up_at, "up");
-                let down = button(ui, down_at, "down");
-                let p = ui.painter();
-                let fill = if selected { theme::lit(theme::CONTROL()) } else { theme::FIELD() };
-                p.rect_filled(rect, 4.0, fill);
-                if selected {
-                    p.rect_stroke(rect, 4.0, Stroke::new(1.0, ACCENT_SHAPES), egui::StrokeKind::Inside);
-                } else if row.hovered() {
-                    p.rect_filled(rect, 4.0, Color32::from_white_alpha(14));
+            for (at, (group, places)) in rows.iter().enumerate() {
+                let (first_row, last_row) = (at == 0, at + 1 == rows.len());
+                let of = group.and_then(|id| self.session.shapes.build.group(id)).copied();
+                if let Some(of) = of {
+                    let note = format!("{} shape{}", places.len(), if places.len() == 1 { "" } else { "s" });
+                    let clicks = list_row(
+                        ui,
+                        cx,
+                        ListRow {
+                            name: self.session.shapes.group_name(of.id),
+                            icon: None,
+                            heads_group: true,
+                            in_group: false,
+                            shown: of.shown,
+                            picked: whole == Some(of.id),
+                            quiet: false,
+                            mode: of.mode,
+                            copies: of.repeat.count,
+                            note: &note,
+                            can_up: !first_row,
+                            can_down: !last_row,
+                            tips: [
+                                "Show or hide the whole group. Hidden, none of its shapes takes part in the object.",
+                                "Move the whole group up the list.",
+                                "Move the whole group down the list: it then acts on more of the shapes.",
+                            ],
+                        },
+                    );
+                    if clicks.eye {
+                        act = Some(Act::ShowGroup(of.id));
+                    } else if clicks.up || clicks.down {
+                        act = Some(Act::Move(places.start, clicks.down, true));
+                    } else if clicks.row {
+                        act = Some(Act::PickGroup(of.id));
+                    }
                 }
-                let ink = if piece.shown { theme::TEXT() } else { theme::HINT() };
-                if let Some(icon) = cx.icon(icon_name(piece.kind)) {
-                    let r = Rect::from_center_size(pos2(rect.left() + 14.0, rect.center().y), vec2(18.0, 18.0));
-                    p.image(icon, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), if piece.shown { Color32::WHITE } else { theme::HINT() });
-                }
-                let text_at = pos2(rect.left() + 28.0, rect.center().y);
-                let galley = p.layout_no_wrap(name.clone(), theme::font(12.0), ink);
-                let name_width = galley.size().x;
-                p.galley(pos2(text_at.x, text_at.y - galley.size().y * 0.5), galley, ink);
-                let mark = match piece.mode {
-                    Mode::Add => None,
-                    Mode::Cut => Some(("Cut", CUT_INK)),
-                    Mode::Overlap => Some(("Overlap", OVERLAP_INK)),
-                    Mode::Raise => Some(("Raise", RAISE_INK)),
-                    Mode::Inset => Some(("Inset", CUT_INK)),
-                    Mode::Groove => Some(("Groove", CUT_INK)),
-                };
-                let mut after = text_at.x + name_width + 8.0;
-                if let Some((word, color)) = mark {
-                    let r = p.text(pos2(after, text_at.y), Align2::LEFT_CENTER, word, theme::bold(10.0), color);
-                    after = r.right() + 6.0;
-                }
-                if piece.repeat.is_on() {
-                    p.text(pos2(after, text_at.y), Align2::LEFT_CENTER, format!("x{}", piece.repeat.count), theme::bold(10.0), theme::HINT());
-                }
-                let icon = if piece.shown { "eye" } else { "eye_off" };
-                if let Some(texture) = cx.icon(icon) {
-                    let tint = if eye.hovered() { Color32::WHITE } else { Color32::from_white_alpha(170) };
-                    p.image(texture, eye_at.shrink(2.0), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
-                }
-                let arrow = |at: Rect, pointing_up: bool, live: bool, hovered: bool| {
-                    let c = at.center();
-                    let (dy, color) = (if pointing_up { -1.0 } else { 1.0 }, if !live { Color32::from_white_alpha(40) } else if hovered { Color32::WHITE } else { Color32::from_white_alpha(170) });
-                    let points = vec![pos2(c.x - 5.0, c.y - 3.0 * dy), pos2(c.x + 5.0, c.y - 3.0 * dy), pos2(c.x, c.y + 4.0 * dy)];
-                    p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
-                };
-                arrow(up_at, true, index > 0, up.hovered());
-                arrow(down_at, false, index + 1 < count, down.hovered());
-                let eye = theme::tip(eye, cx.tips, "Show or hide this shape. A hidden shape takes no part in the object.");
-                let up = theme::tip(up, cx.tips, "Move it up the list.");
-                let down = theme::tip(down, cx.tips, "Move it down the list: it then acts on more of the shapes.");
-                if eye.clicked() {
-                    act = Some(Act::Show(index));
-                } else if up.clicked() && index > 0 {
-                    act = Some(Act::Up(index));
-                } else if down.clicked() && index + 1 < count {
-                    act = Some(Act::Down(index));
-                } else if row.clicked() {
-                    act = Some(if ui.input(|i| i.modifiers.shift) { Act::Toggle(index) } else { Act::Select(index) });
+                for index in places.clone() {
+                    let piece = self.session.shapes.build.pieces[index];
+                    let selected = picked.contains(&index);
+                    let (can_up, can_down) = if of.is_some() { (index > places.start, index + 1 < places.end) } else { (!first_row, !last_row) };
+                    let tips = if of.is_some() {
+                        [
+                            "Show or hide this shape. A hidden shape takes no part in the object.",
+                            "Move it up its group.",
+                            "Move it down its group: it then acts on more of the group's shapes.",
+                        ]
+                    } else {
+                        ["Show or hide this shape. A hidden shape takes no part in the object.", "Move it up the list.", "Move it down the list: it then acts on more of the shapes."]
+                    };
+                    let clicks = list_row(
+                        ui,
+                        cx,
+                        ListRow {
+                            name: &self.session.shapes.names[index],
+                            icon: cx.icon(icon_name(piece.kind)),
+                            heads_group: false,
+                            in_group: of.is_some(),
+                            // A shape of a hidden group reads as hidden too.
+                            shown: piece.shown && of.is_none_or(|of| of.shown),
+                            picked: selected && whole.is_none(),
+                            quiet: selected && whole.is_some(),
+                            mode: piece.mode,
+                            copies: piece.repeat.count,
+                            note: "",
+                            can_up,
+                            can_down,
+                            tips,
+                        },
+                    );
+                    if clicks.eye {
+                        act = Some(Act::Show(index));
+                    } else if clicks.up || clicks.down {
+                        act = Some(Act::Move(index, clicks.down, false));
+                    } else if clicks.row {
+                        act = Some(if ui.input(|i| i.modifiers.shift) { Act::Toggle(index) } else { Act::Select(index) });
+                    }
                 }
             }
+            let gap = 6.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                let width = theme::row_width(ui, 2, gap);
+                ui.add_enabled_ui(!picked.is_empty() && whole.is_none(), |ui| {
+                    let r = theme::button(ui, width, "Group", ButtonStyle { badge: "G", ..Default::default() });
+                    let help = "Make a group of the picked shapes (Shift+click picks several). They act on each other first, so a cutter among them cuts only them; what they make then joins the rest as one shape. A bolt with a slot in its head, a pocket with an island left in it. Picked together with shapes of a group, the other shapes join that group.";
+                    if theme::tip(r, cx.tips, help).clicked() {
+                        act = Some(Act::Group);
+                    }
+                });
+                ui.add_enabled_ui(in_a_group, |ui| {
+                    let r = theme::button(ui, width, "Ungroup", ButtonStyle::default());
+                    let help = "Take apart the picked group, or the group the picked shape is in. Its shapes stay where they are and each acts on every shape above it again.";
+                    if theme::tip(r, cx.tips, help).clicked() {
+                        act = Some(Act::Ungroup);
+                    }
+                });
+            });
         });
         match act {
             Some(Act::Select(index)) => {
-                self.session.selected = if self.session.selected == Some(index) { None } else { Some(index) };
+                // Clicked again, a shape picked on its own is let go; one picked with its whole group
+                // becomes the one picked.
+                let again = self.session.selected == Some(index) && whole.is_none();
+                self.session.pick_one(if again { None } else { Some(index) });
                 self.armed = None;
             }
             Some(Act::Toggle(index)) => {
@@ -867,24 +1217,32 @@ impl ShapesTool {
                 let piece = &mut shapes.build.pieces[index];
                 piece.shown = !piece.shown;
             }),
-            Some(Act::Up(index)) => self.move_in_list(cx, index, index - 1),
-            Some(Act::Down(index)) => self.move_in_list(cx, index, index + 1),
+            Some(Act::Move(index, down, whole)) => {
+                self.move_row(cx, index, down, whole);
+            }
+            Some(Act::PickGroup(id)) => {
+                if whole == Some(id) {
+                    self.session.pick_one(None);
+                } else {
+                    self.session.pick_group(id);
+                }
+                self.armed = None;
+            }
+            Some(Act::ShowGroup(id)) => self.panel_edit(cx, true, |shapes, _| {
+                if let Some(group) = shapes.build.group_mut(id) {
+                    group.shown = !group.shown;
+                }
+            }),
+            Some(Act::Group) => match self.group_selected(cx) {
+                Ok(text) => self.say(cx, text, true),
+                Err(e) => self.say(cx, e, false),
+            },
+            Some(Act::Ungroup) => match self.ungroup_picked(cx) {
+                Ok(text) => self.say(cx, text, true),
+                Err(e) => self.say(cx, e, false),
+            },
             None => {}
         }
-    }
-
-    /// Moves shape `from` to place `to` in the list as one step; the selection goes with it.
-    pub(crate) fn move_in_list(&mut self, cx: &Ctx, from: usize, to: usize) {
-        self.panel_edit(cx, true, |shapes, selected| {
-            let to = to.min(shapes.len().saturating_sub(1));
-            shapes.move_to(from, to);
-            *selected = match *selected {
-                Some(s) if s == from => Some(to),
-                Some(s) if from < s && s <= to => Some(s - 1),
-                Some(s) if to <= s && s < from => Some(s + 1),
-                other => other,
-            };
-        });
     }
 }
 

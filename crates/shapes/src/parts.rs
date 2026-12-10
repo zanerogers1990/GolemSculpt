@@ -12,19 +12,21 @@
 //! was in the world, so a part comes back the size it was saved at whatever object it goes into.
 //!
 //! A part goes in at the end of the list, its pieces in their own order: a cutter in it cuts what
-//! it lands on, as a vent panel should.
+//! it lands on, as a vent panel should. Pieces that were in a group when the part was saved (`groups`,
+//! as a scene file keeps them) come back in a group of their own, so a cutter among them cuts only
+//! them: a bolt with a slot in its head.
 
 use std::path::{Path, PathBuf};
 
 use glam::{Quat, Vec3};
-use sculpt_solid::{Build, Piece};
+use sculpt_solid::{Build, Group, Piece};
 use sculpt_toolkit::Saved;
 
 use crate::saved::{piece_from_saved, piece_to_saved};
 
 /// The folder in the library the parts are kept in.
 const FOLDER: &str = "Shape Parts";
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 /// The biggest part file read.
 const MOST_BYTES: u64 = 8 << 20;
 
@@ -33,6 +35,9 @@ const MOST_BYTES: u64 = 8 << 20;
 pub(crate) struct Part {
     pub pieces: Vec<Piece>,
     pub names: Vec<String>,
+    /// The groups its pieces are in, and their names.
+    pub groups: Vec<Group>,
+    pub group_names: Vec<String>,
     /// How long one build unit was in the world when it was saved.
     pub unit: f32,
     /// The sculpts its Sculpt pieces use.
@@ -68,9 +73,9 @@ fn path_of(folder: &Path, name: &str) -> Option<PathBuf> {
     Some(folder.join(format!("{}.json", file_name(name)?)))
 }
 
-/// The pieces of `build` (with their `names`) as a part: moved so the middle of the bottom of what
-/// they make is at the origin.
-pub(crate) fn part_of(build: &Build, names: &[String], unit: f32) -> Option<Part> {
+/// The pieces of `build` (with their `names`, and its groups' `group_names`) as a part: moved so the
+/// middle of the bottom of what they make is at the origin. Only the groups a piece is in are kept.
+pub(crate) fn part_of(build: &Build, names: &[String], group_names: &[String], unit: f32) -> Option<Part> {
     if build.bounds().is_empty() {
         return None;
     }
@@ -80,14 +85,23 @@ pub(crate) fn part_of(build: &Build, names: &[String], unit: f32) -> Option<Part
         build
             .pieces
             .iter()
-            .filter(|p| p.shown && (all || p.mode == sculpt_solid::Mode::Add))
+            .enumerate()
+            .filter(|(index, p)| p.shown && (all || build.adds(*index)))
+            .map(|(_, p)| p)
             .map(|p| sculpt_solid::field::piece_bounds(&p.sane()))
             .fold(sculpt_geom::Aabb::EMPTY, sculpt_geom::Aabb::union)
     };
     let bounds = Some(boxes(false)).filter(|b| !b.is_empty()).unwrap_or_else(|| boxes(true));
     let base = Vec3::new(bounds.center().x, bounds.min.y, bounds.center().z);
     let pieces = build.pieces.iter().map(|p| moved(p, Quat::IDENTITY, -base, 1.0)).collect();
-    Some(Part { pieces, names: names.to_vec(), unit, sculpts: build.sculpts.clone() })
+    let (mut groups, mut kept_names) = (Vec::new(), Vec::new());
+    for (at, group) in build.groups.iter().enumerate() {
+        if build.pieces.iter().any(|p| p.group == group.id) {
+            groups.push(moved_group(group, Quat::IDENTITY, -base, 1.0));
+            kept_names.push(group_names.get(at).cloned().unwrap_or_default());
+        }
+    }
+    Some(Part { pieces, names: names.to_vec(), groups, group_names: kept_names, unit, sculpts: build.sculpts.clone() })
 }
 
 /// Writes `part` as `name`; the file's path.
@@ -100,6 +114,7 @@ pub(crate) fn save(folder: &Path, name: &str, part: &Part, fixed_edges: bool) ->
         ("fixed_edges", fixed_edges.into()),
         ("pieces", Saved::List(pieces)),
         ("sculpts", crate::saved::sculpts_to_saved(&part.pieces, &part.sculpts)),
+        ("groups", crate::saved::groups_to_saved(&part.groups, &part.group_names)),
     ]);
     let text = serde_json::to_string_pretty(&to_json(&saved)).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(folder).map_err(|e| format!("Could not make the parts folder: {e}"))?;
@@ -129,7 +144,8 @@ pub(crate) fn load(folder: &Path, name: &str) -> Result<Part, String> {
         return Err(format!("The part \"{name}\" has no shapes in it."));
     }
     let sculpts = crate::saved::sculpts_from_saved(saved.get("sculpts"), &mut pieces);
-    Ok(Part { pieces, names, unit, sculpts })
+    let (groups, group_names) = crate::saved::groups_from_saved(saved.get("groups"));
+    Ok(Part { pieces, names, groups, group_names, unit, sculpts })
 }
 
 /// Takes the part called `name` away.
@@ -156,10 +172,23 @@ pub(crate) fn moved(piece: &Piece, turn: Quat, shift: Vec3, scale: f32) -> Piece
     p
 }
 
-/// Whether any piece of the part repeats: a repeat goes along or round the build's own axes, so such
-/// a part goes in upright, unturned.
+/// A group of a part as [`moved`] moves its pieces: its lengths and its own copies go with it.
+pub(crate) fn moved_group(group: &Group, turn: Quat, shift: Vec3, scale: f32) -> Group {
+    let mut g = *group;
+    g.depth *= scale;
+    g.width *= scale;
+    g.repeat.spacing *= scale;
+    g.repeat.centre = turn * (g.repeat.centre * scale) + shift;
+    if g.fixed {
+        g.blend *= scale;
+    }
+    g
+}
+
+/// Whether any piece or group of the part repeats: a repeat goes along or round the build's own
+/// axes, so such a part goes in upright, unturned.
 pub(crate) fn repeats(part: &Part) -> bool {
-    part.pieces.iter().any(|p| p.repeat.is_on())
+    part.pieces.iter().any(|p| p.repeat.is_on()) || part.groups.iter().any(|g| g.repeat.is_on())
 }
 
 fn to_json(saved: &Saved) -> serde_json::Value {
@@ -205,7 +234,13 @@ mod tests {
         let mut bolt = Piece::new(Kind::Prism).at(Vec3::new(2.0, 3.7, 0.0)).sized(Vec3::splat(0.2)).with_fixed(true);
         bolt.repeat.count = 3;
         build.pieces.push(bolt);
-        let part = part_of(&build, &["Plate".into(), "Bolt".into()], 0.1).unwrap();
+        // The bolt and a slot across it are a group, which a part keeps.
+        let slot = Piece::new(Kind::Box).at(Vec3::new(2.0, 3.8, 0.0)).sized(Vec3::new(0.3, 0.1, 0.03)).mode(sculpt_solid::Mode::Cut);
+        let bolt = build.pieces.pop().unwrap();
+        build = build.with_group(Group { fixed: true, blend: 0.02, ..Group::new(1) }, [bolt, slot]);
+        build.groups.push(Group::new(9));
+        let part = part_of(&build, &["Plate".into(), "Bolt".into(), "Slot".into()], &["Slotted Bolt".into(), "Nobody's".into()], 0.1).unwrap();
+        assert_eq!((part.groups.len(), part.group_names.clone()), (1, vec!["Slotted Bolt".to_owned()]));
         assert!((part.pieces[0].position - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-5, "{:?}", part.pieces[0].position);
         save(&folder, "Bolt: Plate?", &part, true).unwrap();
         assert_eq!(list(&folder), ["Bolt Plate"]);
@@ -214,6 +249,8 @@ mod tests {
         for (a, b) in back.pieces.iter().zip(&part.pieces) {
             assert_eq!(*a, b.sane());
         }
+        assert_eq!((back.groups.clone(), back.group_names.clone()), (part.groups.clone(), part.group_names.clone()));
+        assert_eq!(back.pieces.iter().map(|p| p.group).collect::<Vec<_>>(), [0, 1, 1]);
         assert!(repeats(&back));
         delete(&folder, "Bolt Plate").unwrap();
         assert!(list(&folder).is_empty());
@@ -228,6 +265,10 @@ mod tests {
         let q = moved(&p, Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::Z, 2.0);
         assert!((q.position - Vec3::new(0.0, 2.0, 1.0)).length() < 1e-5);
         assert!((q.blend - 0.2).abs() < 1e-6 && (q.half - p.half * 2.0).length() < 1e-6);
+        let mut g = Group { fixed: true, blend: 0.1, depth: 0.05, ..Group::new(1) };
+        g.repeat.centre = Vec3::X;
+        let h = moved_group(&g, Quat::from_rotation_z(std::f32::consts::FRAC_PI_2), Vec3::Z, 2.0);
+        assert!((h.blend - 0.2).abs() < 1e-6 && (h.depth - 0.1).abs() < 1e-6 && (h.repeat.centre - Vec3::new(0.0, 2.0, 1.0)).length() < 1e-5);
         assert!(file_name(" ../ ").is_none(), "no way out of the folder");
     }
 }

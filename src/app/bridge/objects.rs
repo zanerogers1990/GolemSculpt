@@ -5,7 +5,7 @@
 use glam::Vec3;
 use serde_json::{Value, json};
 
-use super::{num, text, turn_from_degrees, turn_to_degrees};
+use super::{num, turn_from_degrees, turn_to_degrees};
 use crate::app::{Action, Running};
 
 /// The three numbers of `name`, as a world position or a turn in degrees.
@@ -89,7 +89,7 @@ impl Running {
 
     fn rename_call(&mut self, args: &Value) -> Result<String, String> {
         let id = self.object(args)?;
-        let new = text(args, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or("rename_object needs name.")?;
+        let new = super::name_setting(args).ok_or("rename_object needs name.")?;
         let current = self.doc.scene.get(id).map(|o| o.name.clone()).unwrap_or_default();
         if current == new {
             return Ok(format!("\"{current}\" already has that name."));

@@ -68,7 +68,7 @@ pub(super) struct StillRun {
 }
 
 /// Intel's denoiser's result: the picture's light, denoised, and what it ran on.
-type Denoised = Result<(Vec<f32>, &'static str), String>;
+pub(super) type Denoised = Result<(Vec<f32>, &'static str), String>;
 
 impl StillRun {
     /// Whether the picture, now it has all its samples, goes to Intel's denoiser.
@@ -136,6 +136,7 @@ impl Running {
         }
         let still = &mut self.doc.still;
         let size = still.size();
+        let window = still.window;
         let settings = still.settings;
         let path = path.unwrap_or_else(|| {
             capture::unused(pictures_folder().join(crate::io::export_file_name("Render", "png")))
@@ -147,9 +148,10 @@ impl Running {
                 return;
             }
         }
-        // The window's camera where it stands; the picture has the
-        // window's shape, so the same lens frames the same view.
-        let (shot, fov_y) = (self.artist_shot(), self.doc.camera.fov_y);
+        // The window's camera where it stands. A picture of the window's
+        // shape is framed by the same lens; one of another shape shows the
+        // middle of the view (the card's frame on the viewport).
+        let (shot, fov_y) = (self.artist_shot(), crate::still::framed_fov(self.doc.camera.fov_y, window, size));
         let still = &mut self.doc.still;
         still.progress = Some(Progress { samples: 0, total: settings.samples, saving: false, denoising: false });
         still.status.clear();
@@ -159,8 +161,9 @@ impl Running {
             fov_y,
             samples: settings.samples.max(1),
             transparent: settings.transparent,
-            traced: settings.ray_traced && self.gpu.rays,
-            path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
+            // A matcap is drawn as it shows, never traced (render/mod.rs).
+            traced: settings.ray_traced && self.gpu.rays && !self.doc.opts.matcap_on,
+            path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays && !self.doc.opts.matcap_on,
             denoise: settings.denoise,
             intel: settings.intel,
             stop_clean: settings.stop_clean,
@@ -373,11 +376,133 @@ impl Running {
     }
 }
 
+/// Frames the meshes must have held still before Rendered View traces them:
+/// what the rays meet is built again whenever a mesh changes, which a stroke
+/// or a drag does every frame.
+const LIVE_HELD: u32 = 2;
+/// The most samples Rendered View refines to in one frame, and how long a
+/// frame may spend on them: the view cleans up several times sooner than one
+/// a frame would, and orbiting stays smooth.
+const LIVE_SAMPLES_A_FRAME: u32 = 8;
+const LIVE_BUDGET: Duration = Duration::from_millis(12);
+/// How long an agent's wait for Rendered View to finish lasts, at most.
+const LIVE_WAIT: Duration = Duration::from_secs(90);
+
+impl Running {
+    /// Rendered View (`crate::still::Live`), at the start of a frame: whether
+    /// this frame's viewport is path traced. With the switch on the view is
+    /// lit, never under the matcap, traced or not, so it does not change its
+    /// whole look each time a stroke starts and ends.
+    pub(super) fn live_frame(&mut self, globals: &mut crate::render::Globals) -> bool {
+        let uploads = self.renderer.uploads();
+        let busy = self.still.is_some() || self.recording_under_way() || self.doc.sculptor.is_active();
+        let live = &mut self.doc.still.live;
+        if uploads == live.uploads {
+            live.held = live.held.saturating_add(1);
+        } else {
+            (live.uploads, live.held) = (uploads, 0);
+        }
+        if !(live.on && self.gpu.rays) {
+            live.clock = None;
+            return false;
+        }
+        globals.shading[0] = 0.0;
+        if busy || live.held < LIVE_HELD {
+            live.clock = None;
+            return false;
+        }
+        // A moving glow stands still meanwhile, as in a render.
+        let clock = *live.clock.get_or_insert(self.start.elapsed().as_secs_f64());
+        self.held_time = Some(clock);
+        true
+    }
+
+    /// Before the viewport is drawn: the renderer set to trace it, refined
+    /// to the Render Picture card's samples.
+    pub(super) fn live_before_draw(&mut self, live: bool) {
+        if !live {
+            return;
+        }
+        let settings = self.doc.still.settings;
+        let r = &mut self.renderer;
+        (r.ray_traced, r.path_traced, r.denoise, r.steady) = (true, true, settings.denoise, false);
+        r.refine_to = settings.samples.max(1);
+    }
+
+    /// After it is drawn: the renderer as other pictures expect it, how far
+    /// the view has got, and an agent waiting for it answered.
+    pub(super) fn live_after_draw(&mut self, live: bool) {
+        let total = self.doc.still.settings.samples.max(1);
+        if live {
+            let r = &mut self.renderer;
+            (r.ray_traced, r.path_traced, r.denoise) = (false, false, false);
+            self.held_time = None;
+            // Really traced: a scene with nothing to trace is drawn the ordinary way.
+            let traced = self.renderer.path_drew();
+            self.doc.still.live.progress = traced.then(|| (self.renderer.samples_shown().min(total), total));
+        } else {
+            let was = self.doc.still.live.progress.take().is_some();
+            // Switched off: what the rays met is let go.
+            if was && !self.doc.still.live.on && self.still.is_none() {
+                self.renderer.release_rays();
+            }
+        }
+        let state = &mut self.doc.still.live;
+        let finished = state.progress.is_some_and(|(shown, total)| shown >= total);
+        let waited = state.asked.is_some_and(|since| since.elapsed() >= LIVE_WAIT);
+        if state.answer.is_some() && (finished || waited || !state.on) {
+            let said = state.said();
+            (state.answer.take().unwrap())(Ok(said));
+            state.asked = None;
+        }
+        if state.answer.is_some() {
+            self.redraw = true;
+        }
+    }
+
+    /// More samples of a Rendered View this frame, after the first: each its
+    /// own batch of work, as a render's are (`draw_capture`), while the
+    /// frame's time lasts.
+    pub(super) fn live_more_samples(
+        &mut self,
+        live: bool,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        globals: &crate::render::Globals,
+        look: &crate::look::LookUniform,
+        items: &[crate::render::DrawItem],
+    ) {
+        if !live {
+            return;
+        }
+        let started = Instant::now();
+        let mut previous: Option<wgpu::SubmissionIndex> = None;
+        self.renderer.accumulate_only = true;
+        for _ in 1..LIVE_SAMPLES_A_FRAME {
+            // Only a picture that is already refining: its first sample is
+            // the frame's own, drawn last, which shows what changed at once.
+            if !self.renderer.refining() || self.renderer.samples_shown() + 1 >= self.renderer.refine_to {
+                break;
+            }
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            self.renderer.draw(&self.gpu, &mut encoder, target, size, globals, look, &self.doc.opts, items);
+            let sent = self.gpu.queue.submit([encoder.finish()]);
+            if let Some(before) = previous.replace(sent) {
+                let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(before), timeout: None });
+            }
+            if started.elapsed() >= LIVE_BUDGET {
+                break;
+            }
+        }
+        self.renderer.accumulate_only = false;
+    }
+}
+
 /// Intel's denoiser on a path-traced picture of `size`, from the sums of
 /// its `samples` samples (path.wgsl's `pt_sums`, twelve floats a pixel):
 /// its average light, guided by the average colour and normal of what the
 /// camera's ray first met.
-fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
+pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
     let pixels = sums.len() / 12;
     let (mut light, mut albedo, mut normal) =
         (Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3));

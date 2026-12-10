@@ -59,6 +59,7 @@ mod mesh_jobs;
 mod mirror;
 mod objects;
 mod output;
+mod shots;
 mod view;
 mod hosted;
 
@@ -191,8 +192,24 @@ impl Bridge {
                 // Answered by the next frame, once it has been drawn.
                 "screenshot" => app.request_capture(request),
                 // Render Picture answers when the picture is written (bridge/look.rs).
-                "command" if key(text(&request.args, "name").unwrap_or_default()) == "renderpicture" => {
+                "command" if key(command_named(&request.args).unwrap_or_default()) == "renderpicture" => {
                     app.render_request(request)
+                }
+                // Rendered View answers once the view has refined (bridge/look.rs).
+                "command" if key(command_named(&request.args).unwrap_or_default()) == "renderedview" => {
+                    app.rendered_view_request(request)
+                }
+                // A 360 loop answers when it is written (bridge/look.rs).
+                "command" if key(command_named(&request.args).unwrap_or_default()) == "recordturntable" => {
+                    app.record_turntable_request(request)
+                }
+                // Render All Shots answers when the last picture is written (bridge/shots.rs).
+                "command" if key(command_named(&request.args).unwrap_or_default()) == "rendershots" => {
+                    app.render_shots_request(request)
+                }
+                // A camera move answers when it is written (bridge/shots.rs).
+                "command" if key(command_named(&request.args).unwrap_or_default()) == "recordcameramove" => {
+                    app.record_camera_move_request(request)
                 }
                 "quit" => {
                     let outcome = app.quit_for_claude(&request.args);
@@ -246,6 +263,20 @@ impl Capture {
 /// "snake_hook" and "snakehook" all match.
 fn key(name: &str) -> String {
     name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// The command a `command` request names: under "command" when one of its
+/// settings is itself called "name" (`agent::prepare` puts it there), and
+/// under "name" otherwise.
+fn command_named(args: &Value) -> Option<&str> {
+    text(args, "command").or_else(|| text(args, "name"))
+}
+
+/// A command's own setting called "name" (a new name for something). It is
+/// there only when the command itself came under "command"; otherwise
+/// "name" holds the command, and the setting was not given.
+fn name_setting(args: &Value) -> Option<&str> {
+    args.get("command").and_then(|_| text(args, "name")).map(str::trim).filter(|name| !name.is_empty())
 }
 
 fn num(args: &Value, name: &str) -> Option<f32> {
@@ -688,7 +719,10 @@ impl Running {
                 "matcap": doc.opts.matcap_on,
                 "flat_shading": doc.opts.flat_shading,
                 "cavity": doc.opts.cavity,
+                "wireframe": doc.opts.wireframe,
+                "show_backfaces": doc.opts.show_backfaces,
                 "panels": !doc.opts.clean_view,
+                "rendered_view": doc.still.live.on,
                 "remesh_resolution": doc.opts.remesh_resolution,
                 "remesh_smooth": doc.opts.remesh_smooth,
                 "new_shape_triangles": doc.opts.new_shape_tris,
@@ -1013,7 +1047,7 @@ impl Running {
     }
 
     fn command(&mut self, args: &Value) -> Result<String, String> {
-        let name = text(args, "name").ok_or("command needs a name.")?;
+        let name = command_named(args).ok_or("command needs a name.")?;
         let mask = |op| Action::Mask(op);
         let action = match key(name).as_str() {
             "undo" if !self.doc.history.can_undo() => return Err("There is nothing to undo.".into()),
@@ -1073,6 +1107,7 @@ impl Running {
                 let own = own.or_else(|| self.building_command(other, args));
                 let own = own.or_else(|| self.view_command(other, args));
                 let own = own.or_else(|| self.look_command(other, args));
+                let own = own.or_else(|| self.shots_command(other, args));
                 let own = own.or_else(|| self.library_command(other, args));
                 let own = own.or_else(|| self.outputs_command(other, args));
                 // The hosted tools' own, named `tool.command` (app/bridge/hosted.rs).
@@ -1230,6 +1265,8 @@ impl Running {
         set("matcap", &mut opts.matcap_on);
         set("flat_shading", &mut opts.flat_shading);
         set("cavity", &mut opts.cavity);
+        set("wireframe", &mut opts.wireframe);
+        set("show_backfaces", &mut opts.show_backfaces);
         set("symmetry_guides", &mut opts.symmetry_guides);
         if let Some(panels) = flag(args, "panels") {
             opts.clean_view = !panels;

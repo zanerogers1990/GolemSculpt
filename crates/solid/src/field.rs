@@ -10,12 +10,12 @@
 //! out how much faster the whole build can be, which is what lets meshing skip the space the
 //! surface cannot reach and ray marching step without passing through it.
 
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
+use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, SQRT_2, TAU};
 
 use glam::{Mat3, Vec2, Vec3};
 use sculpt_geom::Aabb;
 
-use crate::model::{Build, Join, Kind, Mode, Outline, Piece};
+use crate::model::{Build, Group, Item, Join, Kind, Mode, Outline, Piece};
 
 /// Stands in for "nothing here". Safe to negate.
 pub const FAR: f32 = 1e6;
@@ -451,20 +451,45 @@ pub fn cut(a: f32, b: f32, k: f32, join: Join) -> f32 {
     overlap(a, -b, k, join)
 }
 
-/// One piece as the field works with it: put in range, with its lengths worked out.
-#[derive(Clone, Debug)]
-struct Part {
-    piece: Piece,
-    shape: Shape,
-    /// Which piece of the build it is, or is the mirror twin of.
-    source: usize,
+/// How something acts on everything before it in the build: a piece, or a whole group once its own
+/// pieces have acted on each other.
+#[derive(Clone, Copy, Debug)]
+struct Joint {
+    mode: Mode,
+    join: Join,
+    /// The join's width, as a length.
     blend: f32,
-    bounds: Aabb,
     /// How far a raise, an inset or a groove reaches into the surface.
     depth: f32,
     /// Half a groove's width.
     half_width: f32,
 }
+
+/// One piece as the field works with it: put in range, with its lengths worked out.
+#[derive(Clone, Debug)]
+struct Part {
+    shape: Shape,
+    /// Which piece of the build it is, or is a copy or the mirror twin of.
+    source: usize,
+    joint: Joint,
+    bounds: Aabb,
+}
+
+impl Part {
+    fn new(piece: &Piece, source: usize) -> Part {
+        let joint = Joint { mode: piece.mode, join: piece.join, blend: piece.blend_length(), depth: piece.depth, half_width: piece.width * 0.5 };
+        Part { shape: Shape::new(piece), source, joint, bounds: piece_bounds(piece) }
+    }
+}
+
+/// An entry of a list of what the field does that is not a part: where a group begins, or with
+/// [`END`] where it ends and joins what came before it. The rest of the entry is which group.
+const GROUP: u32 = 1 << 31;
+const END: u32 = 1 << 30;
+/// On a group's beginning: its pieces start from everything rather than from nothing, a piece that
+/// decided alone having been the first kept (see [`Joint::fresh_start`]).
+const FULL: u32 = 1 << 29;
+const INDEX: u32 = FULL - 1;
 
 /// Whether a join of width `k` leaves `a` exactly as it is wherever `a <= a_high` and its other
 /// input `b >= b_low`. A soft join (or none) does once `b` is `k` above `a`; a chamfer's bevel
@@ -483,8 +508,46 @@ enum Effect {
     Some,
 }
 
-impl Part {
-    /// The piece acting on `d`, the distance of everything before it, given its own distance `s`.
+impl Joint {
+    fn of_group(group: &Group, thickness: f32) -> Joint {
+        Joint { mode: group.mode, join: group.join, blend: group.blend_length(thickness), depth: group.depth, half_width: group.width * 0.5 }
+    }
+
+    /// The box that holds everything once this has acted, given the box `bounds` of everything
+    /// before it and its `own`. Only what adds or raises can reach further out. A soft join bulges
+    /// past both shapes by a quarter of its width at most, a chamfer by half; a raise reaches its
+    /// depth past what came before it, and no further than its own box.
+    fn grown(&self, bounds: Aabb, own: Aabb) -> Aabb {
+        let bulge = if self.join == Join::Chamfer { 0.55 } else { 0.3 } * self.blend;
+        match self.mode {
+            Mode::Add => Aabb::union(bounds, own.expanded(bulge)),
+            Mode::Raise if !bounds.is_empty() => {
+                let (own, reach) = (own.expanded(bulge), bounds.expanded(self.depth + bulge));
+                let both = Aabb::new(own.min.max(reach.min), own.max.min(reach.max));
+                if both.is_empty() { bounds } else { Aabb::union(bounds, both) }
+            }
+            _ => bounds,
+        }
+    }
+
+    /// How fast the result can change, against distance, when everything before changes at most
+    /// `before` times as fast and its own value `own` times.
+    ///
+    /// A chamfer's bevel `(a + b - k) / sqrt 2` changes as fast as both its inputs together over
+    /// root two; a chamfered raise, inset or groove, whose own value leans on what came before
+    /// too, root two times the faster. Every other join keeps the faster of its two inputs.
+    fn rate(&self, before: f32, own: f32) -> f32 {
+        let most = before.max(own);
+        if !(self.blend > 0.0 && self.join == Join::Chamfer) {
+            most
+        } else if self.mode.has_depth() {
+            most * SQRT_2
+        } else {
+            most.max((before + own) * FRAC_1_SQRT_2)
+        }
+    }
+
+    /// Acting on `d`, the distance of everything before, given its own distance `s`.
     ///
     /// The three that press into the surface work on what came before as well as the piece:
     ///   - a raise adds the part of the piece that is within `depth` of the surface, `max(s, d -
@@ -498,8 +561,8 @@ impl Part {
     /// its rate.
     #[inline]
     fn act(&self, d: f32, s: f32) -> f32 {
-        let (k, join) = (self.blend, self.piece.join);
-        match self.piece.mode {
+        let (k, join) = (self.blend, self.join);
+        match self.mode {
             Mode::Add if d >= FAR => s,
             Mode::Add => union(d, s, k, join),
             // Nothing to cut from, overlap with or press into yet.
@@ -531,9 +594,9 @@ impl Part {
     /// nothing wherever adding or cutting that would not; they never decide alone, their value
     /// leaning on `d`.
     fn effect(&self, d: (f32, f32), s: (f32, f32)) -> Effect {
-        let (k, join) = (self.blend, self.piece.join);
+        let (k, join) = (self.blend, self.join);
         let alone = |b_low: f32, a_high: f32| leaves_alone(b_low, a_high, k, join);
-        let (none, decides) = match self.piece.mode {
+        let (none, decides) = match self.mode {
             Mode::Add => (alone(s.0, d.1), alone(d.0, s.1)),
             Mode::Cut => (alone(s.0, -d.0), alone(-d.1, s.1)),
             Mode::Overlap => (alone(-s.1, -d.0), alone(-d.1, -s.0)),
@@ -557,13 +620,13 @@ impl Part {
     /// groove rise with `d` both ways it reaches them (through the join, and through `-d - depth`
     /// under the cut).
     fn range(&self, d: (f32, f32), s: (f32, f32)) -> (f32, f32) {
-        match self.piece.mode {
+        match self.mode {
             Mode::Cut | Mode::Inset => (self.act(d.0, s.1), self.act(d.1, s.0)),
             Mode::Groove => {
                 // `act` takes the piece's own distance; a groove reads only its size, so feed it the
                 // ends of that.
                 let (g0, g1) = self.groove_range(s);
-                let (k, join) = (self.blend, self.piece.join);
+                let (k, join) = (self.blend, self.join);
                 let at = |d: f32, g: f32| if d >= FAR { d } else { cut(d, g.max(-d - self.depth), k, join) };
                 (at(d.0, g1), at(d.1, g0))
             }
@@ -574,7 +637,7 @@ impl Part {
     /// The value to start from in place of everything before a piece that decides alone: one the
     /// piece's own join gives back its own distance from.
     fn fresh_start(&self) -> f32 {
-        if self.piece.mode == Mode::Add { FAR } else { -FAR }
+        if self.mode == Mode::Add { FAR } else { -FAR }
     }
 }
 
@@ -594,6 +657,11 @@ pub struct Pick {
 #[derive(Clone, Debug)]
 pub struct Field {
     parts: Vec<Part>,
+    /// How each whole copy of a group joins what came before it.
+    groups: Vec<Joint>,
+    /// Everything the field does, in order: each entry a part, or where a group begins or ends
+    /// ([`GROUP`]).
+    ops: Vec<u32>,
     bounds: Aabb,
     mirror: [bool; 3],
     /// How much faster than the distance to the surface the field can change. 1 unless chamfers
@@ -605,7 +673,8 @@ pub struct Field {
 
 /// The pieces a region of space needs, as [`Field::prune`] leaves them.
 pub(crate) struct Pruned {
-    /// Indices of the parts, in build order.
+    /// The parts kept, in build order, with the beginnings and ends of the groups any of them are
+    /// in.
     pub ops: Vec<u32>,
     /// The value to start from in place of whatever was dropped from the front.
     pub start: f32,
@@ -626,57 +695,74 @@ pub fn piece_bounds(piece: &Piece) -> Aabb {
 
 impl Field {
     pub fn new(build: &Build) -> Field {
-        let mut parts = Vec::new();
-        for (source, piece) in build.pieces.iter().enumerate().filter(|(_, piece)| piece.shown) {
-            // The piece, its repeat's copies, each turned round the radial axis, and the twin of
-            // every one across every combination of the mirror planes, each doing what it does.
-            for piece in build.instances(&piece.sane()) {
-                if parts.len() >= MAX_PARTS {
-                    break;
-                }
-                let shape = Shape::new(&piece);
-                parts.push(Part {
-                    piece,
-                    shape,
-                    source,
-                    blend: piece.blend_length(),
-                    bounds: piece_bounds(&piece),
-                    depth: piece.depth,
-                    half_width: piece.width * 0.5,
-                });
-            }
-        }
-        // Only what adds or raises can reach further out. A soft join bulges past both shapes by a
-        // quarter of its width at most, a chamfer by half; a raise reaches its depth past what came
-        // before it, and no further than its own box.
-        let bulge = |part: &Part| if part.piece.join == Join::Chamfer { 0.55 } else { 0.3 } * part.blend;
-        let mut bounds = Aabb::EMPTY;
-        for part in &parts {
-            match part.piece.mode {
-                Mode::Add => bounds = Aabb::union(bounds, part.bounds.expanded(bulge(part))),
-                Mode::Raise if !bounds.is_empty() => {
-                    let (own, reach) = (part.bounds.expanded(bulge(part)), bounds.expanded(part.depth + bulge(part)));
-                    let both = Aabb::new(own.min.max(reach.min), own.max.min(reach.max));
-                    if !both.is_empty() {
-                        bounds = Aabb::union(bounds, both);
+        let (mut parts, mut groups, mut ops) = (Vec::new(), Vec::new(), Vec::new());
+        // The box of everything so far, and how fast it can change with each piece's own rate taken
+        // as 1 (see `Joint::grown` and `Joint::rate`).
+        let (mut bounds, mut rate) = (Aabb::EMPTY, 1.0f32);
+        for item in build.items() {
+            match item {
+                Item::Piece(source) => {
+                    let piece = &build.pieces[source];
+                    if !piece.shown {
+                        continue;
+                    }
+                    // The piece, its repeat's copies, each turned round the radial axis, and the
+                    // twin of every one across every combination of the mirror planes, each doing
+                    // what it does.
+                    for piece in build.instances(&piece.sane()) {
+                        if parts.len() >= MAX_PARTS {
+                            break;
+                        }
+                        let part = Part::new(&piece, source);
+                        bounds = part.joint.grown(bounds, part.bounds);
+                        rate = part.joint.rate(rate, 1.0);
+                        ops.push(parts.len() as u32);
+                        parts.push(part);
                     }
                 }
-                _ => {}
+                Item::Group(group, members) => {
+                    if !group.shown {
+                        continue;
+                    }
+                    let group = group.sane();
+                    let joint = Joint::of_group(&group, build.group_thickness(group.id));
+                    // Every whole copy of the group: its pieces act on each other from nothing,
+                    // and what they make then acts on everything before as one piece would.
+                    for copy in build.group_instances(&group, members) {
+                        if parts.len() + copy.len() > MAX_PARTS || groups.len() >= INDEX as usize {
+                            break;
+                        }
+                        ops.push(GROUP | groups.len() as u32);
+                        // Until a piece of it adds there is nothing in the group, and that piece
+                        // is then all there is, whatever its own join: only later ones join.
+                        let (mut inside, mut inner_rate, mut begun) = (Aabb::EMPTY, 1.0f32, false);
+                        for (source, piece) in copy {
+                            let part = Part::new(&piece, source);
+                            if begun {
+                                inside = part.joint.grown(inside, part.bounds);
+                                inner_rate = part.joint.rate(inner_rate, 1.0);
+                            } else if part.joint.mode == Mode::Add {
+                                inside = part.bounds;
+                                begun = true;
+                            }
+                            ops.push(parts.len() as u32);
+                            parts.push(part);
+                        }
+                        ops.push(GROUP | END | groups.len() as u32);
+                        groups.push(joint);
+                        if !inside.is_empty() {
+                            bounds = joint.grown(bounds, inside);
+                        }
+                        rate = joint.rate(rate, inner_rate);
+                    }
+                }
             }
         }
-        // Each chamfer turns the rate r of what came before into at most (r + 1) / sqrt 2 along its
-        // bevel; a chamfered raise, inset or groove, whose own value leans on what came before too,
-        // into r sqrt 2. Every other join keeps the larger of its two inputs' rates, and each
-        // piece's is 1.
         // A sculpt's sampled distance changes up to √3 as fast as distance: every join of things
         // that change that fast changes that much faster too.
         let fastest = parts.iter().map(|part| part.shape.rate).fold(1.0f32, f32::max);
-        let lipschitz = fastest
-            * parts.iter().filter(|part| part.blend > 0.0 && part.piece.join == Join::Chamfer).fold(1.0f32, |rate, part| {
-                if part.piece.mode.has_depth() { rate * std::f32::consts::SQRT_2 } else { rate.max((rate + 1.0) * FRAC_1_SQRT_2) }
-            });
         let shell = if build.shell.is_finite() && build.shell > 0.0 { build.shell } else { 0.0 };
-        Field { parts, bounds, mirror: build.mirror, lipschitz, shell }
+        Field { parts, groups, ops, bounds, mirror: build.mirror, lipschitz: fastest * rate, shell }
     }
 
     /// The solid's distance made a shell's: what lies deeper inside than the wall is outside
@@ -707,25 +793,44 @@ impl Field {
         self.lipschitz
     }
 
-    /// The signed distance at `p`: each piece in turn acting on what came before it.
+    /// The signed distance at `p`: each piece in turn acting on what came before it, a group's
+    /// pieces on each other and then the group on what came before it.
     pub fn distance(&self, p: Vec3) -> f32 {
-        self.shelled(self.parts.iter().fold(FAR, |d, part| part.act(d, part.shape.distance(p))))
+        self.evaluate(&self.ops, FAR, p)
     }
 
-    /// Every part, as a list for [`Field::prune`] and [`Field::evaluate`] to start from.
+    /// Everything the field does, as a list for [`Field::prune`] and [`Field::evaluate`] to start
+    /// from.
     pub(crate) fn every_part(&self) -> Vec<u32> {
-        (0..self.parts.len() as u32).collect()
+        self.ops.clone()
+    }
+
+    /// Folds the list `ops`, starting from `start`: `own` gives each part's own distance, from
+    /// where the part is in the list. Within a group the fold starts again, from nothing (or from
+    /// everything, see [`FULL`]), and the group's end joins what its parts made to what was there
+    /// before it began.
+    #[inline(always)]
+    fn fold(&self, ops: &[u32], start: f32, mut own: impl FnMut(usize, &Part) -> f32) -> f32 {
+        let (mut d, mut before) = (start, start);
+        for (at, &op) in ops.iter().enumerate() {
+            if op & GROUP == 0 {
+                let part = &self.parts[op as usize];
+                d = part.joint.act(d, own(at, part));
+            } else if op & END == 0 {
+                before = d;
+                d = if op & FULL == 0 { FAR } else { -FAR };
+            } else {
+                // A group whose parts made nothing does nothing, whatever its mode.
+                d = if d >= FAR { before } else { self.groups[(op & INDEX) as usize].act(before, d) };
+            }
+        }
+        d
     }
 
     /// The field at `p` from only the parts `ops`, starting from `start`.
     #[inline]
     pub(crate) fn evaluate(&self, ops: &[u32], start: f32, p: Vec3) -> f32 {
-        let mut d = start;
-        for &i in ops {
-            let part = &self.parts[i as usize];
-            d = part.act(d, part.shape.distance(p));
-        }
-        self.shelled(d)
+        self.shelled(self.fold(ops, start, |_, part| part.shape.distance(p)))
     }
 
     /// The parts of `ops` (which start from `start`) that the field needs anywhere within `radius`
@@ -737,27 +842,82 @@ impl Field {
     /// `radius` of its value at the centre; the range of everything before it is carried along
     /// from those. Nothing depends on how near zero the field is, so what one region keeps it
     /// keeps for any part of itself, and a crowd of pieces does not make the next region keep more.
+    ///
+    /// A group is pruned twice over. Its parts are, against each other, as a list of their own;
+    /// then the range they leave is the group's own, and the group is kept, dropped whole, or
+    /// decides alone against everything before it, exactly as one part is.
     pub(crate) fn prune(&self, ops: &[u32], start: f32, centre: Vec3, radius: f32) -> Pruned {
-        let own: Vec<f32> = ops.iter().map(|&i| self.parts[i as usize].shape.distance(centre)).collect();
-        let (mut kept, mut start, mut d) = (Vec::new(), start, (start, start));
-        for (at, &value) in own.iter().enumerate() {
-            let part = &self.parts[ops[at] as usize];
-            let reach = radius * part.shape.rate;
-            let s = (value - reach, value + reach);
-            match part.effect(d, s) {
-                Effect::None => continue,
-                Effect::Decides => {
-                    kept.clear();
-                    start = part.fresh_start();
-                    d = (start, start);
+        let mut kept: Vec<u32> = Vec::with_capacity(ops.len().min(32));
+        // Each kept part's own distance at the centre, beside it.
+        let mut values: Vec<f32> = Vec::with_capacity(ops.len().min(32));
+        let (mut start, mut d) = (start, (start, start));
+        // Within a group: where its beginning is in `kept`, and the range of everything before it.
+        let mut outside: Option<(usize, (f32, f32))> = None;
+        for &op in ops {
+            if op & GROUP == 0 {
+                let part = &self.parts[op as usize];
+                let value = part.shape.distance(centre);
+                let reach = radius * part.shape.rate;
+                let s = (value - reach, value + reach);
+                match part.joint.effect(d, s) {
+                    Effect::None => continue,
+                    Effect::Decides => {
+                        let fresh = part.joint.fresh_start();
+                        match outside {
+                            // Its group starts afresh from it; what came before the group stays.
+                            Some((begin, _)) => {
+                                kept.truncate(begin + 1);
+                                values.truncate(begin + 1);
+                                kept[begin] = if fresh < 0.0 { kept[begin] | FULL } else { kept[begin] & !FULL };
+                            }
+                            None => {
+                                kept.clear();
+                                values.clear();
+                                start = fresh;
+                            }
+                        }
+                        d = (fresh, fresh);
+                    }
+                    Effect::Some => {}
                 }
-                Effect::Some => {}
+                kept.push(op);
+                values.push(value);
+                d = part.joint.range(d, s);
+            } else if op & END == 0 {
+                outside = Some((kept.len(), d));
+                kept.push(op);
+                values.push(0.0);
+                let inner = if op & FULL == 0 { FAR } else { -FAR };
+                d = (inner, inner);
+            } else if let Some((begin, before)) = outside.take() {
+                let joint = &self.groups[(op & INDEX) as usize];
+                // Its parts made nothing here (none that adds is left, and it started from
+                // nothing): it does nothing here. A range that starts at nothing is nothing all
+                // through, since the first part that adds makes every value its own.
+                match if d.0 >= FAR { Effect::None } else { joint.effect(before, d) } {
+                    Effect::None => {
+                        kept.truncate(begin);
+                        values.truncate(begin);
+                        d = before;
+                    }
+                    Effect::Decides => {
+                        kept.drain(..begin);
+                        values.drain(..begin);
+                        start = joint.fresh_start();
+                        kept.push(op);
+                        values.push(0.0);
+                        d = joint.range((start, start), d);
+                    }
+                    Effect::Some => {
+                        kept.push(op);
+                        values.push(0.0);
+                        d = joint.range(before, d);
+                    }
+                }
             }
-            kept.push(at);
-            d = part.range(d, s);
         }
-        let centre = self.shelled(kept.iter().fold(start, |d, &at| self.parts[ops[at] as usize].act(d, own[at])));
-        Pruned { ops: kept.iter().map(|&at| ops[at]).collect(), start, centre }
+        let centre = self.shelled(self.fold(&kept, start, |at, _| values[at]));
+        Pruned { ops: kept, start, centre }
     }
 
     /// Which way is out at `p`, from the field's slope over a step of `h`.
@@ -1344,6 +1504,215 @@ mod tests {
             }
         }
         assert!(dropped > 300 * all.len() / 2, "pruning hardly drops anything: {dropped}");
+    }
+
+    fn crisp_group(mode: Mode) -> Group {
+        Group { mode, blend: 0.0, ..Group::new(1) }
+    }
+
+    #[test]
+    fn a_cutter_in_a_group_cuts_only_its_group() {
+        let plate = piece(Kind::Box, Vec3::new(1.0, 0.2, 1.0)).blend(0.0);
+        let bolt = piece(Kind::Cylinder, Vec3::new(0.3, 0.3, 0.3)).at(Vec3::new(0.0, 0.3, 0.0)).blend(0.0);
+        // A slot across the bolt's head that reaches down into the plate too.
+        let slot = piece(Kind::Box, Vec3::new(0.5, 0.25, 0.05)).at(Vec3::new(0.0, 0.4, 0.0)).blend(0.0).mode(Mode::Cut);
+        let loose = Field::new(&Build::new().with(plate).with(bolt).with(slot));
+        let grouped = Field::new(&Build::new().with(plate).with_group(crisp_group(Mode::Add), [bolt, slot]));
+        let in_the_plate = Vec3::new(0.45, 0.17, 0.0);
+        let in_the_bolt = Vec3::new(0.0, 0.5, 0.0);
+        assert!(loose.distance(in_the_plate) > 0.0, "loose, the slot cuts the plate under it");
+        assert!(grouped.distance(in_the_plate) < 0.0, "in a group it leaves the plate alone");
+        assert!(loose.distance(in_the_bolt) > 0.0 && grouped.distance(in_the_bolt) > 0.0, "the bolt is slotted either way");
+        // It is the plate, joined with the bolt less its slot.
+        let mut next = numbers(21);
+        for _ in 0..2000 {
+            let p = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+            let (a, b, c) = (piece_distance(&plate, p), piece_distance(&bolt, p), piece_distance(&slot, p));
+            assert!((grouped.distance(p) - a.min(b.max(-c))).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_group_that_cuts_takes_out_what_its_pieces_make() {
+        let block = piece(Kind::Box, Vec3::splat(1.0)).blend(0.0);
+        // A pocket with an island left standing in the middle of it.
+        let pocket = piece(Kind::Box, Vec3::new(0.6, 0.3, 0.6)).at(Vec3::new(0.0, 0.8, 0.0)).blend(0.0);
+        let island = piece(Kind::Cylinder, Vec3::new(0.2, 0.4, 0.2)).at(Vec3::new(0.0, 0.8, 0.0)).blend(0.0).mode(Mode::Cut);
+        let field = Field::new(&Build::new().with(block).with_group(crisp_group(Mode::Cut), [pocket, island]));
+        assert!(field.distance(Vec3::new(0.4, 0.8, 0.0)) > 0.0, "the pocket is cut out");
+        assert!(field.distance(Vec3::new(0.0, 0.8, 0.0)) < 0.0, "the island stands in it");
+        assert!(field.distance(Vec3::new(0.9, 0.8, 0.0)) < 0.0, "the block round it is whole");
+        // Loose, in that order, the island would be cut out of the block as well.
+        let loose = Field::new(&Build::new().with(block).with(pocket.mode(Mode::Cut)).with(island));
+        assert!(loose.distance(Vec3::new(0.0, 0.8, 0.0)) > 0.0);
+    }
+
+    /// Every piece put in a group of its own, the group joining the rest as the piece did: the
+    /// same field, whatever the modes and joins.
+    #[test]
+    fn a_group_of_one_piece_is_that_piece() {
+        let loose = crate::timing::crowd(40);
+        let mut grouped = loose.clone();
+        for (n, piece) in grouped.pieces.iter_mut().enumerate() {
+            let id = n as u32 + 1;
+            grouped.groups.push(Group { id, mode: piece.mode, blend: piece.blend, join: piece.join, depth: piece.depth, width: piece.width, fixed: piece.fixed, ..Group::new(id) });
+            piece.group = id;
+            piece.mode = Mode::Add;
+        }
+        let (loose, grouped) = (Field::new(&loose), Field::new(&grouped));
+        assert_eq!(loose.lipschitz(), grouped.lipschitz());
+        let (a, b) = (loose.bounds(), grouped.bounds());
+        assert!(a.min.distance(b.min) < 1e-5 && a.max.distance(b.max) < 1e-5);
+        let mut next = numbers(5);
+        for _ in 0..5000 {
+            let p = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+            let (a, b) = (loose.distance(p), grouped.distance(p));
+            assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn a_group_with_nothing_in_it_does_nothing() {
+        let ball = piece(Kind::Ball, Vec3::splat(0.5));
+        let cutter = piece(Kind::Box, Vec3::splat(0.4)).mode(Mode::Cut);
+        let alone = Field::new(&Build::new().with(ball));
+        // Only a cutter in it, which has nothing of the group's to cut; hidden; its one piece hidden.
+        let only_a_cutter = Build::new().with(ball).with_group(crisp_group(Mode::Cut), [cutter]);
+        let hidden = Build::new().with(ball).with_group(Group { shown: false, ..crisp_group(Mode::Cut) }, [cutter.mode(Mode::Add)]);
+        let mut unseen = cutter.mode(Mode::Add);
+        unseen.shown = false;
+        let piece_hidden = Build::new().with(ball).with_group(crisp_group(Mode::Overlap), [unseen]);
+        for build in [only_a_cutter, hidden, piece_hidden] {
+            let field = Field::new(&build);
+            assert!(build.has_solid());
+            for p in [Vec3::ZERO, Vec3::new(0.3, 0.2, 0.1), Vec3::new(0.9, 0.0, 0.0)] {
+                assert_eq!(field.distance(p), alone.distance(p));
+            }
+        }
+        // And a build of nothing but a group that cuts has nothing to show.
+        assert!(!Build::new().with_group(crisp_group(Mode::Cut), [ball]).has_solid());
+        assert!(Build::new().with_group(crisp_group(Mode::Add), [ball]).has_solid());
+        assert!(!Build::new().with_group(crisp_group(Mode::Add), [ball.mode(Mode::Cut)]).has_solid());
+    }
+
+    #[test]
+    fn a_groups_repeat_and_the_mirror_copy_it_whole() {
+        let plate = piece(Kind::Box, Vec3::new(2.0, 0.2, 0.6)).blend(0.0);
+        let bolt = piece(Kind::Cylinder, Vec3::new(0.2, 0.2, 0.2)).at(Vec3::new(-1.0, 0.3, 0.0)).blend(0.0);
+        let slot = piece(Kind::Box, Vec3::new(0.3, 0.15, 0.04)).at(Vec3::new(-1.0, 0.4, 0.0)).blend(0.0).mode(Mode::Cut);
+        let mut group = crisp_group(Mode::Add);
+        group.repeat = crate::model::Repeat { count: 3, spacing: 0.5, axis: 0, ..Default::default() };
+        let mut build = Build::new().with(plate).with_group(group, [bolt, slot]);
+        build.mirror = [true, false, false];
+        let field = Field::new(&build);
+        // Three bolts on the left and their twins on the right, each slotted, the plate whole.
+        for x in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+            assert!(field.distance(Vec3::new(x, 0.45, 0.0)) > 0.0, "the slot of the bolt at {x}");
+            assert!(field.distance(Vec3::new(x + 0.15, 0.35, 0.1)) < 0.0, "the bolt at {x}");
+            assert!(field.distance(Vec3::new(x + 0.25, 0.15, 0.0)) < 0.0, "the plate by the bolt at {x}");
+        }
+        assert!(field.distance(Vec3::new(1.5, 0.35, 0.1)) > 0.0, "no fourth bolt");
+        // Each piece has a copy for every copy of its group.
+        assert_eq!(build.instances(&build.pieces[1]).len(), 6);
+        assert_eq!(build.instances(&build.pieces[0]).len(), 2);
+        let mut next = numbers(8);
+        for _ in 0..500 {
+            let p = Vec3::new(next() * 2.4 - 1.2, next(), next() - 0.5);
+            assert_eq!(field.distance(p), field.distance(Vec3::new(-p.x, p.y, p.z)));
+        }
+    }
+
+    /// A group's blend rounds the join between what the group makes and the rest, and leaves the
+    /// group's own crisp cuts crisp.
+    #[test]
+    fn a_groups_blend_joins_it_softly_to_the_rest() {
+        let floor = piece(Kind::Box, Vec3::new(1.0, 0.2, 1.0)).blend(0.0);
+        let post = piece(Kind::Box, Vec3::new(0.2, 0.5, 0.2)).at(Vec3::new(0.0, 0.5, 0.0)).blend(0.0);
+        let notch = piece(Kind::Box, Vec3::new(0.3, 0.1, 0.1)).at(Vec3::new(0.0, 0.95, 0.0)).blend(0.0).mode(Mode::Cut);
+        let group = Group { blend: 0.5, ..crisp_group(Mode::Add) };
+        let build = Build::new().with(floor).with_group(group, [post, notch]);
+        assert!((build.group_thickness(1) - 0.4).abs() < 1e-6, "the post's thickness, not the cutter's");
+        let field = Field::new(&build);
+        let crisp = Field::new(&Build::new().with(floor).with_group(crisp_group(Mode::Add), [post, notch]));
+        let corner = Vec3::new(0.23, 0.23, 0.0);
+        assert!(crisp.distance(corner) > 0.0 && field.distance(corner) < 0.0, "the foot of the post is filled in");
+        let in_the_notch = Vec3::new(0.0, 0.9, 0.0);
+        assert_eq!(field.distance(in_the_notch), crisp.distance(in_the_notch));
+    }
+
+    #[test]
+    fn pruning_changes_nothing_in_a_build_with_groups() {
+        for (count, mirror) in [(60, false), (25, true)] {
+            let mut build = crate::timing::crowd_in_groups(count);
+            build.mirror[0] = mirror;
+            let field = Field::new(&build);
+            let all = field.every_part();
+            assert!(all.len() > field.parts.len(), "the list marks where groups begin and end");
+            let mut next = numbers(11);
+            let mut dropped = 0;
+            for _ in 0..300 {
+                let centre = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+                let radius = 0.02 + next() * 0.2;
+                let pruned = field.prune(&all, FAR, centre, radius);
+                dropped += all.len() - pruned.ops.len();
+                // Every group that is kept is kept with both its ends, in order.
+                let mut open = None;
+                for &op in &pruned.ops {
+                    match (op & GROUP != 0, op & END != 0, open) {
+                        (true, false, None) => open = Some(op & INDEX),
+                        (true, true, Some(index)) if index == op & INDEX => open = None,
+                        (false, _, _) => {}
+                        _ => panic!("a group's ends do not match: {:?}", pruned.ops),
+                    }
+                }
+                assert!(open.is_none());
+                let same = |a: f32, b: f32| (a - b).abs() <= 1e-5 * a.abs().max(1.0);
+                assert!(same(pruned.centre, field.distance(centre)));
+                // And pruning what was pruned, as the lattice does on its way down, changes nothing.
+                let again = field.prune(&pruned.ops, pruned.start, centre, radius * 0.5);
+                for _ in 0..40 {
+                    let step = (Vec3::new(next(), next(), next()) * 2.0 - 1.0).clamp_length_max(1.0) * radius;
+                    let p = centre + step;
+                    let (full, part) = (field.distance(p), field.evaluate(&pruned.ops, pruned.start, p));
+                    assert!(same(full, part), "{full} vs {part}");
+                    let q = centre + step * 0.5;
+                    let (full, part) = (field.distance(q), field.evaluate(&again.ops, again.start, q));
+                    assert!(same(full, part), "{full} vs {part} pruned twice");
+                }
+            }
+            assert!(dropped > 300 * all.len() / 2, "pruning hardly drops anything: {dropped}");
+        }
+    }
+
+    #[test]
+    fn a_build_with_groups_changes_no_faster_than_its_own_rate() {
+        let field = Field::new(&crate::timing::crowd_in_groups(60));
+        assert!(field.lipschitz() > 1.0 && field.lipschitz() < 6.0, "{}", field.lipschitz());
+        let mut next = numbers(3);
+        let mut worst = 0.0f32;
+        for _ in 0..40000 {
+            let a = Vec3::new(next(), next(), next()) * 2.4 - 1.2;
+            let b = a + Vec3::new(next() - 0.5, next() - 0.5, next() - 0.5) * 0.05;
+            worst = worst.max((field.distance(a) - field.distance(b)).abs() / a.distance(b));
+        }
+        assert!(worst <= field.lipschitz() * 1.001, "changes at {worst}, said {}", field.lipschitz());
+    }
+
+    #[test]
+    fn pieces_of_a_group_that_are_apart_in_the_list_act_as_runs() {
+        // A piece that names a group the build has not got acts on its own.
+        let mut stray = piece(Kind::Ball, Vec3::splat(0.5));
+        stray.group = 7;
+        let build = Build::new().with(stray);
+        assert_eq!(build.items(), vec![Item::Piece(0)]);
+        assert!(Field::new(&build).distance(Vec3::ZERO) < 0.0);
+        // Two runs of one group with a loose piece between them.
+        let mut build = Build::new().with_group(crisp_group(Mode::Add), [stray]).with(piece(Kind::Box, Vec3::splat(0.2)));
+        build.pieces.push(Piece { group: 1, ..stray });
+        let group = build.groups[0];
+        assert_eq!(build.items(), vec![Item::Group(group, 0..1), Item::Piece(1), Item::Group(group, 2..3)]);
+        assert_eq!(build.members(1), vec![0, 2]);
+        assert_eq!(build.fresh_group_id(), 2);
     }
 
     #[test]

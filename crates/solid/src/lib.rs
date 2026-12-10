@@ -6,7 +6,8 @@
 //! adds to it, cuts out of it, or keeps only where the two overlap, with an edge between them that
 //! is crisp, softly filleted or chamfered. Nothing here is a mesh until one is asked for: the build
 //! is a signed distance (negative inside), so a piece can be moved, resized or taken out again at
-//! any time and the whole is simply worked out afresh.
+//! any time and the whole is simply worked out afresh. Pieces may be put in a [`Group`]: they then
+//! act on each other first, and what they make joins the rest as one piece would.
 //!
 //!   - [`model`] is the plain data: what a piece is and what a build holds.
 //!   - [`field`] is the distance itself: each shape's formula, the ways two distances combine, and
@@ -26,5 +27,5 @@ pub mod sculpted;
 mod timing;
 
 pub use field::{Field, Pick};
-pub use model::{Build, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind};
+pub use model::{Build, Group, Item, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind};
 pub use sculpted::Sculpted;

@@ -9,7 +9,7 @@
 //! | `shapes.rs` | An object's shapes (names, detail, offset) and `Space`, world to build and back |
 //! | `session.rs` | The build being edited and the tool's own Ctrl+Z |
 //! | `memory.rs` | Which meshes the tool built from which shapes, told apart by signature |
-//! | `look.rs` | The live preview and the ghosts of cutters, overlaps and the selected shape |
+//! | `look.rs` | The live preview (a quick draft, then the object as Done makes it) and the ghosts of cutters, overlaps and the selected shape |
 //! | `gestures.rs` | Placing, picking, moving, copying and deleting shapes |
 //! | `bake.rs` | Building the shapes into their object off the interface thread, one scene step |
 //! | `panel.rs` | The left panel |
@@ -17,7 +17,7 @@
 //! | `outline.rs` | The board an Outline's outline or a Turned shape's profile is drawn on |
 //! | `commands.rs` | What an agent can do |
 //! | `saved.rs` | What a file keeps |
-//! | `demo.rs` | `--demo-tool shapes:mug`, `robot`, `cut`, `+made` |
+//! | `demo.rs` | `--demo-tool shapes:mug`, `robot`, `cut`, `hull`, `casing`, `groups`, `+made` |
 
 mod bake;
 mod commands;

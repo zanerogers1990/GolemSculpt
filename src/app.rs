@@ -82,6 +82,7 @@ mod recovery;
 mod references;
 mod remesh_job;
 mod selection;
+mod shots;
 mod spheres;
 mod still;
 mod symmetry;
@@ -396,6 +397,8 @@ struct Running {
     recording: recording::State,
     /// A picture being rendered (app/still.rs).
     still: Option<still::StillRun>,
+    /// Render All Shots under way (app/shots.rs).
+    shots_run: Option<shots::ShotsRun>,
     /// Settings, recent files and whether the scene has unsaved work.
     files: files::State,
     /// The copies kept against a crash (see app/recovery.rs).
@@ -677,6 +680,7 @@ impl Running {
                 turntable: Default::default(),
                 timelapse: Default::default(),
                 still: Default::default(),
+                shots: Default::default(),
             },
             input: Input {
                 pointer: Vec2::new(-1.0, -1.0),
@@ -730,6 +734,7 @@ impl Running {
             flash: Default::default(),
             recording: Default::default(),
             still: None,
+            shots_run: None,
             files,
             recovery,
             older: Default::default(),
@@ -2198,6 +2203,8 @@ impl Running {
         self.recording_before_draw();
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let mut globals = self.globals();
+        // Rendered View: this frame path traced, if nothing is changing (app/still.rs).
+        let live = self.live_frame(&mut globals);
         (globals.radial_axis, globals.radial_spoke) = self.radial_guide();
         self.doc.opts.look.track_camera(self.view.forward, self.view.up);
         let look = self.recording_look(self.look_uniform());
@@ -2231,8 +2238,11 @@ impl Running {
         let quality = &self.doc.opts.quality;
         self.renderer.refine_to = if self.doc.sculptor.is_active() { 1 } else { quality.refine_samples() };
         self.renderer.steady = quality.steady;
+        self.live_before_draw(live);
+        self.live_more_samples(live, &target, size, &globals, &look, &items);
         self.renderer.draw(&self.gpu, &mut encoder, &target, size, &globals, &look, &self.doc.opts, &items);
         self.redraw |= self.renderer.refining();
+        self.live_after_draw(live);
 
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [size.0, size.1],

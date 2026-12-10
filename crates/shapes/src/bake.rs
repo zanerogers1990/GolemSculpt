@@ -1,5 +1,7 @@
 //! Making the shapes into their object: the full-detail mesh built off the interface thread, and the
-//! one scene step that adds the object or replaces its mesh when the build lands.
+//! one scene step that adds the object or replaces its mesh when the build lands. When the preview
+//! already is that mesh (`Look::finished`) it is not worked out again: only what the app needs to
+//! sculpt on it is.
 //!
 //! A build lands in `Tool::frame`, which runs whether the tool is up or not, so putting the tool away
 //! never waits for it. Until it lands the preview stands in for the object. After the commit the tool
@@ -34,10 +36,18 @@ pub struct Baking {
 }
 
 /// The work of a build: the mesh at the shapes' own detail, put where the build stands in the object.
-fn build(shapes: &Shapes, job: &sculpt_toolkit::JobCtx) -> Result<Made, String> {
-    job.progress("Shaping");
-    let cell = shapes.build.cell_for(shapes.detail);
-    let mut mesh = shapes.build.mesh(cell)?;
+/// `ready` is a preview that is that mesh already.
+pub(crate) fn build(shapes: &Shapes, ready: Option<Preview>, job: &sculpt_toolkit::JobCtx) -> Result<Made, String> {
+    let mut mesh = match ready {
+        Some(preview) => {
+            let data = preview.data();
+            sculpt_geom::TriMesh::new(data.positions.clone(), data.indices.clone())
+        }
+        None => {
+            job.progress("Shaping");
+            shapes.build.mesh(shapes.build.cell_for(shapes.detail))?
+        }
+    };
     if job.cancelled() {
         return Err("Cancelled.".into());
     }
@@ -55,17 +65,20 @@ impl ShapesTool {
     pub(crate) fn bake(&mut self, cx: &mut Ctx, target: Target, shapes: Shapes, quiet: bool) {
         self.jobs.retain(|b| b.target != target);
         let preview = if self.session.target == target { self.look.preview.clone() } else { Preview::new() };
+        let ready = self.look.finished(&shapes.build, shapes.detail);
         let work = shapes.clone();
-        let job = cx.spawn("Build Shapes", move |job| build(&work, job));
+        let job = cx.spawn("Build Shapes", move |job| build(&work, ready, job));
         self.jobs.push(Baking { target, shapes, preview, job, quiet });
     }
 
     /// Starts building the session's shapes into its object.
     pub(crate) fn bake_session(&mut self, cx: &mut Ctx, quiet: bool) {
         // The preview must be the build as it is now, to stand in until it lands.
-        self.look.refresh(&self.session.shapes.build, false);
+        self.look.catch_up(&self.session.shapes.build, self.session.shapes.detail);
         let (target, shapes) = (self.session.target, self.session.shapes.clone());
         self.bake(cx, target, shapes, quiet);
+        // The object is being made now: a finished preview still on its way would be the same work twice.
+        self.look.stop();
     }
 
     /// Objects a file said hold edits their mesh does not show: built now, quietly.

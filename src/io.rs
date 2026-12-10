@@ -908,6 +908,9 @@ pub mod slot {
     /// `timelapse::Saved`: the model's timelapse video, and whether it was
     /// being recorded, so opening the model carries it on.
     pub const TIMELAPSE: &str = "timelapse";
+    /// `shots::Set`: the scene's saved views by name, in order, and how a
+    /// camera move goes through them (src/shots.rs).
+    pub const SHOTS: &str = "shots";
 
     // Per object, under its row of the object list. `SYMMETRY` is written and
     // read by `scene/symmetry.rs` and `MIRROR_COPIES` by `scene/mirror.rs`.

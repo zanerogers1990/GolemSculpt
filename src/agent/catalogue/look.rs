@@ -12,6 +12,31 @@ pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cin
 pub const FINISHES: &[&str] = &["none", "lure", "metal", "clay", "wood", "resin"];
 pub const TONEMAPS: &[&str] = &["pbr_neutral", "agx", "aces", "neutral", "none"];
 
+// The 360 loop's settings, which `turntable` sets and `record_turntable` takes too.
+const LOOP_SPEED: Setting = number(
+    "speed",
+    "Degrees per second, 5 to 180. Also how long a recorded loop is: one turn takes 360 / speed seconds.",
+);
+const LOOP_REVERSE: Setting = flag("reverse", "Turn the other way.");
+const LOOP_WIDTH: Setting = number(
+    "width",
+    "The loop's picture width in pixels, 64 to 8192 (the card offers 1920 x 1080, 1080 x 1080, 1080 x 1920 and 3840 x 2160).",
+);
+const LOOP_HEIGHT: Setting = number("height", "The loop's picture height in pixels, 64 to 8192.");
+const LOOP_FPS: Setting = number("fps", "Frames per second of the loop, 1 to 120 (the card offers 24, 30 and 60).");
+const LOOP_SAMPLES: Setting = number(
+    "samples",
+    "Samples per picture: 1, 16, 64 or 256 (the nearest is used). More gives smoother edges and shadows, and less grain when path traced.",
+);
+const LOOP_FORMAT: Setting =
+    choice("format", &["video", "pictures"], "One MP4 video, or a folder of numbered PNG pictures.");
+const LOOP_PATH_TRACED: Setting = flag(
+    "path_traced",
+    "Path trace every picture, as render_picture's path_traced does, on a graphics card that has ray tracing: at least 16 \
+     samples a picture (64 is a good start), denoised as the Render Picture card is set. Much slower to record. Lit \
+     shading only: a matcap is never path traced, so switch it off first.",
+);
+
 pub static COMMANDS: &[Command] = &[
     Command {
         name: "look_info",
@@ -104,6 +129,7 @@ pub static COMMANDS: &[Command] = &[
             flag("hdri_on", "Light with the HDRI (once one is loaded)."),
             flag("clear_hdri", "Drop the HDRI."),
             flag("hdri_background", "Show the HDRI behind the model."),
+            flag("hdri_shadows", "HDRI Casts Shadows: in Path Traced renders and Rendered View the HDRI's own lights (sun, window, studio panels) light the model from where they are and cast their shadows. Off, it lights matte surfaces as an even glow. Default on."),
             number("hdri_rotation", "Turn the light about the model, 0 to 360 degrees."),
             choice("hdri_aim", &["left", "front", "right", "back"], "Turn the HDRI so its brightest light (sun, window) shines from that side of the current view: front lights the side seen, back makes a rim light. Sets hdri_rotation."),
             number("hdri_exposure", "0 to 4."),
@@ -149,14 +175,34 @@ pub static COMMANDS: &[Command] = &[
         ],
     },
     Command {
+        name: "rendered_view",
+        area: "look",
+        about: "Rendered View: show the viewport itself as a Path Traced render, live (the Rendered View switch on \
+                the bottom bar), on a graphics card that has ray tracing. The view starts grainy and refines while \
+                nothing changes; it starts again when the camera or the look changes, and the ordinary viewport \
+                shows while the model itself is changing. screenshot then shows the traced picture, so a look can be \
+                tuned by eye without writing a file each time; render_picture still makes the finished PNG. Lit \
+                shading only: the Look's finish shows in place of the matcap while it is on. Only what is given changes.",
+        settings: &[
+            flag("on", "Rendered View on or off. Default: the other one from what it is now."),
+            number("samples", "How many samples the view refines to, 1 or more (16, 64, 256 or 1024 are the card's). It is the Render Picture card's Samples, which renders use too."),
+            flag("denoise", "Smooth away the grain left once the samples are in (the Render Picture card's Denoise, which renders use too)."),
+            flag("wait", "Answer only once the view has all its samples (90 seconds at most), so a screenshot taken next shows the finished picture. Default: true."),
+        ],
+    },
+    Command {
         name: "render_picture",
         area: "look",
         about: "Render Picture: draw the view as it is now, refined over many samples, and save it as a PNG; answers \
                 when the file is written, with its path. It uses the camera as it is, the look, and the viewport's \
-                shape. A render takes seconds to minutes (more samples and ray tracing take longer); if the answer \
+                shape unless shape, or width and height, give it another: the picture then shows the middle of \
+                the view that has that shape. A render takes seconds to minutes (more samples and ray tracing take longer); if the answer \
                 times out the render carries on and finishes, and the file appears in the Pictures folder.",
         settings: &[
-            number("scale", "Times the viewport's size, 1 to 4. Default: the card's setting (2)."),
+            choice("shape", &["viewport", "16:9", "1:1", "9:16"], "The picture's shape: the viewport's own, or widescreen (1920 x 1080 at scale 1), square (1080 x 1080) or upright (1080 x 1920). Default: the card's setting (viewport)."),
+            number("scale", "Times the viewport's size, or the shape's own, 1 to 4. Default: the card's setting (2)."),
+            number("width", "With height: the picture's exact size in pixels, 64 to 8192 each, instead of shape and scale."),
+            number("height", "With width: the picture's exact height in pixels."),
             number("samples", "How many samples to refine over, 1 or more (16, 64, 256 or 1024 are the card's). Default: the card's setting (256)."),
             flag("transparent", "Leave the backdrop out: the PNG is see-through where the model is not."),
             flag("ray_traced", "Trace real light, on a graphics card that has ray tracing. Default: the card's setting."),
@@ -165,6 +211,47 @@ pub static COMMANDS: &[Command] = &[
             flag("intel_denoiser", "With denoise: use Intel's Open Image Denoise (cleaner, glass included; a moment slower) where its files are beside the app, the built-in denoiser otherwise. Default: the card's setting (on)."),
             flag("stop_when_clean", "With path_traced: stop before samples once the picture is clean enough (samples are then the most it takes); a simple scene finishes in a fraction of the time. Default: the card's setting (on)."),
             text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
+        ],
+    },
+    Command {
+        name: "turntable",
+        area: "look",
+        about: "The Turntable card: spin the view round the model, and set up the 360 loop that record_turntable \
+                records. Only what is given changes. Answers how it is set and, while a loop records, how far that \
+                has got.",
+        settings: &[
+            flag("spin", "Turn the view round the model, like a turntable (the O key). Not while a loop records."),
+            LOOP_SPEED,
+            LOOP_REVERSE,
+            LOOP_WIDTH,
+            LOOP_HEIGHT,
+            LOOP_FPS,
+            LOOP_SAMPLES,
+            LOOP_FORMAT,
+            LOOP_PATH_TRACED,
+        ],
+    },
+    Command {
+        name: "record_turntable",
+        area: "look",
+        about: "Record a 360 loop (the Turntable card's Record 360 Loop): exactly one turn round the model from the \
+                view as it is now, seamless, as an MP4 or numbered PNG pictures, with the look as it is. It takes \
+                turntable's loop settings too, for this recording alone (the card's stay as they were). Answers when the loop is written, with where it \
+                is; a long one (path traced, 4K) answers after about 100 seconds with how far it has got and carries \
+                on by itself: run it again to wait for the rest. The panels hide while it records, and the view \
+                ends where it began.",
+        settings: &[
+            LOOP_SPEED,
+            LOOP_REVERSE,
+            LOOP_WIDTH,
+            LOOP_HEIGHT,
+            LOOP_FPS,
+            LOOP_SAMPLES,
+            LOOP_FORMAT,
+            LOOP_PATH_TRACED,
+            text("path", "Where to write it, a full path on this computer's own drives: a new .mp4 file for a video, or a new or empty folder for pictures (which also picks the format). Default: a new name in the recordings folder."),
+            flag("wait", "Answer only when the loop is written (or after about 100 seconds, with how far it has got). Default: true. False answers as soon as it has started."),
+            flag("cancel", "Stop the loop being recorded now, and keep none of it."),
         ],
     },
 ];

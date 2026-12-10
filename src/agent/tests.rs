@@ -18,6 +18,7 @@ const HANDLERS: &[&str] = &[
     include_str!("../app/bridge/mirror.rs"),
     include_str!("../app/bridge/objects.rs"),
     include_str!("../app/bridge/output.rs"),
+    include_str!("../app/bridge/shots.rs"),
     include_str!("../app/bridge/view.rs"),
 ];
 
@@ -260,6 +261,22 @@ fn the_hosted_tools_commands_are_in_the_list_and_run_checks_them() {
     assert!(wrong.contains("radius"), "{wrong}");
     let wrong = prepare(&json!({ "name": "tube.draw", "settings": { "world_points": 3 } })).unwrap_err();
     assert!(wrong.contains("list"), "{wrong}");
+}
+
+/// A setting called "name" is the command's setting, not the command: the
+/// app is told which command it is under "command" (it reads that first).
+#[test]
+fn a_setting_called_name_does_not_take_the_command_s_place() {
+    let call = prepare(&json!({ "name": "rename_object", "settings": { "name": "Left Horn" } })).unwrap();
+    assert_eq!(call, json!({ "command": "rename_object", "name": "Left Horn" }));
+    let call = prepare(&json!({ "name": "save_shot", "settings": { "name": "Front" } })).unwrap();
+    assert_eq!(call, json!({ "command": "save_shot", "name": "Front" }));
+    // Without the setting the call is as it always was.
+    assert_eq!(prepare(&json!({ "name": "save_shot" })).unwrap(), json!({ "name": "save_shot" }));
+    // "command" is the app's word for this: no command may have a setting of that name.
+    for command in commands() {
+        assert!(command.setting("command").is_none(), "{} has a setting called command", command.name);
+    }
 }
 
 #[test]

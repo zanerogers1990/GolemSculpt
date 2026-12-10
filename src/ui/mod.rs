@@ -25,7 +25,7 @@ mod masking;
 mod mirror_copies;
 mod modes;
 pub mod older;
-mod overlay;
+pub(crate) mod overlay;
 mod paint;
 mod panels;
 mod pose;
@@ -165,6 +165,8 @@ pub fn build(
     // However the brush was taken up (the list, the wheel, a number key), it is the most recent.
     brushes::note_in_hand(&mut state.recent_brushes, &doc.sculptor.library, &doc.sculptor.settings);
 
+    // Under the gizmos and guides, which stay as bright as ever.
+    crate::still::frame_guide(&ctx, doc);
     overlay::transform_gizmo(&ctx, &state.gizmo);
     overlay::cursor(&ctx, cursor);
     pose::overlay(&ctx, &state.pose);
@@ -221,6 +223,7 @@ pub fn build(
                     );
                     let groups = theme::checkbox(ui, &mut doc.opts.groups.colours, "Group Colours", ACCENT());
                     tip(groups, tips, "Colour each face group of the model differently (Mesh tab, Face Groups card).");
+                    crate::still::live_switch(ui, doc);
                 });
             });
         doc.opts.folded = folded;
@@ -882,6 +885,8 @@ fn file_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mu
         )]);
     });
     crate::still::card(ui, doc);
+    crate::shots::card(ui, doc);
+    crate::shots::travel_card(ui, doc);
     crate::turntable::card(ui, doc);
     crate::timelapse::card(ui, doc);
 }

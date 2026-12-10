@@ -19,6 +19,7 @@ mod chunks;
 mod dfg;
 mod dof;
 pub mod env;
+mod envpick;
 mod floor;
 mod ltc;
 pub mod lut;
@@ -535,6 +536,12 @@ pub struct Renderer {
     /// clean: the samples are summed as for the denoiser, so `path_noise`
     /// can measure them.
     pub measure_noise: bool,
+    /// Set for a draw that only adds its sample to a picture being refined:
+    /// nothing is finished or shown, the draw after it does that (Rendered
+    /// View's extra samples in a frame, app/still.rs).
+    pub accumulate_only: bool,
+    /// Whether the last draw's picture was path traced.
+    path_drew: bool,
     /// The ray pass, made the first time a render asks for it, and whether
     /// that was tried (a card refusing its shader is not asked again).
     rays: Option<ray::Rays>,
@@ -902,6 +909,8 @@ impl Renderer {
             path_traced: false,
             denoise: false,
             measure_noise: false,
+            accumulate_only: false,
+            path_drew: false,
             rays: None,
             rays_tried: false,
             path: None,
@@ -1101,6 +1110,12 @@ impl Renderer {
     /// another frame even if nothing changes.
     pub fn refining(&self) -> bool {
         self.refine_pending
+    }
+
+    /// Whether the last draw's picture was path traced (path.rs): asked for,
+    /// on a card that can, with something in the picture to trace.
+    pub fn path_drew(&self) -> bool {
+        self.path_drew
     }
 
     /// How much of the path-traced picture of `size` and `samples` samples
@@ -1320,7 +1335,11 @@ impl Renderer {
         // in place of the shadow map's, the occlusion's and the contact
         // shadows'. What they meet is built here, ahead of the frame.
         let material = ray::hit_material(settings, globals.base_color);
+        // The window's view (Rendered View) is not traced while it shows
+        // what the rays cannot meet: a tool's preview, the SSpheres' skin.
+        let stand_ins = !self.picture && (self.spheres.active() || (self.overlays && self.previews.active()));
         let traced = lit
+            && !stand_ins
             && (self.ray_traced || self.path_traced)
             && self.ensure_rays(gpu)
             && self.rays.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count(), material);
@@ -1372,6 +1391,7 @@ impl Renderer {
                 self.uploads.count(),
                 &look.glow,
             );
+        self.path_drew = path;
         // Summed for the denoiser while samples come, when there will be
         // enough of them.
         let denoising = path
@@ -1737,18 +1757,31 @@ impl Renderer {
                 hdri_sampler: &self.env.hdri_sampler,
                 dfg: &self.dfg,
                 through: &self.ray_none,
+                env_pick: &self.env.hdri_pick,
+            };
+            // The HDRI's own lights picked (HDRI Casts Shadows), while it
+            // lights the scene and its table could be made.
+            let env_lights = match self.env.hdri_pick_level {
+                Some(level) if hdri && settings.hdri.shadows => [settings.hdri.ambient.clamp(0.0, 3.0), level as f32],
+                _ => [0.0; 2],
             };
             let mut lens = [0.0; 4];
             if settings.depth_of_field {
                 lens = dof::traced_lens(settings);
                 lens[2] = look.cam_params[1];
             }
-            let params = path::params(&globals.view_proj, sample, self.transparent, summing, lens);
+            let params = path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, variant, paint);
             }
-        } else {
+        }
+        // The overlays (wireframe, group colours, a pulse, reference
+        // pictures) are hidden by the model through the viewport pass's
+        // depth, which a traced picture does not draw: the pass is drawn
+        // for its depth alone, its picture thrown away.
+        let depth_only = path && !self.accumulate_only && self.overlaid(false);
+        if !path || depth_only {
             // With no backdrop, the picture starts as black marked as not
             // model, so the model's smoothed outline blends with nothing; the
             // reflections and the resin still see the backdrop.
@@ -1762,10 +1795,11 @@ impl Renderer {
                     view: &targets.msaa,
                     depth_slice: None,
                     // A refining sample goes beside the scene, to be folded in.
-                    resolve_target: Some(match (sample, &targets.refine) {
-                        (1.., Some(buffers)) => &buffers.sample,
-                        _ => &targets.scene,
-                    }),
+                    resolve_target: match (depth_only, sample, &targets.refine) {
+                        (true, ..) => None,
+                        (false, 1.., Some(buffers)) => Some(&buffers.sample),
+                        _ => Some(&targets.scene),
+                    },
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Discard,
@@ -1775,7 +1809,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, bind_main, &[]);
-            if backdrop {
+            if backdrop && !depth_only {
                 pass.set_pipeline(&self.pipe_background);
                 pass.draw(0..3, 0..1);
             }
@@ -1810,6 +1844,10 @@ impl Renderer {
         } else {
             self.refine_pending = wanted > 1;
         }
+        if self.accumulate_only {
+            self.targets.as_mut().unwrap().drawn = Some(key);
+            return;
+        }
         let targets = self.targets.as_ref().unwrap();
 
         // Bloom, vignette and the tone curve, into the finished picture:
@@ -1819,13 +1857,7 @@ impl Renderer {
         // The reference pictures are a view aid: never in a picture made to keep.
         let references = self.references.active() && !self.picture;
         let show_previews = (self.overlays || self.picture_previews) && self.previews.active();
-        let overlaid = (self.overlays && self.flash.active())
-            || show_previews
-            || self.groups.active()
-            || self.wire.active()
-            || self.spheres.active()
-            || references;
-        if !overlaid {
+        if !self.overlaid(show_previews) {
             self.post.finish(encoder, &targets.finished, bloom, true, &self.lut);
             self.blit.draw(encoder, &targets.blit_finished, target);
             self.targets.as_mut().unwrap().drawn = Some(key);
@@ -1868,6 +1900,18 @@ impl Renderer {
         drop(pass);
         self.blit.draw(encoder, &targets.blit_finished, target);
         self.targets.as_mut().unwrap().drawn = Some(key);
+    }
+
+    /// Whether anything is drawn over the finished picture: the pulse, a
+    /// tool's previews (`show_previews`), group colours, the wireframe, the
+    /// SSpheres, the reference pictures.
+    fn overlaid(&self, show_previews: bool) -> bool {
+        (self.overlays && self.flash.active())
+            || show_previews
+            || self.groups.active()
+            || self.wire.active()
+            || self.spheres.active()
+            || (self.references.active() && !self.picture)
     }
 
     /// For each of `items`, the runs of its mesh's corners in the view
@@ -1930,6 +1974,7 @@ impl Renderer {
         key.push(&[opts.quality.shadow_size(), opts.quality.reflection_size()]);
         key.push(&[
             flag(settings.hdri.active()),
+            flag(settings.hdri.shadows),
             settings.hdri.ambient,
             flag(settings.ambient_occlusion),
             flag(settings.depth_of_field),
