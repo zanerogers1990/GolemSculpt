@@ -50,6 +50,59 @@ pub(in crate::sculpt) fn crumpled(mesh: &Mesh, v: u32) -> bool {
     knot(mesh, v).is_some()
 }
 
+/// The most triangles round a vertex that [`sound`] looks at; a vertex with
+/// more is left to [`knot`].
+const SOUND_FAN: usize = 16;
+
+/// [`sound`] only speaks for triangles whose doubled area, squared, is in
+/// this range: there `knot`'s own sums lose nothing to the smallest and
+/// largest numbers a float holds, so the two agree.
+const SOUND_RANGE: std::ops::RangeInclusive<f32> = 1e-30..=1e30;
+
+/// The square of the cosine [`sound`] wants of every triangle: [`TURNED`]
+/// and a hundredth more of its square, which is thousands of times what the
+/// rounding in either sum can come to.
+const SOUND_COS2: f64 = (TURNED as f64) * (TURNED as f64) * 1.01;
+
+/// Whether the triangles `tris` round a vertex plainly all face the way the
+/// surface there does: a quick look that says so only where [`knot`] would
+/// find nothing, and leaves every doubtful vertex to it.
+///
+/// Nearly every vertex a dab reaches is one of these, and `knot` was half of
+/// what a Smooth dab cost (4 million triangles, 2026-12-10): it kept every
+/// triangle's corners, took a square root and a division for each, and
+/// measured the edges round the vertex, all to find a healthy fan healthy.
+/// This asks one thing of each triangle, without a root: that it faces
+/// within the angle `knot` calls not turned, with room to spare. `knot`
+/// passes such a triangle whatever its size or shape, so nothing else needs
+/// working out.
+#[inline]
+fn sound(positions: &[Vec3], indices: &[u32], tris: &[u32]) -> bool {
+    if tris.is_empty() || tris.len() > SOUND_FAN {
+        return false;
+    }
+    let mut each = [Vec3::ZERO; SOUND_FAN];
+    // In `knot`'s order, so this is its `around` before it is made a unit.
+    let mut sum = Vec3::ZERO;
+    for (n, &t) in each.iter_mut().zip(tris) {
+        let i = t as usize * 3;
+        let c = [0, 1, 2].map(|j| positions[indices[i + j] as usize]);
+        *n = (c[1] - c[0]).cross(c[2] - c[0]);
+        sum += *n;
+    }
+    let sum2 = sum.length_squared();
+    if !SOUND_RANGE.contains(&sum2) {
+        return false;
+    }
+    let bar = SOUND_COS2 * sum2 as f64;
+    each[..tris.len()].iter().all(|n| {
+        let along = n.dot(sum);
+        let n2 = n.length_squared();
+        // In double, where the product of two squares cannot overflow.
+        along > 0.0 && SOUND_RANGE.contains(&n2) && (along as f64) * (along as f64) > bar * n2 as f64
+    })
+}
+
 /// [`crumpled`], with the way the surface round a knotted vertex faces.
 ///
 /// That, and not the vertex's own normal, is what says whether the brush
@@ -63,6 +116,9 @@ fn knot(mesh: &Mesh, v: u32) -> Option<Vec3> {
     }
     let rings = mesh.rings();
     let tris = rings.vert_tris(v);
+    if sound(&mesh.positions, rings.indices(), tris) {
+        return None;
+    }
     let ring = rings.neighbours(v);
     let at = mesh.positions[v as usize];
     // The surface round the vertex: its triangles' normals, by their area.
