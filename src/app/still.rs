@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use winit::event_loop::ActiveEventLoop;
 
@@ -28,9 +28,12 @@ pub(super) struct StillRun {
     fov_y: f32,
     samples: u32,
     transparent: bool,
-    /// Ray traced (render/ray.rs).
+    /// Ray traced (render/ray.rs), and with it path traced (render/path.rs).
     traced: bool,
+    path_traced: bool,
     path: PathBuf,
+    /// When Render was pressed.
+    started: Instant,
     /// Samples drawn so far, counting any drawn again after a change.
     drawn: u32,
     /// Samples the picture holds.
@@ -80,6 +83,7 @@ impl Running {
                 s.samples = self.args.render_samples.unwrap_or(64).max(1);
                 s.transparent = self.args.render_transparent;
                 s.ray_traced = !self.args.render_no_rays;
+                s.path_traced = self.args.render_path && s.ray_traced;
                 self.start_still(Some(path));
             }
         }
@@ -117,7 +121,9 @@ impl Running {
             samples: settings.samples.max(1),
             transparent: settings.transparent,
             traced: settings.ray_traced && self.gpu.rays,
+            path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
             path,
+            started: Instant::now(),
             drawn: 0,
             shown: 0,
             saved: None,
@@ -170,14 +176,19 @@ impl Running {
                     let name = run.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let place = run.path.parent().map(|p| capture::tail(p, 2)).unwrap_or_default();
                     let (w, h) = run.target.size;
-                    let traced = if run.traced { ", ray traced" } else { "" };
+                    let traced = match (run.traced, run.path_traced) {
+                        (true, true) => ", path traced",
+                        (true, false) => ", ray traced",
+                        _ => "",
+                    };
                     still.status = format!("Saved {name} ({w} x {h}, {} samples{traced}) in {place}", run.shown);
                     still.status_ok = true;
                     if let Some(reply) = &run.reply {
                         Reply::answer(reply, Ok(format!("{} The file is {}.", still.status, run.path.display())));
                     }
                     if self.args.render_picture.is_some() {
-                        println!("render: {w}x{h}, {} samples, in {}", run.shown, run.path.display());
+                        let seconds = run.started.elapsed().as_secs_f32();
+                        println!("render: {w}x{h}, {} samples{traced}, {seconds:.2} s, in {}", run.shown, run.path.display());
                         event_loop.exit();
                     }
                 }
@@ -202,9 +213,11 @@ impl Running {
         // starting again, after four times as many draws.
         let camera = self.camera_at(run.shot, run.fov_y);
         self.renderer.ray_traced = run.traced;
+        self.renderer.path_traced = run.path_traced;
         let (done, drawn, shown) =
             self.draw_capture(&mut run.target, camera, run.samples, run.transparent, run.samples, FRAME_BUDGET);
         self.renderer.ray_traced = false;
+        self.renderer.path_traced = false;
         run.drawn += drawn;
         run.shown = shown.min(run.samples);
         let finished = done || run.drawn >= run.samples.saturating_mul(4);

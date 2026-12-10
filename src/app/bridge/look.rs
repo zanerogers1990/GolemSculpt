@@ -663,6 +663,10 @@ impl Running {
         if let Some(traced) = flag(args, "ray_traced") {
             settings.ray_traced = traced;
         }
+        if let Some(path_traced) = flag(args, "path_traced") {
+            settings.path_traced = path_traced;
+            settings.ray_traced |= path_traced;
+        }
         self.start_still(path);
         self.doc.still.settings = kept;
         if self.still.is_none() {

@@ -101,6 +101,54 @@ Zane may have `D:\Sculptingapp2\target\release\sculpt.exe` open the whole time. 
 
 A path-traced or hardware-ray-traced (shadows/AO) mode used only for the Render button. wgpu's ray-query support is still experimental, so first check it's exposed on this machine's backend. The CPU BVH (`mesh/bvh.rs`) could be flattened to the GPU as a fallback. Only start this once Phases 1 to 3 are merged and Phase 2's accumulation has proven to be the bottleneck in quality.
 
+**Done (2026-10-18):** a hybrid pass (`render/ray.rs`, `ray.wgsl`). The picture is still drawn by the raster pass. Rays add soft shadows, one bounce of light, reflections and the view through resin. Rays that meet the model see each object as one flat colour (`hit_material`): no paint, no finish patterns, no second bounce.
+
+---
+
+## Phase 5: Path Traced renders (Cycles-grade light, KeyShot-style ease)
+
+Zane asked on 2026-12-09 for "a Cycles-like renderer, or KeyShot". Both are progressive path tracers. Cycles is about correct light, KeyShot about getting a good picture without settings. Phase 5 builds the engine to Cycles' standard and the Render mode around it to KeyShot's ease. It runs only for Render Picture (and later the Render mode below), so sculpting speed doesn't change. It needs a card with ray queries, as Phase 4 does. Other cards keep today's renders.
+
+Work happens on branch `pathtrace` in `.claude/worktrees/pathtrace`, following the ground rules above.
+
+### Stage 1: the path tracer
+
+New files `render/path.rs` and `render/path.wgsl`. Shared files get only call-ins.
+
+- **Every pixel's light is traced, from the camera on.** For each sample, a compute pass traces a ray per pixel from the (jittered) camera. At each surface it meets, it lights the point from every light and bounces on. Up to 8 bounces, with Russian roulette after the third. The result goes where the raster pass's sample went, so refinement (`refine.rs`), bloom, the tone curve and the LUT work unchanged.
+- **The surfaces are the finishes themselves.** At a hit the pass builds the same `Surface` that `mesh_surface` builds for a pixel: object-space pattern position, scale, axes, smooth normal, curvature, surface grain. Then it calls `surface_material`, so clay, metal, wood and plastic patterns show in bounces and reflections too. One pipeline per finish (the `FINISH` override), made the first time a finish is rendered.
+- **Smooth normals and curvature at hits.** For every object in the picture, the mesh's normals, curvature and faces are copied once per render into shared storage buffers, with a table of where each object starts. A hit reads its triangle's three corners from them. The faces buffer must be the one the acceleration structure was built from, so primitive indices match.
+- **One material model.** Diffuse + GGX specular (F0 from metallic), the finish's sheen as a second, sharper lobe, and its scatter as wrapped diffuse. The lobe is picked by estimated Fresnel weight. Light from each light is sampled directly every bounce: softboxes as rectangles, distant lights as discs as wide as their size.
+- **Resin is real glass.** Index of refraction 1.5, Fresnel reflect/refract, colour absorbed with distance inside (Beer-Lambert), frost as a rough interface, haze as the chance of scattering diffusely.
+- **The world as the look sets it.** A ray that leaves the scene sees the sky's light (`sky_light`, SH or sky/equator/ground) when it left a diffuse bounce, and the surroundings (`environment`, the HDRI) when it left a reflection, so a picture keeps the balance the Look panel set. The camera sees the backdrop, or nothing under Transparent Background.
+- **The floor stays a shadow catcher.** The floor shows the backdrop darkened where the model takes light from it (traced lights and sky), with the model's reflection when Reflection is on.
+- **Paint.** Painted objects fall back to the Phase 4 hybrid until stage 1b reads the paint composite at hits.
+- **Card setting.** Render Picture's "Ray Traced" tick becomes a three-way **Lighting** choice: *Viewport* (the raster render), *Ray Traced* (Phase 4) and *Path Traced* (new, the default on cards with ray queries). There is also `--render-path` for scripted runs, and `path_traced` on the agent's `look` command.
+- **Tests.** Shader validated with naga (as `ray.rs` does). A GPU test, ignored by default, renders a lit sphere and checks it converges: brighter facing the key, no NaNs, and the energy of a white furnace scene staying at 1. Times at 1M, 5M and 10M triangles go in `bench_render`.
+
+### Stage 1b: paint at hits
+
+Copy each painted mesh's paint composite into the same shared buffers, and run the painted palette's material choice (`painted.wgsl`) at hits, so painted colour and painted materials show in path-traced pictures.
+
+### Stage 2: denoiser
+
+Intel Open Image Denoise (Apache 2.0, the one Blender uses) on the CPU or GPU. It works from the averaged colour and also takes first-hit albedo and normal (written by the path pass) as guides. It runs once at the end of a render: a clean picture from 64-128 samples instead of 1024+. Choose between the `oidn` crate with the prebuilt DLL shipped beside the exe, or a small built-in fallback (SVGF-style à-trous filter) if the DLL is unwanted.
+
+### Stage 3: subsurface scattering and plastic
+
+A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.
+
+### Stage 4: KeyShot-style Render mode
+
+- **Live path-traced view:** a viewport toggle that path-traces while you look, restarting on any change, a sample counter in the corner.
+- **Lighting studio presets:** one-click studio set-ups (softbox key + rim, product white, dark dramatic, outdoor HDRI), each a Look preset.
+- **Lens:** thin-lens depth of field in the path tracer (focus by clicking the model), replacing the post-effect blur for path-traced pictures.
+- **Turntable:** a path-traced 360 export through the existing turntable code.
+
+### Order
+
+Stage 1 → hand to Zane to try → 1b → 2 → 3 → 4. Each stage is its own commit(s) on `pathtrace`, merged at Zane's word.
+
 ---
 
 ## Order of work and hand-offs

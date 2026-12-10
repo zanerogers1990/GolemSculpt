@@ -1,0 +1,1008 @@
+// ---- path tracing (render/path.rs) ------------------------------------------
+//
+// Every pixel's light traced from the camera on, as Cycles does: a ray from
+// the eye through the pixel, and at each surface it meets, the light that
+// reaches that point straight from each light, then one bounce on in a
+// direction the surface would scatter light into, and so on, until the ray
+// leaves the scene or the light it could still carry is too little to
+// matter. One path per pixel per sample; refine.rs averages the samples.
+//
+// What the rays meet is the model as the viewport shows it: each finish's
+// own colour, gloss and pattern (`surface_material`, run at the hit as the
+// raster pass runs it at a pixel), on the mesh's smooth normals. Resin is
+// glass: light bends into it, is tinted by as much of it as it crosses, and
+// bends out again.
+//
+// Light comes from the Look's lights (softboxes as the rectangles they
+// are, other lights as discs as wide as their size) and from the world: the
+// sky's light for rays a matte surface sent out, the surroundings for rays a
+// reflection sent out, the backdrop for what the camera sees. The floor is
+// the shadow catcher the viewport draws, from traced shadows.
+//
+// Compiled after shader.wgsl and sculpt_pbr.wgsl, whose inputs and
+// functions it uses, with the ray query extensions enabled ahead of both.
+// Light carries pi in its colour as in sculpt_pbr.wgsl: a light of colour c
+// gives a matte white surface facing it the brightness c.
+
+struct PathParams {
+    // Clip space back to the world, for the view as this sample draws it.
+    unproject: mat4x4<f32>,
+    // x the sample, y the most bounces, z 1 with no backdrop (Transparent
+    // Background), w how far a ray reaches
+    params: vec4<f32>,
+    // x the most light one bounce may add, as Cycles' Clamp Indirect (0 for
+    // no limit)
+    more: vec4<f32>,
+};
+
+// Where an object's mesh starts among the shared vertices and corners.
+struct ObjectRef {
+    vertex_base: u32,
+    index_base: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+@group(1) @binding(0) var pt_scene: acceleration_structure<vertex_return>;
+// Every traced mesh's normals (three floats a vertex), curvature and faces
+// (three corners a triangle, numbered within the mesh), one after another.
+@group(1) @binding(1) var<storage, read> pt_normals: array<f32>;
+@group(1) @binding(2) var<storage, read> pt_curv: array<f32>;
+@group(1) @binding(3) var<storage, read> pt_corners: array<u32>;
+// By an object's place among the items drawn (its instance's custom data).
+@group(1) @binding(4) var<storage, read> pt_objects: array<ObjectRef>;
+@group(1) @binding(5) var<uniform> pt: PathParams;
+// rgb the light reaching the camera through the pixel, a how much of the
+// pixel is the model (and the floor's shadow on the backdrop).
+@group(1) @binding(6) var pt_out: texture_storage_2d<rgba16float, write>;
+
+const PT_PI: f32 = 3.14159265;
+
+// ---- random numbers ---------------------------------------------------------
+
+var<private> pt_rng: u32;
+
+// A PCG hash: a well mixed number from any number.
+fn pt_hash(x: u32) -> u32 {
+    let v = x * 747796405u + 2891336453u;
+    let w = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+
+// Starts the pixel's numbers for this sample: different for every pixel
+// and every sample.
+fn pt_seed(pixel: vec2<u32>, sample: u32) {
+    pt_rng = pt_hash(pixel.x ^ pt_hash(pixel.y ^ pt_hash(sample + 0x9E3779B9u)));
+}
+
+// The next number in 0..1.
+fn pt_random() -> f32 {
+    pt_rng = pt_hash(pt_rng);
+    return f32(pt_rng >> 8u) / 16777216.0;
+}
+
+fn pt_random2() -> vec2<f32> {
+    let a = pt_random();
+    return vec2<f32>(a, pt_random());
+}
+
+// ---- directions -------------------------------------------------------------
+
+// Two axes across `n`, and `n` (Duff and others, 2017).
+fn pt_frame(n: vec3<f32>) -> mat3x3<f32> {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    let t = vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    let u = vec3<f32>(b, s + n.y * n.y * a, -n.y);
+    return mat3x3<f32>(t, u, n);
+}
+
+// A direction over `n`, as likely as the light a matte surface takes from it.
+fn pt_cosine(n: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
+    let r = sqrt(u.x);
+    let turn = TAU * u.y;
+    let local = vec3<f32>(r * cos(turn), r * sin(turn), sqrt(max(1.0 - u.x, 0.0)));
+    return pt_frame(n) * local;
+}
+
+// A microfacet normal of a surface of roughness `a` seen from `v`, as likely
+// as it is seen (Heitz, "Sampling the GGX distribution of visible normals",
+// 2018).
+fn pt_visible_normal(n: vec3<f32>, v: vec3<f32>, a: f32, u: vec2<f32>) -> vec3<f32> {
+    let f = pt_frame(n);
+    let ve = transpose(f) * v;
+    let vh = normalize(vec3<f32>(a * ve.x, a * ve.y, max(ve.z, 1e-4)));
+    let across = vh.x * vh.x + vh.y * vh.y;
+    let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(across), across > 1e-7);
+    let t2 = cross(vh, t1);
+    let r = sqrt(u.x);
+    let turn = TAU * u.y;
+    let p1 = r * cos(turn);
+    let blend = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - blend) * sqrt(max(1.0 - p1 * p1, 0.0)) + blend * r * sin(turn);
+    let nh = p1 * t1 + p2 * t2 + sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0)) * vh;
+    return f * normalize(vec3<f32>(a * nh.x, a * nh.y, max(nh.z, 1e-6)));
+}
+
+// Smith's masking of one direction `nx` (its cosine to the normal) for GGX.
+fn pt_g1(nx: f32, a: f32) -> f32 {
+    let a2 = a * a;
+    return 2.0 * nx / max(nx + sqrt(a2 + (1.0 - a2) * nx * nx), 1e-6);
+}
+
+// How likely `pt_visible_normal` sends a reflection of `v` toward a
+// direction with half vector cosine `nh`: per unit of solid angle.
+fn pt_reflection_pdf(nv: f32, nh: f32, a: f32) -> f32 {
+    return pt_g1(nv, a) * d_ggx(nh, a) / max(4.0 * nv, 1e-6);
+}
+
+// How far off a surface at `at` a ray starts, so it does not meet the
+// surface it leaves: a little more for points far from the middle, where
+// numbers are coarser.
+fn pt_offset(at: vec3<f32>) -> f32 {
+    return 4e-5 * (1.0 + max(abs(at.x), max(abs(at.y), abs(at.z))));
+}
+
+fn pt_max3(c: vec3<f32>) -> f32 {
+    return max(c.x, max(c.y, c.z));
+}
+
+// ---- what a ray meets --------------------------------------------------------
+
+struct PtHit {
+    // 0 nothing, 1 the model, 2 the floor.
+    kind: u32,
+    t: f32,
+    at: vec3<f32>,
+    // The face's own normal, and the smooth one, both turned back toward
+    // where the ray came from.
+    geo: vec3<f32>,
+    smooth_n: vec3<f32>,
+    // The outside of the surface was met (not the inside of a shell).
+    front: bool,
+    curv: f32,
+    // The point in the object's own space, and the object's axes.
+    local: vec3<f32>,
+    mx: vec3<f32>,
+    my: vec3<f32>,
+    mz: vec3<f32>,
+};
+
+fn pt_normal_of(i: u32) -> vec3<f32> {
+    return vec3<f32>(pt_normals[i * 3u], pt_normals[i * 3u + 1u], pt_normals[i * 3u + 2u]);
+}
+
+// Whether nothing of the model is between `start` and `far` along `dir`.
+fn pt_clear(start: vec3<f32>, dir: vec3<f32>, far: f32) -> bool {
+    var q: ray_query<vertex_return>;
+    rayQueryInitialize(&q, pt_scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xFFu, 0.0, far, start, dir));
+    while (rayQueryProceed(&q)) {}
+    return rayQueryGetCommittedIntersection(&q).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
+// How much of a light along `dir` gets from `far` away to `start`: all or
+// nothing past an opaque model; through resin, tinted by as much of it as
+// the light crosses and dimmed by each surface it passes and by the resin's
+// milkiness, as a studio renderer lets light through glass (KeyShot's way;
+// the light is not bent, so glass casts a coloured shadow, not caustics).
+fn pt_visibility(start: vec3<f32>, dir: vec3<f32>, far: f32) -> vec3<f32> {
+    if (u32(look.matcap_params.z + 0.5) != PT_RESIN) {
+        return select(vec3<f32>(0.0), vec3<f32>(1.0), pt_clear(start, dir, far));
+    }
+    let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));
+    let depth = max(look.finish.v[0].w, 1e-5);
+    let clear = 1.0 - saturate(look.finish.v[1].x);
+    var through = vec3<f32>(1.0);
+    var at = start;
+    var left = far;
+    for (var k = 0; k < 8; k++) {
+        let h = pt_closest(at, dir, left);
+        if (h.kind == 0u) {
+            return through;
+        }
+        if (!h.front) {
+            // Leaving the resin: tinted by what it crossed.
+            through *= pow(tint, vec3<f32>(h.t / depth));
+        }
+        // What each surface lets through, less at a glancing angle and none
+        // where light inside meets it too steeply to leave: the light such
+        // a surface turns aside is what leaves a glass ball's shadow its
+        // dark rim.
+        let eta = select(1.5, 1.0 / 1.5, h.front);
+        through *= (1.0 - pt_fresnel_dielectric(saturate(dot(-dir, h.geo)), eta)) * clear;
+        if (pt_max3(through) < 1e-3) {
+            return vec3<f32>(0.0);
+        }
+        let step = h.t + pt_offset(h.at) * 2.0;
+        at = at + dir * step;
+        left -= step;
+        if (left <= 0.0) {
+            return through;
+        }
+    }
+    return vec3<f32>(0.0);
+}
+
+// The nearest point of the model along `dir`, within `far`.
+fn pt_closest(start: vec3<f32>, dir: vec3<f32>, far: f32) -> PtHit {
+    var q: ray_query<vertex_return>;
+    rayQueryInitialize(&q, pt_scene, RayDesc(RAY_FLAG_NONE, 0xFFu, 0.0, far, start, dir));
+    while (rayQueryProceed(&q)) {}
+    let hit = rayQueryGetCommittedIntersection(&q);
+    var h: PtHit;
+    h.kind = 0u;
+    if (hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE) {
+        return h;
+    }
+    h.kind = 1u;
+    h.t = hit.t;
+    h.at = start + dir * hit.t;
+    let c = getCommittedHitVertexPositions(&q);
+    let b = hit.barycentrics;
+    let w0 = 1.0 - b.x - b.y;
+    h.local = c[0] * w0 + c[1] * b.x + c[2] * b.y;
+    let m = hit.object_to_world;
+    h.mx = m[0];
+    h.my = m[1];
+    h.mz = m[2];
+    // Normals into the world as shader.wgsl turns them: by the matrix's
+    // cofactors, the right way round for a mirrored object too.
+    let cofactors = mat3x3<f32>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
+    let hand = select(-1.0, 1.0, dot(m[0], cross(m[1], m[2])) >= 0.0);
+    var geo = normalize(cofactors * cross(c[1] - c[0], c[2] - c[0]) * hand);
+
+    // The smooth normal and the curvature, from the triangle's corners.
+    let object = pt_objects[hit.instance_custom_data];
+    let first = object.index_base + hit.primitive_index * 3u;
+    let i0 = object.vertex_base + pt_corners[first];
+    let i1 = object.vertex_base + pt_corners[first + 1u];
+    let i2 = object.vertex_base + pt_corners[first + 2u];
+    let n_local = pt_normal_of(i0) * w0 + pt_normal_of(i1) * b.x + pt_normal_of(i2) * b.y;
+    h.curv = pt_curv[i0] * w0 + pt_curv[i1] * b.x + pt_curv[i2] * b.y;
+    var smooth_n = geo;
+    if (dot(n_local, n_local) > 1e-12) {
+        smooth_n = normalize(cofactors * n_local * hand);
+        // The mesh's normals say which side is outside, whichever way its
+        // corners go round.
+        geo = select(geo, -geo, dot(geo, smooth_n) < 0.0);
+    }
+    h.front = dot(geo, dir) < 0.0;
+    if (!h.front) {
+        geo = -geo;
+        smooth_n = -smooth_n;
+    }
+    // A smooth normal turned away from where the ray came from (along a
+    // silhouette of coarse faces) would light the surface from behind.
+    if (dot(smooth_n, -dir) <= 0.0) {
+        smooth_n = geo;
+    }
+    h.geo = geo;
+    h.smooth_n = smooth_n;
+    return h;
+}
+
+// The nearest of the model or the floor (where it shows: its fading edge is
+// met as often as it is opaque there).
+fn pt_meet(start: vec3<f32>, dir: vec3<f32>, far: f32) -> PtHit {
+    var h = pt_closest(start, dir, far);
+    if (look.floor.x > 0.5 && dir.y < -1e-6) {
+        let t = (look.floor.y - start.y) / dir.y;
+        if (t > 0.0 && (h.kind == 0u || t < h.t)) {
+            let at = start + dir * t;
+            if (floor_fade(at) > pt_random()) {
+                h.kind = 2u;
+                h.t = t;
+                h.at = at;
+                h.geo = vec3<f32>(0.0, 1.0, 0.0);
+                h.smooth_n = h.geo;
+                h.front = true;
+            }
+        }
+    }
+    return h;
+}
+
+// ---- the lights ---------------------------------------------------------------
+
+fn pt_is_softbox(i: i32) -> bool {
+    return look.light_pos[i].w > 0.5;
+}
+
+// The way softbox `i`'s face looks: toward the subject.
+fn pt_softbox_facing(i: i32) -> vec3<f32> {
+    let n = normalize(cross(look.light_side[i].xyz, look.light_up[i].xyz));
+    return select(n, -n, dot(n, look.light_dir[i].xyz) > 0.0);
+}
+
+// Softbox `i`'s radiance: what gives its intensity at the subject.
+fn pt_softbox_radiance(i: i32) -> vec3<f32> {
+    return look.light_color[i].rgb * look.light_side[i].w;
+}
+
+fn pt_softbox_area(i: i32) -> f32 {
+    return 4.0 * length(look.light_side[i].xyz) * length(look.light_up[i].xyz);
+}
+
+// Where along `dir` from `start` the ray meets the lit face of softbox `i`,
+// within `far`; below 0 when it does not.
+fn pt_softbox_hit(i: i32, start: vec3<f32>, dir: vec3<f32>, far: f32) -> f32 {
+    let facing = pt_softbox_facing(i);
+    let toward = dot(dir, facing);
+    if (toward >= 0.0) {
+        return -1.0;
+    }
+    let c = look.light_pos[i].xyz;
+    let t = dot(c - start, facing) / toward;
+    if (t <= 0.0 || t >= far) {
+        return -1.0;
+    }
+    let p = start + dir * t - c;
+    let side = look.light_side[i].xyz;
+    let up = look.light_up[i].xyz;
+    if (abs(dot(p, side)) > dot(side, side) || abs(dot(p, up)) > dot(up, up)) {
+        return -1.0;
+    }
+    return t;
+}
+
+// How likely a point picked evenly over softbox `i` lies along a direction:
+// per unit of solid angle, for a point `d` away whose face is seen at
+// cosine `facing`.
+fn pt_softbox_pdf(i: i32, d: f32, facing: f32) -> f32 {
+    return d * d / max(pt_softbox_area(i) * facing, 1e-12);
+}
+
+// The power heuristic for two ways of picking the same direction.
+fn pt_mis(a: f32, b: f32) -> f32 {
+    let a2 = a * a;
+    return a2 / max(a2 + b * b, 1e-20);
+}
+
+// ---- surfaces -----------------------------------------------------------------
+
+// How a surface scatters light: matte, a GGX highlight, and a second,
+// sharper one (the finish's wet film or wax), each picked as often as it
+// is likely to matter.
+struct PtBsdf {
+    n: vec3<f32>,
+    diffuse: vec3<f32>,
+    f0: vec3<f32>,
+    a: f32,
+    // What returns the light that bounces between microfacets more than once.
+    energy: vec3<f32>,
+    sheen: f32,
+    sheen_a: f32,
+    scatter: vec3<f32>,
+    wrap: f32,
+    scatter_shadow: f32,
+    p_diffuse: f32,
+    p_spec: f32,
+    p_sheen: f32,
+};
+
+fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>) -> PtBsdf {
+    var b: PtBsdf;
+    // A bumped normal facing away from the eye shades as one just facing it.
+    var n = normalize(m.normal);
+    let nv0 = dot(n, v);
+    if (nv0 < 1e-3) {
+        n = normalize(n + v * (1e-3 - nv0));
+    }
+    b.n = n;
+    let metallic = saturate(m.metallic);
+    b.diffuse = m.albedo * (1.0 - metallic);
+    b.f0 = mix(vec3<f32>(0.04), m.albedo, metallic);
+    let rough = saturate(1.0 - m.smoothness);
+    b.a = max(rough * rough, 0.0078125);
+    let nv = max(dot(n, v), 1e-4);
+    let dfg = dfg_lookup(nv, rough);
+    b.energy = 1.0 + b.f0 * (1.0 / max(dfg.y, 1e-3) - 1.0);
+    b.sheen = max(m.sheen_amount, 0.0);
+    b.sheen_a = clamp(sqrt(2.0 / (max(m.sheen_power, 0.0) + 2.0)), 0.0078125, 1.0);
+    b.scatter = m.scatter_color;
+    b.wrap = m.scatter_wrap;
+    b.scatter_shadow = m.scatter_shadow;
+    let fresnel = b.f0 + (vec3<f32>(1.0) - b.f0) * pow5(1.0 - nv);
+    let w_spec = luminance(fresnel * b.energy);
+    let w_diffuse = luminance(b.diffuse) * (1.0 - luminance(fresnel));
+    let w_sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - nv));
+    let total = w_spec + w_diffuse + w_sheen;
+    if (total <= 1e-6) {
+        b.p_diffuse = 1.0;
+        b.p_spec = 0.0;
+        b.p_sheen = 0.0;
+    } else {
+        b.p_diffuse = w_diffuse / total;
+        b.p_spec = w_spec / total;
+        b.p_sheen = w_sheen / total;
+    }
+    return b;
+}
+
+// The light the surface sends toward `v` from light arriving along `l`,
+// per unit of that light, times the cosine (rgb), and how likely
+// `pt_sample` picks `l` (a).
+fn pt_eval(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> vec4<f32> {
+    let nl = dot(b.n, l);
+    if (nl <= 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let nv = max(dot(b.n, v), 1e-4);
+    let h = normalize(v + l);
+    let nh = saturate(dot(b.n, h));
+    let vh = saturate(dot(v, h));
+    let fresnel = b.f0 + (vec3<f32>(1.0) - b.f0) * pow5(1.0 - vh);
+    let spec = fresnel * (d_ggx(nh, b.a) * v_smith(nv, nl, b.a)) * b.energy;
+    let matte = b.diffuse * ((1.0 - 0.04) / PT_PI);
+    var sheen = 0.0;
+    var p_sheen = 0.0;
+    if (b.sheen > 0.0) {
+        sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - vh)) * d_ggx(nh, b.sheen_a) * v_smith(nv, nl, b.sheen_a);
+        p_sheen = pt_reflection_pdf(nv, nh, b.sheen_a);
+    }
+    let pdf = b.p_diffuse * nl / PT_PI + b.p_spec * pt_reflection_pdf(nv, nh, b.a) + b.p_sheen * p_sheen;
+    return vec4<f32>((matte + spec + vec3<f32>(sheen)) * nl, pdf);
+}
+
+// A direction to carry the path on along, picked by one of the lobes, and
+// whether a highlight picked it (not the matte lobe).
+struct PtSampled {
+    dir: vec3<f32>,
+    glossy: bool,
+};
+
+fn pt_sample(b: PtBsdf, v: vec3<f32>) -> PtSampled {
+    var s: PtSampled;
+    let pick = pt_random();
+    let u = pt_random2();
+    if (pick < b.p_diffuse) {
+        s.dir = pt_cosine(b.n, u);
+        s.glossy = false;
+    } else if (pick < b.p_diffuse + b.p_spec) {
+        s.dir = reflect(-v, pt_visible_normal(b.n, v, b.a, u));
+        s.glossy = true;
+    } else {
+        s.dir = reflect(-v, pt_visible_normal(b.n, v, b.sheen_a, u));
+        s.glossy = true;
+    }
+    return s;
+}
+
+// The pattern's view of a surface point a ray met: what `mesh_surface`
+// makes of a pixel, from the hit. `width` is how wide the ray is there.
+fn pt_surface(h: PtHit, v: vec3<f32>, pixel: vec2<u32>, width: f32) -> Surface {
+    var s: Surface;
+    s.world = h.at;
+    s.v = v;
+    s.pixel = vec2<i32>(pixel);
+    s.mx = h.mx;
+    s.my = h.my;
+    s.mz = h.mz;
+    s.scale = vec3<f32>(length(s.mx), length(s.my), length(s.mz));
+    s.p = h.local * s.scale;
+    let across = pt_frame(h.smooth_n);
+    s.p_dx = to_object_dir(s, across[0] * width) * s.scale;
+    s.p_dy = to_object_dir(s, across[1] * width) * s.scale;
+    s.footprint = length(abs(s.p_dx) + abs(s.p_dy));
+    s.smooth_n = h.smooth_n;
+    var n = h.smooth_n;
+    if (g.shading.y > 0.5) {
+        // Flat shading: the true facet.
+        n = h.geo;
+    }
+    if (look.base_params.z > 0.0001) {
+        // Surface grain, as mesh_surface has it.
+        n = perturb_normal(n, h.local * look.base_params.w, look.base_params.z);
+    }
+    s.n = n;
+    s.curv = h.curv;
+    s.base_color = g.base_color.rgb;
+    s.shadow = 1.0;
+    s.contact = vec4<f32>(1.0);
+    s.contact_last = 1.0;
+    s.ao = 1.0;
+    s.ao_direct = 1.0;
+    s.bent = h.smooth_n;
+    s.back_depth = 0.0;
+    return s;
+}
+
+// What the finish (look.matcap_params.z) makes of a surface point.
+fn pt_material(s: Surface, finish: u32) -> MaterialSample {
+    switch finish {
+        case 1u: {
+            return finish_plastic(s, look.finish);
+        }
+        case 2u: {
+            return finish_metal(s, look.finish);
+        }
+        case 3u: {
+            return finish_clay(s, look.finish);
+        }
+        case 4u: {
+            return finish_wood(s, look.finish);
+        }
+        default: {
+            return finish_pbr(s, look.finish);
+        }
+    }
+}
+
+// The finish is resin (glass).
+const PT_RESIN: u32 = 6u;
+
+// How much light glass of refractive index ratio `eta` reflects at the
+// cosine `c` to its microfacet; 1 past the critical angle.
+fn pt_fresnel_dielectric(c: f32, eta: f32) -> f32 {
+    let s2 = eta * eta * (1.0 - c * c);
+    if (s2 >= 1.0) {
+        return 1.0;
+    }
+    let ct = sqrt(1.0 - s2);
+    let rs = (eta * c - ct) / (eta * c + ct);
+    let rp = (c - eta * ct) / (c + eta * ct);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
+// ---- light ----------------------------------------------------------------------
+
+// The sky's light from one direction: the ambient light narrowed back, so a
+// matte surface averaging it over an open sky gets exactly `ambient` again
+// (as ray.wgsl's `sky_light`).
+fn pt_sky(d: vec3<f32>) -> vec3<f32> {
+    if (look.env_params.x > 0.5) {
+        return max(look.sh[0].rgb
+            + (look.sh[1].rgb * d.y + look.sh[2].rgb * d.z + look.sh[3].rgb * d.x) * 1.5
+            + (look.sh[4].rgb * (d.x * d.y) + look.sh[5].rgb * (d.y * d.z)
+                + look.sh[6].rgb * (3.0 * d.z * d.z - 1.0) + look.sh[7].rgb * (d.x * d.z)
+                + look.sh[8].rgb * (d.x * d.x - d.y * d.y)) * 4.0, vec3<f32>(0.0));
+    }
+    let y = d.y;
+    let second = 1.875 * (y * y - 1.0 / 3.0);
+    let up = (0.25 + 0.75 * y + second) * (16.0 / 17.0);
+    let down = (0.25 - 0.75 * y + second) * (16.0 / 17.0);
+    let eq = look.ambient_equator.rgb;
+    return max(eq + (look.ambient_sky.rgb - eq) * up + (look.ambient_ground.rgb - eq) * down, vec3<f32>(0.0));
+}
+
+// The backdrop as the camera sees it through the pixel at `ndc` along
+// `dir`, as fs_background draws it.
+fn pt_background(dir_in: vec3<f32>, ndc: vec2<f32>) -> vec3<f32> {
+    var dir = dir_in;
+    if (g.viewport.z <= 0.0) {
+        dir = g.cam_forward.xyz;
+    }
+    let mode = look.bg_params.x;
+    if (mode > 1.5) {
+        // A level of the picture as fine as one pixel of the view.
+        let angle = select(2.0 * g.viewport.z, 0.002, g.viewport.z <= 0.0) / max(f32(textureDimensions(pt_out).y), 1.0);
+        let width = f32(textureDimensions(hdri_tex).x);
+        let lod = max(log2(max(angle * width / TAU, 1e-6)), 0.0);
+        return textureSampleLevel(hdri_tex, hdri_smp, hdri_uv(dir, look.bg_params.y), lod).rgb * look.bg_params.z;
+    }
+    if (mode > 0.5) {
+        var t = ndc.y * 0.5 + 0.5;
+        if (g.viewport.z > 0.0) {
+            t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
+        }
+        t = pow(t, 1.0 / max(look.bg_params.w, 0.001));
+        return mix(g.bg_bottom.rgb, g.bg_top.rgb, t);
+    }
+    return g.bg_bottom.rgb;
+}
+
+// Toward light `i` (a distant one) from `at`, through a point of the disc it
+// covers, as wide as the key's own size.
+fn pt_distant_toward(i: i32) -> vec3<f32> {
+    let l = look.light_dir[i].xyz;
+    let u = pt_random2();
+    let r = sqrt(u.x) * look.shadow_soft.z;
+    let turn = TAU * u.y;
+    let f = pt_frame(l);
+    return normalize(l + f[0] * (r * cos(turn)) + f[1] * (r * sin(turn)));
+}
+
+// The light reaching a surface point straight from every light and sent
+// toward `v`, with `start` just off the surface (on the side `geo` faces).
+fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let scatters = any(b.scatter != vec3<f32>(0.0));
+    let count = light_count();
+    for (var i = 0; i < count; i++) {
+        var l: vec3<f32>;
+        var far: f32;
+        var strength: vec3<f32>;
+        var weight = 1.0;
+        var softbox = pt_is_softbox(i);
+        if (softbox) {
+            let u = pt_random2();
+            let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
+                + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
+            let to = q - at;
+            let d = length(to);
+            l = to / max(d, 1e-9);
+            far = d * 0.999;
+            let facing = -dot(l, pt_softbox_facing(i));
+            if (facing <= 0.0) {
+                continue;
+            }
+            let pdf = pt_softbox_pdf(i, d, facing);
+            strength = pt_softbox_radiance(i) / pdf;
+            weight = pt_mis(pdf, pt_eval(b, v, l).a);
+        } else {
+            l = pt_distant_toward(i);
+            far = pt.params.w;
+            // The colour carries pi: the light a perfect mirror of the
+            // whole sky would see from it.
+            strength = look.light_color[i].rgb * PT_PI;
+        }
+        let nl = dot(b.n, l);
+        let wraps = scatters && nl > -b.wrap;
+        let facing = dot(geo, l) > 0.0;
+        if (!wraps && (nl <= 0.0 || !facing)) {
+            continue;
+        }
+        // Past the surface's own horizon it shadows itself.
+        var lit = vec3<f32>(0.0);
+        if (facing) {
+            lit = pt_visibility(start, l, far);
+        }
+        if (nl > 0.0 && facing) {
+            // A shadow as dark as the lighting's Shadow strength makes it,
+            // as the viewport has it: a studio's bounce cards lift it.
+            let shade = mix(vec3<f32>(1.0), lit, look.light_params.z);
+            sum += pt_eval(b, v, l).rgb * strength * shade * weight;
+        }
+        if (wraps) {
+            // Scattered light gets a little past the terminator, as
+            // `light_sample` has it: what a wrapped Lambert gets over the
+            // plain one.
+            let wrapped = saturate((nl + b.wrap) / (1.0 + b.wrap));
+            var given = look.light_color[i].rgb;
+            if (softbox) {
+                let c = look.light_pos[i].xyz - at;
+                given *= look.light_up[i].w / max(dot(c, c), 1e-12);
+            }
+            let seen = mix(vec3<f32>(1.0), lit, b.scatter_shadow);
+            sum += given * seen * max(wrapped - saturate(nl), 0.0) * b.scatter;
+        }
+    }
+    return sum;
+}
+
+// The floor seen by a bounce: the backdrop's colour, darker where the key's
+// shadow falls on it (as ray.wgsl's `hit_light` has it).
+fn pt_floor_light(at: vec3<f32>) -> vec3<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    var color = g.bg_bottom.rgb;
+    if (look.bg_params.x > 1.5) {
+        color = ambient(up) * 0.5;
+    }
+    var lit = 1.0;
+    if (light_count() > 0 && look.light_dir[0].y > 0.0) {
+        lit = select(0.0, 1.0, pt_clear(at + up * pt_offset(at), pt_distant_toward(0), pt.params.w));
+    }
+    return color * mix(1.0, lit, look.floor.w);
+}
+
+// How dark the floor is at `at` (0..1, by how much of the lights and the
+// sky the model takes from it, as fs_floor has it), from one traced ray
+// toward each light and one toward the sky: in colour, for light through resin.
+fn pt_floor_dark(at: vec3<f32>) -> vec3<f32> {
+    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let start = at + up * pt_offset(at);
+    var given = 0.0;
+    var reaching = vec3<f32>(0.0);
+    let count = light_count();
+    for (var i = 0; i < count; i++) {
+        let w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
+        if (w <= 0.0) {
+            continue;
+        }
+        given += w;
+        var l: vec3<f32>;
+        var far = pt.params.w;
+        if (pt_is_softbox(i)) {
+            let u = pt_random2();
+            let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
+                + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
+            let to = q - start;
+            far = length(to) * 0.999;
+            l = to / max(far, 1e-9);
+        } else {
+            l = pt_distant_toward(i);
+        }
+        if (l.y <= 0.0) {
+            reaching += vec3<f32>(w);
+        } else {
+            reaching += w * pt_visibility(start, l, far);
+        }
+    }
+    var lit = vec3<f32>(1.0);
+    if (given > 0.0) {
+        lit = 1.0 - (1.0 - reaching / given) * look.floor.w;
+    }
+    let open = pt_visibility(start, pt_cosine(up, pt_random2()), pt.params.w);
+    return saturate(1.0 - lit * open) * floor_fade(at);
+}
+
+// ---- the pass ---------------------------------------------------------------------
+
+@compute @workgroup_size(8, 8)
+fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(pt_out);
+    if (id.x >= size.x || id.y >= size.y) {
+        return;
+    }
+    let pixel = id.xy;
+    pt_seed(pixel, u32(pt.params.x));
+    let transparent = pt.params.z > 0.5;
+    let reach = pt.params.w;
+    let most = u32(pt.params.y);
+    let clamp_indirect = pt.more.x;
+    let finish = u32(look.matcap_params.z + 0.5);
+
+    // The pixel's line of sight (the view is moved a fraction of a pixel
+    // each sample, which smooths the edges as the samples add up).
+    let ndc = vec2<f32>((f32(pixel.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) / f32(size.y) * 2.0);
+    let near = pt.unproject * vec4<f32>(ndc, 1.0, 1.0);
+    let mid = pt.unproject * vec4<f32>(ndc, 0.5, 1.0);
+    var origin = near.xyz / near.w;
+    var dir = normalize(mid.xyz / mid.w - origin);
+    // How wide the ray is: one pixel, growing with distance in perspective.
+    let perspective = g.viewport.z > 0.0;
+    var width = select(2.0 * look.cam_params.x / f32(size.y), 0.0, perspective);
+    var spread = select(0.0, 2.0 * g.viewport.z / f32(size.y), perspective);
+
+    var light = vec3<f32>(0.0);
+    var carried = vec3<f32>(1.0);
+    var alpha = 0.0;
+    // Only bent through glass since the camera: what lies beyond is what
+    // the camera sees there (the backdrop, the floor as it shows).
+    var seen = true;
+    // The ray left a matte surface (it sees the sky's light), and how likely
+    // it was picked (0 when it was not picked by a surface lit straight
+    // from the lights, so a softbox it meets counts in full).
+    var matte = false;
+    var picked_pdf = 0.0;
+    // Inside resin, which tints what crosses it.
+    var inside = false;
+
+    for (var bounce = 0u; bounce <= most; bounce++) {
+        let h = pt_meet(origin, dir, reach);
+        let far = select(reach, h.t, h.kind != 0u);
+        // The light straight from the softboxes, for a ray a surface sent
+        // out: the camera does not see the lights themselves.
+        if (!seen) {
+            let count = light_count();
+            for (var i = 0; i < count; i++) {
+                if (!pt_is_softbox(i)) {
+                    continue;
+                }
+                let t = pt_softbox_hit(i, origin, dir, far);
+                if (t > 0.0) {
+                    var weight = 1.0;
+                    if (picked_pdf > 0.0) {
+                        let facing = -dot(dir, pt_softbox_facing(i));
+                        weight = pt_mis(picked_pdf, pt_softbox_pdf(i, t, facing));
+                    }
+                    var add = carried * pt_softbox_radiance(i) * weight;
+                    if (clamp_indirect > 0.0 && bounce > 1u) {
+                        add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+                    }
+                    light += add;
+                }
+            }
+        }
+        if (inside && h.kind != 0u) {
+            // Tinted by the resin crossed: Beer and Lambert.
+            let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));
+            carried *= pow(tint, vec3<f32>(h.t / max(look.finish.v[0].w, 1e-5)));
+        }
+
+        // Nothing: the world beyond.
+        if (h.kind == 0u) {
+            var beyond: vec3<f32>;
+            if (seen) {
+                if (bounce == 0u) {
+                    beyond = select(pt_background(dir, ndc), vec3<f32>(0.0), transparent);
+                } else {
+                    beyond = backdrop(dir);
+                }
+            } else if (matte) {
+                beyond = pt_sky(dir);
+            } else {
+                beyond = environment(dir, 0.0);
+            }
+            var add = carried * beyond;
+            if (clamp_indirect > 0.0 && bounce > 1u) {
+                add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+            }
+            light += add;
+            break;
+        }
+        width += spread * h.t;
+
+        // The floor.
+        if (h.kind == 2u) {
+            if (!seen) {
+                var add = carried * pt_floor_light(h.at);
+                if (clamp_indirect > 0.0 && bounce > 1u) {
+                    add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+                }
+                light += add;
+                break;
+            }
+            // The shadow catcher: the backdrop darkened where the model
+            // takes light from the floor, and the model reflected in it.
+            let dark = pt_floor_dark(h.at);
+            var behind = vec3<f32>(0.0);
+            if (!transparent) {
+                behind = select(backdrop(dir), pt_background(dir, ndc), bounce == 0u);
+            }
+            behind *= 1.0 - dark;
+            let up = vec3<f32>(0.0, 1.0, 0.0);
+            let fade = floor_fade(h.at);
+            let k = look.floor_more.z * (0.3 + 0.7 * pow5(1.0 - saturate(-dir.y))) * fade;
+            var mirrored = vec3<f32>(0.0);
+            if (k > 0.0) {
+                // Blurred as the floor is rough.
+                let u = pt_random2();
+                let blur = look.floor_more.w * look.floor_more.w * 0.3 * sqrt(u.x);
+                let f = pt_frame(up);
+                let r0 = reflect(dir, up);
+                mirrored = normalize(r0 + f[0] * (blur * cos(TAU * u.y)) + f[1] * (blur * sin(TAU * u.y)));
+            }
+            let start = h.at + up * pt_offset(h.at);
+            if (k > 0.0 && mirrored.y > 0.0 && !pt_clear(start, mirrored, reach)) {
+                // The model shows in it: the path carries on into it.
+                light += carried * behind * (1.0 - k);
+                if (bounce == 0u) {
+                    alpha = pt_max3(dark) + k * (1.0 - pt_max3(dark));
+                }
+                carried *= k;
+                origin = start;
+                dir = mirrored;
+                seen = false;
+                matte = false;
+                picked_pdf = 0.0;
+                continue;
+            }
+            light += carried * behind;
+            if (bounce == 0u) {
+                alpha = pt_max3(dark);
+            }
+            break;
+        }
+
+        // The model.
+        if (bounce == 0u) {
+            alpha = 1.0;
+        }
+        let v = -dir;
+        let s = pt_surface(h, v, pixel, width);
+        let lifted = h.at + h.geo * pt_offset(h.at);
+        let sunk = h.at - h.geo * pt_offset(h.at);
+
+        // Resin: glass, unless the ray is scattered by its milkiness.
+        let resin = finish == PT_RESIN;
+        let haze = saturate(look.finish.v[1].x);
+        if (resin && !(h.front && pt_random() < haze)) {
+            let frost = saturate(look.finish.v[1].w);
+            let rough = saturate(1.0 - look.finish.v[1].y);
+            let a = max(max(rough * rough, 0.0078125), 0.3 * frost);
+            let n = s.n;
+            let m = pt_visible_normal(n, v, a, pt_random2());
+            let eta = select(1.5, 1.0 / 1.5, h.front);
+            let reflects = pt_fresnel_dielectric(saturate(dot(v, m)), eta);
+            // The key's glint on the glass: the reflection lit straight from
+            // the distant lights, which no bounce can meet.
+            if (h.front) {
+                var glint = vec3<f32>(0.0);
+                let count = light_count();
+                for (var i = 0; i < count; i++) {
+                    if (pt_is_softbox(i)) {
+                        continue;
+                    }
+                    let l = pt_distant_toward(i);
+                    let nl = dot(n, l);
+                    if (nl > 0.0 && dot(h.geo, l) > 0.0) {
+                        let shade = mix(1.0, select(0.0, 1.0, pt_clear(lifted, l, reach)), look.light_params.z);
+                        let hv = normalize(l + v);
+                        let nv = max(dot(n, v), 1e-4);
+                        let f = pt_fresnel_dielectric(saturate(dot(v, hv)), 1.0 / 1.5);
+                        glint += look.light_color[i].rgb * PT_PI
+                            * (f * d_ggx(saturate(dot(n, hv)), a) * v_smith(nv, nl, a) * nl * shade);
+                    }
+                }
+                var add = carried * glint;
+                if (clamp_indirect > 0.0 && bounce > 0u) {
+                    add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+                }
+                light += add;
+            }
+            var next: vec3<f32>;
+            if (pt_random() < reflects) {
+                next = reflect(-v, m);
+                if (dot(next, h.geo) <= 0.0) {
+                    break;
+                }
+                origin = lifted;
+                seen = false;
+            } else {
+                next = refract(-v, m, eta);
+                if (dot(next, next) < 0.5 || dot(next, h.geo) >= 0.0) {
+                    break;
+                }
+                origin = sunk;
+                inside = h.front;
+            }
+            carried *= pt_g1(abs(dot(n, next)), a);
+            dir = next;
+            matte = false;
+            // Its own glint came from the lights already; a softbox it
+            // meets is light no other way finds.
+            picked_pdf = 0.0;
+            spread = max(spread, a);
+            continue;
+        }
+
+        // An opaque surface: the finish's colour and gloss here.
+        var m: MaterialSample;
+        if (resin) {
+            // A milky resin scatters light back out in its colour.
+            m = material(s, look.finish.v[0].rgb);
+            m.smoothness = look.finish.v[1].y;
+        } else {
+            m = pt_material(s, finish);
+        }
+        var dim = m.dim;
+        var given_off = select(m.emission, vec3<f32>(0.0), resin);
+        if (look.glow.v[2].x > 0.5) {
+            // The glow gives off light, which lights the rest of the model.
+            let glow = finish_glow(s, look.glow);
+            given_off = given_off * glow.dim + glow.emission;
+            dim *= glow.dim;
+        }
+        var add = carried * given_off;
+        carried *= dim;
+        let b = pt_bsdf(m, v, h.geo);
+        add += carried * pt_direct(b, h.at, lifted, h.geo, v);
+        if (clamp_indirect > 0.0 && bounce > 0u) {
+            add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+        }
+        light += add;
+
+        // On, in a direction the surface scatters light into.
+        let next = pt_sample(b, v);
+        if (dot(next.dir, h.geo) <= 0.0) {
+            break;
+        }
+        let f = pt_eval(b, v, next.dir);
+        if (f.a <= 0.0) {
+            break;
+        }
+        carried *= f.rgb / f.a;
+        origin = lifted;
+        dir = next.dir;
+        seen = false;
+        matte = !next.glossy;
+        picked_pdf = f.a;
+        spread = max(spread, select(0.3, b.a, next.glossy));
+        inside = false;
+
+        // Paths that carry little light end early, the rest carry more.
+        if (bounce >= 3u) {
+            let keep = clamp(pt_max3(carried), 0.05, 0.95);
+            if (pt_random() > keep) {
+                break;
+            }
+            carried /= keep;
+        }
+    }
+    if (any(light != light) || any(abs(light) > vec3<f32>(1e30))) {
+        light = vec3<f32>(0.0);
+    }
+    textureStore(pt_out, pixel, vec4<f32>(max(light, vec3<f32>(0.0)), alpha));
+}

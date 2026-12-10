@@ -499,6 +499,12 @@ impl Rays {
         pass.dispatch_workgroups(outputs.size.0.div_ceil(8), outputs.size.1.div_ceil(8), 1);
     }
 
+    /// What the rays meet, once `prepare` has built it: the path tracer
+    /// traces against it too (path.rs).
+    pub fn scene(&self) -> Option<&wgpu::Tlas> {
+        self.tlas.as_ref().map(|(tlas, _)| tlas)
+    }
+
     /// Lets go of what the rays met, once a render is done with it: a dense
     /// model's acceleration structures take a good deal of the card's memory.
     pub fn release(&mut self) {

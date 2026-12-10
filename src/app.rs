@@ -186,12 +186,13 @@ pub struct Args {
     /// Render Picture to this PNG, then close (see app/still.rs); with
     /// `render_scale` times the window's size, `render_samples` samples,
     /// `render_transparent` no backdrop and `render_no_rays` without ray
-    /// tracing.
+    /// tracing, or `render_path` path traced.
     pub render_picture: Option<PathBuf>,
     pub render_scale: Option<u32>,
     pub render_samples: Option<u32>,
     pub render_transparent: bool,
     pub render_no_rays: bool,
+    pub render_path: bool,
     /// Import this picture as a matcap and shade with it, by the routine
     /// under Import Matcap (for visual checks; no file box is opened).
     pub demo_matcap: Option<PathBuf>,

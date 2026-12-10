@@ -32,11 +32,43 @@ pub struct Settings {
     /// Trace the picture's light with the graphics card's ray tracing
     /// (render/ray.rs), on a card that has it.
     pub ray_traced: bool,
+    /// With `ray_traced`: trace all of it, every bounce from the camera on,
+    /// as Cycles does (render/path.rs).
+    pub path_traced: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { scale: 2, samples: 256, transparent: false, ray_traced: true }
+        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true }
+    }
+}
+
+/// How a render's light is worked out, as the card offers it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Lighting {
+    /// As the viewport draws it.
+    Viewport,
+    /// The viewport's picture with traced shadows, bounced light and reflections.
+    RayTraced,
+    /// Every bounce of light traced from the camera on.
+    PathTraced,
+}
+
+impl Settings {
+    pub fn lighting(&self) -> Lighting {
+        match (self.ray_traced, self.path_traced) {
+            (false, _) => Lighting::Viewport,
+            (true, false) => Lighting::RayTraced,
+            (true, true) => Lighting::PathTraced,
+        }
+    }
+
+    pub fn set_lighting(&mut self, lighting: Lighting) {
+        (self.ray_traced, self.path_traced) = match lighting {
+            Lighting::Viewport => (false, false),
+            Lighting::RayTraced => (true, false),
+            Lighting::PathTraced => (true, true),
+        };
     }
 }
 
@@ -130,14 +162,39 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                 "Leave the backdrop out: the PNG is see-through wherever the model is not, ready to put on any background.",
             );
             if still.rays {
-                tip(
-                    theme::checkbox(ui, &mut s.ray_traced, "Ray Traced", ACCENT()),
-                    "Traces real light for the picture: soft shadows from every light, light bounced off the model and the floor, the model reflected in itself, and the view through resin bent as glass bends it. Each sample takes longer; 256 samples or more give clean soft shadows.",
-                );
+                theme::heading(ui, "Lighting");
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let choices = [
+                        (Lighting::Viewport, "Viewport", "Lights the picture as the viewport does: the quickest."),
+                        (
+                            Lighting::RayTraced,
+                            "Ray Traced",
+                            "The viewport's picture with real soft shadows from every light, light bounced once off the model and the floor, the model reflected in itself, and the view through resin bent as glass bends it.",
+                        ),
+                        (
+                            Lighting::PathTraced,
+                            "Path Traced",
+                            "Traces all the light, as Blender's Cycles does: light bounces many times between the model and the floor, creases fill with soft bounced light, reflections show the model's own finish, and resin is real glass. The slowest and the most real; 256 samples or more for a clean picture. Pictures with paint or depth of field are ray traced for now.",
+                        ),
+                    ];
+                    let w = theme::row_width(ui, choices.len(), 4.0);
+                    for (lighting, label, what) in choices {
+                        let active = (s.lighting() == lighting).then_some(ACCENT());
+                        let button = theme::button(ui, w, label, ButtonStyle { active, height: 24.0, ..Default::default() });
+                        if tip(button, what).clicked() {
+                            s.set_lighting(lighting);
+                        }
+                    }
+                });
             }
         });
         let (width, height) = still.size();
-        let traced = if still.rays && still.settings.ray_traced { ", ray traced" } else { "" };
+        let traced = match (still.rays, still.settings.lighting()) {
+            (true, Lighting::RayTraced) => ", ray traced",
+            (true, Lighting::PathTraced) => ", path traced",
+            _ => "",
+        };
         theme::hint(ui, &format!("{width} x {height} PNG, {} samples{traced}, saved to Pictures\\Sculpt", still.settings.samples));
 
         let (label, style) = match still.progress {

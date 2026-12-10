@@ -148,6 +148,7 @@ pub static COMMANDS: &[Command] = &[
             number("samples", "How many samples to refine over, 1 or more (16, 64, 256 or 1024 are the card's). Default: the card's setting (256)."),
             flag("transparent", "Leave the backdrop out: the PNG is see-through where the model is not."),
             flag("ray_traced", "Trace real light, on a graphics card that has ray tracing. Default: the card's setting."),
+            flag("path_traced", "Trace all the light, every bounce, as Blender's Cycles does (slowest, most real; implies ray_traced). Off with ray_traced on gives the quicker ray traced picture. Default: the card's setting."),
             text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
         ],
     },

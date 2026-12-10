@@ -26,6 +26,7 @@ pub mod lut;
 pub use ltc::integral as ltc_integral;
 mod mips;
 pub mod paint;
+mod path;
 mod pipelines;
 pub mod flash;
 pub mod groups;
@@ -393,7 +394,13 @@ fn sync_paint(
 /// card that traces them (ray.rs).
 fn shape_usage(gpu: &Gpu) -> wgpu::BufferUsages {
     let rays = if gpu.rays { wgpu::BufferUsages::BLAS_INPUT } else { wgpu::BufferUsages::empty() };
-    groups::READ | rays
+    groups::READ | rays | traced_usage(gpu)
+}
+
+/// What a mesh's normals, curvature and faces are made for besides drawing,
+/// on a card that traces rays: copied into the path tracer's pool (path.rs).
+fn traced_usage(gpu: &Gpu) -> wgpu::BufferUsages {
+    if gpu.rays { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() }
 }
 
 fn index_buffer(gpu: &Gpu, corners: &[u32]) -> wgpu::Buffer {
@@ -506,10 +513,16 @@ pub struct Renderer {
     /// Set while drawing a render with Ray Traced on: on a card that traces
     /// rays (`Gpu::rays`), its shadows and light come from them (ray.rs).
     pub ray_traced: bool,
+    /// Set while drawing a render with Path Traced on: on a card that
+    /// traces rays, the whole picture's light is traced (path.rs).
+    pub path_traced: bool,
     /// The ray pass, made the first time a render asks for it, and whether
     /// that was tried (a card refusing its shader is not asked again).
     rays: Option<ray::Rays>,
     rays_tried: bool,
+    /// The path tracing pass, the same way.
+    path: Option<path::Path>,
+    path_tried: bool,
     /// What the main pass reads in place of the rays' outputs while there
     /// are none.
     ray_none: wgpu::TextureView,
@@ -867,8 +880,11 @@ impl Renderer {
             steady: false,
             transparent: false,
             ray_traced: false,
+            path_traced: false,
             rays: None,
             rays_tried: false,
+            path: None,
+            path_tried: false,
             ray_none: device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("no rays"),
@@ -1005,10 +1021,23 @@ impl Renderer {
         self.rays.is_some()
     }
 
+    /// The path tracing pass, made the first time a render asks for it.
+    /// Whether there is one.
+    fn ensure_path(&mut self, gpu: &Gpu) -> bool {
+        if self.path.is_none() && !self.path_tried && gpu.rays {
+            self.path_tried = true;
+            self.path = path::Path::new(&gpu.device);
+        }
+        self.path.is_some()
+    }
+
     /// Lets go of what rays were traced against, once a render is done.
     pub fn release_rays(&mut self) {
         if let Some(rays) = &mut self.rays {
             rays.release();
+        }
+        if let Some(path) = &mut self.path {
+            path.release();
         }
     }
 
@@ -1077,9 +1106,9 @@ impl Renderer {
         let buffers = MeshBuffers {
             uid: mesh.uid,
             positions: make("positions", bytemuck::cast_slice(&mesh.positions), vertex | shape_usage(gpu)),
-            normals: make("normals", bytemuck::cast_slice(&mesh.normals), vertex),
+            normals: make("normals", bytemuck::cast_slice(&mesh.normals), vertex | traced_usage(gpu)),
             mask: make("mask", bytemuck::cast_slice(&mesh.mask), vertex),
-            curv: make("curvature", bytemuck::cast_slice(curv), vertex),
+            curv: make("curvature", bytemuck::cast_slice(curv), vertex | traced_usage(gpu)),
             indices: index_buffer(gpu, &shown),
             index_count: shown.len() as u32,
             visibility: mesh.visibility_version(),
@@ -1107,7 +1136,9 @@ impl Renderer {
         if outgrown {
             let room = count + count / 2;
             let vertex = wgpu::BufferUsages::VERTEX;
-            let make = |label, data: &[u8], stride: u64| roomy_buffer(gpu, label, data, room as u64 * stride, vertex);
+            let make = |label, data: &[u8], stride: u64| {
+                roomy_buffer(gpu, label, data, room as u64 * stride, vertex | traced_usage(gpu))
+            };
             let positions: &[u8] = bytemuck::cast_slice(&mesh.positions);
             buffers.positions = roomy_buffer(gpu, "positions", positions, room as u64 * 12, vertex | shape_usage(gpu));
             buffers.normals = make("normals", bytemuck::cast_slice(&mesh.normals), 12);
@@ -1228,7 +1259,7 @@ impl Renderer {
         // shadows'. What they meet is built here, ahead of the frame.
         let material = ray::hit_material(settings, globals.base_color);
         let traced = lit
-            && self.ray_traced
+            && (self.ray_traced || self.path_traced)
             && self.ensure_rays(gpu)
             && self.rays.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count(), material);
         let occlusion = lit && settings.ambient_occlusion && !traced;
@@ -1258,13 +1289,23 @@ impl Renderer {
             && items.iter().zip(&painted).any(|(i, &p)| {
                 p && self.meshes.get(&i.mesh).is_some_and(|m| upload.back_depth_for(m.table.iter().copied()))
             });
-        let plastic = lit && (surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
+        // A render with Path Traced on (path.rs): the whole picture's light
+        // traced, in place of every pass below up to the post effects. Paint
+        // and depth of field are not traced yet: those pictures are ray
+        // traced as before.
+        let path = traced
+            && self.path_traced
+            && !settings.depth_of_field
+            && !painted.contains(&true)
+            && self.ensure_path(gpu)
+            && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count());
+        let plastic = lit && !path && (surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
         // The view through resin is traced too when the picture may have some.
-        let through = traced && (surface == pipelines::SURFACE_RESIN || painted_lure);
+        let through = traced && !path && (surface == pipelines::SURFACE_RESIN || painted_lure);
         // The floor (floor.rs), under lit shading only: it is the lights'
         // shadow. Its reflection is the model drawn a second time.
         let floor = lit && look.floor[0] > 0.5;
-        let reflect = floor && look.floor_more[2] > 0.0;
+        let reflect = floor && look.floor_more[2] > 0.0 && !path;
         let source = lit.then(|| env_source(globals, look, opts));
         let mut post_params = post_params(globals, look, settings, self.transparent);
         post_params.extras[3] = self.lut_size as f32;
@@ -1275,6 +1316,7 @@ impl Renderer {
         }
         let mut key = self.scene_key(size, globals, look, opts, items, source.as_ref(), &post_params);
         key.push(&(traced as u32));
+        key.push(&(path as u32));
         // A picture that changes frame after frame is in motion: its costlier
         // parts (the soft shadow's taps, the occlusion's, the softboxes'
         // highlights) are drawn the cheaper way meanwhile, and the first
@@ -1396,7 +1438,7 @@ impl Renderer {
         // Depth of field: sets its lens, or puts its textures away if off.
         self.post.focus(gpu, settings, globals, look.cam_params[1], sample as f32 * GOLDEN_ANGLE);
 
-        if traced {
+        if traced && !path {
             let targets = self.targets.as_mut().unwrap();
             if targets.rays.is_none() {
                 targets.rays = Some(ray::Outputs::new(gpu, targets.size));
@@ -1570,11 +1612,11 @@ impl Renderer {
                 draw_items(&mut pass, &runs, cull, None);
             }
         }
-        if cavity || occlusion || traced {
+        if (cavity || occlusion || traced) && !path {
             // The floor too, for the occlusion where the model meets it.
             helper_pass(encoder, "normals prepass", &targets.gbuf, &self.pipe_prepass, floor);
         }
-        if traced {
+        if traced && !path {
             // The rays, from every pixel the prepass drew (ray.rs).
             let inputs = ray::Inputs {
                 globals: &self.globals,
@@ -1597,7 +1639,27 @@ impl Renderer {
             self.post.occlusion(encoder);
         }
 
-        {
+        if path {
+            // The path tracer's picture, where the viewport pass's would go
+            // (path.rs).
+            let out = match (sample, &targets.refine) {
+                (1.., Some(buffers)) => &buffers.sample,
+                _ => &targets.scene,
+            };
+            let inputs = path::Inputs {
+                globals: &self.globals,
+                look: &self.look,
+                env: &self.env.view,
+                env_sampler: &self.env.sampler,
+                hdri: &self.env.hdri_view,
+                hdri_sampler: &self.env.hdri_sampler,
+                dfg: &self.dfg,
+            };
+            let params = path::params(&globals.view_proj, sample, self.transparent);
+            if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
+                tracer.trace(gpu, encoder, &inputs, scene, &params, out, size);
+            }
+        } else {
             // With no backdrop, the picture starts as black marked as not
             // model, so the model's smoothed outline blends with nothing; the
             // reflections and the resin still see the backdrop.
