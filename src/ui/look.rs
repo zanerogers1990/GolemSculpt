@@ -196,6 +196,25 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
                 },
             );
         }
+
+        theme::heading(ui, "Oil Slick");
+        tip(
+            theme::slider(ui, "Oil Slick", &mut o.look.oil_slick, 0.0..=1.0, percent),
+            tips,
+            "A thin film over the finish, as oil on water or heat-tinted steel and titanium: rainbow colours in its shine that shift as you turn it. Strongest on glossy metal.",
+        );
+        if o.look.oil_slick > 0.0 {
+            tip(
+                theme::slider(ui, "Film Colour", &mut o.look.oil_colour, 0.0..=1.0, percent),
+                tips,
+                "How thick the film is, which picks its colours: straw and bronze, then purple and blue (heat-blued steel near 40%), then gold, pink and green.",
+            );
+            tip(
+                theme::slider(ui, "Swirl", &mut o.look.oil_swirl, 0.0..=1.0, percent),
+                tips,
+                "How much the colours wander over the surface: none for an even heat tint, high for swirls of oil.",
+            );
+        }
     }
 
     theme::heading(ui, "Glow");

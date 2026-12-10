@@ -585,7 +585,7 @@ fn pt_bsdf(m: MaterialSample, s: Surface, v: vec3<f32>, geo: vec3<f32>, least_a:
     b.n = n;
     let metallic = saturate(m.metallic);
     b.diffuse = m.albedo * (1.0 - metallic);
-    b.f0 = mix(vec3<f32>(0.04), m.albedo, metallic);
+    b.f0 = film_f0(s, dot(n, v), mix(vec3<f32>(0.04), m.albedo, metallic));
     let rough = saturate(1.0 - m.smoothness);
     let a = max(rough * rough, 0.0078125);
     if (look.layers.z > 0.0) {

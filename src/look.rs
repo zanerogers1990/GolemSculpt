@@ -1588,6 +1588,20 @@ pub struct Look {
     /// The fog's colour: what it gives back of the light it scatters.
     #[serde(default = "fog_color")]
     pub fog_color: Rgb,
+    /// A thin film over the finish (not resin), as oil on water or the
+    /// oxide on heat-blued steel and anodised titanium: its reflection takes
+    /// on colours that shift with the angle. 0 none, 1 full.
+    #[serde(default)]
+    pub oil_slick: f32,
+    /// How thick the film is, 0 to 1: which colours it shows, as steel's
+    /// tempering colours go (straw, bronze, purple, blue by about 0.4, pale
+    /// blue), then on to gold, magenta, blue again and green.
+    #[serde(default = "oil_colour")]
+    pub oil_colour: f32,
+    /// How much the film's thickness wanders over the surface, in swirls:
+    /// 0 an even film (heat tint), 1 an oil slick.
+    #[serde(default = "oil_swirl")]
+    pub oil_swirl: f32,
 }
 
 /// Which way a brushed surface's grooves run.
@@ -1634,6 +1648,20 @@ fn one() -> f32 {
 fn lacquer_gloss() -> f32 {
     0.9
 }
+
+fn oil_colour() -> f32 {
+    0.4
+}
+
+fn oil_swirl() -> f32 {
+    0.5
+}
+
+/// The film's thickness, in nanometres, at the two ends of Colour (which
+/// goes as its 1.5th power, so the first colours, each a few nanometres
+/// apart, get more of the slider than the later ones).
+const FILM_THINNEST: f32 = 25.0;
+const FILM_THICKEST: f32 = 260.0;
 
 fn fog_spread() -> f32 {
     1.0
@@ -1776,6 +1804,9 @@ impl Default for Look {
             fog_spread: fog_spread(),
             fog_toward: fog_toward(),
             fog_color: fog_color(),
+            oil_slick: 0.0,
+            oil_colour: oil_colour(),
+            oil_swirl: oil_swirl(),
         }
     }
 }
@@ -1940,6 +1971,10 @@ pub struct LookUniform {
     /// Its middle (xyz), and its colour (`fog_color`, rgb).
     pub fog_at: [f32; 4],
     pub fog_color: [f32; 4],
+    /// A thin film over the finish (`oil_slick`): x how much (0 none), y how
+    /// thick in nanometres, z how much that wanders (0 to 1), w how fine its
+    /// swirls are (per world unit).
+    pub film: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2321,6 +2356,12 @@ impl Look {
                 BrushedWay::Around => 2.0,
             };
             u.layers = [clamp01(self.lacquer), clamp01(self.lacquer_gloss), clamp01(self.brushed), way];
+            if self.oil_slick > 0.0 {
+                let thick = FILM_THINNEST + (FILM_THICKEST - FILM_THINNEST) * clamp01(self.oil_colour).powf(1.5);
+                // Swirls a few to the model's size.
+                let fine = 4.0 / self.size_of(0.0, f).max(1e-3);
+                u.film = [clamp01(self.oil_slick), thick, clamp01(self.oil_swirl), fine];
+            }
         }
         if self.fog > 0.0 && f.scene_min.is_finite() && f.scene_max.is_finite() {
             // A bell of fog round the middle of everything shown, as wide as
@@ -2603,7 +2644,7 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// `lacquer`, `lacquergloss`, `brushed` (0 to 1) and `brushedway`
 /// (follow_shape, straight, around);
 /// `fog`, `fogtoward` (0 to 1), `fogspread` (model sizes) and `fogcolor`
-/// (a grey, 0 to 1);
+/// (a grey, 0 to 1); `oil`, `oilcolour`, `oilswirl` (0 to 1);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -2657,6 +2698,9 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "fog" => look.fog = number.unwrap_or(0.0).clamp(0.0, 1.0),
             "fogspread" => look.fog_spread = number.unwrap_or(1.0).clamp(0.25, 6.0),
             "fogtoward" => look.fog_toward = number.unwrap_or(0.5).clamp(0.0, 0.95),
+            "oil" => look.oil_slick = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "oilcolour" => look.oil_colour = number.unwrap_or(0.4).clamp(0.0, 1.0),
+            "oilswirl" => look.oil_swirl = number.unwrap_or(0.5).clamp(0.0, 1.0),
             "fogcolor" => look.fog_color = [number.unwrap_or(0.95).clamp(0.0, 1.0); 3],
             "brushedway" => {
                 if let Some(way) = BrushedWay::ALL.into_iter().find(|w| w.key() == value) {
@@ -2822,6 +2866,38 @@ mod tests {
         assert!((depth - FOG_DEPTH * 0.25).abs() < 1e-4, "{depth}");
         assert!((u.fog[1] - 48f32.sqrt() * 0.5 * fog_spread()).abs() < 1e-4, "the scene's half diagonal times the spread");
         assert!(u.fog_color[0] < look.fog_color[0], "the colour picker's grey, made linear");
+    }
+
+    #[test]
+    fn an_oil_film_spans_its_thicknesses_and_stays_off_resin_and_old_files() {
+        let mut look: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "shadows": true })).unwrap();
+        assert_eq!((look.oil_slick, look.oil_colour, look.oil_swirl), (0.0, oil_colour(), oil_swirl()));
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            orbit: 0.0,
+            scene_min: Vec3::ZERO,
+            scene_max: Vec3::ONE,
+            model_size: 2.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        look.finish = Finish::None;
+        assert_eq!(look.uniform(&frame).film, [0.0; 4], "off: the shaders skip it");
+        look.oil_slick = 1.0;
+        look.oil_colour = 0.0;
+        assert_eq!(look.uniform(&frame).film[1], FILM_THINNEST);
+        look.oil_colour = 1.0;
+        let u = look.uniform(&frame);
+        assert_eq!((u.film[0], u.film[1]), (1.0, FILM_THICKEST));
+        assert_eq!(u.film[3], 2.0, "two swirls to a model this size");
+        look.finish = Finish::Resin;
+        assert_eq!(look.uniform(&frame).film, [0.0; 4], "resin is glass: no film on it");
     }
 
     #[test]

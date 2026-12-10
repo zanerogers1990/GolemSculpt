@@ -110,6 +110,10 @@ struct Look {
     fog: vec4<f32>,
     fog_at: vec4<f32>,
     fog_color: vec4<f32>,
+    // A thin film over the finish (oil slick, heat tint): x how much (0
+    // none), y how thick in nanometres, z how much that wanders, w how fine
+    // its swirls are (per world unit).
+    film: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;
@@ -834,6 +838,34 @@ fn softbox_glint(s: Surface, n: vec3<f32>, nv: f32, a: f32, f0: vec3<f32>, energ
     return fresnel * (d_ggx(nh, wide) * v_smith(nv, nl, wide) * 3.14159265 * keep * nl) * energy;
 }
 
+// The reflectance of a surface whose own is `f0` under a thin film
+// (look.film), seen at cosine `nv`: light reflected off the film's top and
+// off the surface beneath meets out of step by the trip through the film,
+// and red, green and blue (650, 532 and 450 nm) each add up or cancel by
+// their own amount, so the reflection takes on colours that shift with the
+// angle (Airy's sum of the two, the film of index 2.2 as an oxide is). Its
+// thickness wanders in swirls over the surface as much as the look says.
+fn film_f0(s: Surface, nv_in: f32, f0: vec3<f32>) -> vec3<f32> {
+    if (look.film.x <= 0.0) {
+        return f0;
+    }
+    let nv = saturate(nv_in);
+    var thick = look.film.y;
+    if (look.film.z > 0.0) {
+        thick *= 1.0 + look.film.z * (fbm(s.p * look.film.w) - 0.5) * 1.6;
+    }
+    let index = 2.2;
+    let inside = sqrt(max(1.0 - (1.0 - nv * nv) / (index * index), 0.0));
+    let r0 = (index - 1.0) / (index + 1.0);
+    let top = sqrt(r0 * r0 + (1.0 - r0 * r0) * pow5(1.0 - nv));
+    let under = sqrt(clamp(f0, vec3<f32>(0.0), vec3<f32>(0.999)));
+    let step = 4.0 * 3.14159265 * index * thick * inside / vec3<f32>(650.0, 532.0, 450.0);
+    let c = cos(step);
+    let both = 2.0 * top * under * c;
+    let r = (top * top + under * under + both) / (1.0 + top * top * under * under + both);
+    return mix(f0, saturate(r), look.film.x);
+}
+
 // Physically based shading under the whole rig: ambient from the sky
 // colours or the HDRI, the surroundings reflected through the split-sum
 // table with the second bounce of rough surfaces given back, and each light
@@ -842,7 +874,7 @@ fn softbox_glint(s: Surface, n: vec3<f32>, nv: f32, a: f32, f0: vec3<f32>, energ
 // came from, so the highlight is the BRDF times pi and diffuse has no 1 / pi.
 fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, smoothness: f32, occlusion: f32) -> vec3<f32> {
     let diffuse = albedo * (1.0 - metallic);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let f0 = film_f0(s, dot(n, s.v), mix(vec3<f32>(0.04), albedo, metallic));
     var perceptual_roughness = saturate(1.0 - smoothness);
     var a = max(perceptual_roughness * perceptual_roughness, 0.0078125);
     let nv = max(dot(n, s.v), 1e-4);

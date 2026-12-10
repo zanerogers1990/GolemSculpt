@@ -188,6 +188,7 @@ impl Running {
             "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
             "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,
             "brushed": look.brushed, "brushed_way": look.brushed_way.key(),
+            "oil_slick": look.oil_slick, "oil_colour": look.oil_colour, "oil_swirl": look.oil_swirl,
             "colour": rgb255(o.base_color),
         })
     }
@@ -386,6 +387,15 @@ impl Running {
         }
         if let Some(way) = brushed_way {
             o.look.brushed_way = way;
+        }
+        if let Some(v) = between(args, "oil_slick", 0.0, 1.0) {
+            o.look.oil_slick = v;
+        }
+        if let Some(v) = between(args, "oil_colour", 0.0, 1.0) {
+            o.look.oil_colour = v;
+        }
+        if let Some(v) = between(args, "oil_swirl", 0.0, 1.0) {
+            o.look.oil_swirl = v;
         }
         if let Some(base) = base {
             o.base_color = base;
