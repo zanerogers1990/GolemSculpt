@@ -459,7 +459,7 @@ pub struct MetalPreset {
     pub undulation_size: f32,
 }
 
-pub const METALS: [MetalPreset; 7] = [
+pub const METALS: [MetalPreset; 8] = [
     MetalPreset {
         id: "rust",
         name: "Rust",
@@ -639,6 +639,32 @@ pub const METALS: [MetalPreset; 7] = [
         grain_size: 0.002,
         patch_breakup: 0.0,
         sparkle: 0.15,
+        undulation: 0.0,
+        undulation_size: 0.2,
+    },
+    MetalPreset {
+        id: "verdigris",
+        name: "Verdigris",
+        description: "Garden-statue bronze: an even sea-green patina over everything, deep green in the carving, warm bronze rubbed through on the crests.",
+        metal: [0.55, 0.36, 0.14],
+        metal_smoothness: 0.55,
+        metal_metallic: 0.9,
+        coat_a: [0.07, 0.15, 0.095],
+        coat_b: [0.15, 0.29, 0.19],
+        coat_metallic: 0.0,
+        coat_smoothness: 0.4,
+        wash_color: [0.012, 0.025, 0.016],
+        wash: 0.75,
+        coverage: 0.93,
+        edge_wear: 0.9,
+        patch_size: 0.12,
+        patch_contrast: 1.5,
+        patchiness: 0.35,
+        follows_recesses: 1.0,
+        grain: 0.2,
+        grain_size: 0.003,
+        patch_breakup: 0.0,
+        sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
     },
