@@ -272,12 +272,53 @@ fn a_flick_the_frame_cannot_afford_ends_where_an_unhurried_one_does() {
     }
 }
 
+/// The samples of a frame are one pull (`Stroke::pass_over`): a slow pull
+/// along a straight way, fed four samples a frame as a pen reports them, is
+/// laid in a step a frame and not a step a sample. The tip ends where the
+/// pen did, and the pull is the one a sample a frame makes to within a
+/// twentieth of the ring's radius (it measures about three hundredths, on a
+/// pull two and a half radii long).
+#[test]
+fn the_samples_of_a_frame_are_one_pull() {
+    let run = |a_frame: usize| {
+        let mut mesh = sphere(60_000);
+        let view = view_of(&mesh);
+        let mut sculptor = hook(false);
+        let from = Vec3::new(0.0, 0.0, 0.5);
+        let a = view.project(from).unwrap();
+        let b = view.project(from + Vec3::new(0.25, 0.05, 0.0)).unwrap();
+        // Each sample a small part of a step, and four of them still under one.
+        let path: Vec<Vec2> = (0..=240).map(|i| a.lerp(b, i as f32 / 240.0)).collect();
+        let sample = |i: usize| PointerSample { pos: path[i], pressure: Some(1.0), time: 50.0 + i as f64 / 240.0 };
+        assert!(sculptor.begin(&mut mesh, &view, sample(0), false, false));
+        for i in 1..path.len() {
+            sculptor.sample(&mut mesh, &view, sample(i));
+            if i % a_frame == 0 {
+                sculptor.frame(&mut mesh, &view, 1.0 / 60.0);
+                let _ = mesh.take_dirty();
+            }
+        }
+        sculptor.end(&mut mesh, &view);
+        (mesh.positions, sculptor.dabs_applied, sculptor.last_hit.unwrap())
+    };
+    let (each, each_dabs, each_tip) = run(1);
+    let (framed, framed_dabs, framed_tip) = run(4);
+    let apart = each.iter().zip(&framed).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+    println!("a sample a frame: {each_dabs} steps; four a frame: {framed_dabs} steps; the pulls are {:.4} radii apart at most", apart / RADIUS);
+    assert_eq!(each_dabs, 240, "a step a sample, one sample to a frame");
+    assert_eq!(framed_dabs, 60, "a step a frame, four samples to a frame");
+    assert!(framed_tip.distance(each_tip) < 1e-4, "the tip ended at {framed_tip}, not where the pen did ({each_tip})");
+    assert!(apart < 0.05 * RADIUS, "the pulls are {apart} apart");
+}
+
 /// A pull more than a second behind the pen (a slow pull of many short
-/// samples on a model too heavy to keep up) is laid in fewer, longer steps,
-/// as the dabs of a brush that lays them are spaced wider, instead of a step
-/// for every sample however short: the release does not freeze. The tip
-/// still ends where the pen did, and the pull is much the size of the one
-/// that kept up.
+/// samples on a model too heavy to keep up, the pen wavering from side to
+/// side as it goes, so that no sample lies along the way to the next and
+/// each is a step of its own) is laid in fewer, longer steps, as the dabs of
+/// a brush that lays them are spaced wider, instead of a step for every
+/// sample however short: the release does not freeze. The tip still ends
+/// where the pen did, and the pull is as long as the pen's way, which the
+/// wavering is left out of.
 #[test]
 fn a_pull_far_behind_catches_up_in_longer_steps() {
     let run = |pace: Pace| {
@@ -288,12 +329,19 @@ fn a_pull_far_behind_catches_up_in_longer_steps() {
         let from = Vec3::new(0.0, 0.0, 0.5);
         let a = view.project(from).unwrap();
         let b = view.project(from + Vec3::new(0.25, 0.05, 0.0)).unwrap();
-        // Three hundred samples, each a small part of a step.
-        let path: Vec<Vec2> = (0..=300).map(|i| a.lerp(b, i as f32 / 300.0)).collect();
+        // Three hundred samples, each a small part of a step along the way
+        // and three tenths of a step to one side of it and then the other.
+        let step = SNAKE_STEP * RADIUS * (b - a).length() / Vec3::new(0.25, 0.05, 0.0).length();
+        let aside = (b - a).perp().normalize() * (0.3 * step);
+        let path: Vec<Vec2> = (0..=300)
+            .map(|i| a.lerp(b, i as f32 / 300.0) + if i == 0 { Vec2::ZERO } else if i % 2 == 0 { aside } else { -aside })
+            .collect();
         let sample = |i: usize| PointerSample { pos: path[i], pressure: Some(1.0), time: 50.0 + i as f64 / 240.0 };
         assert!(sculptor.begin(&mut mesh, &view, sample(0), false, false));
         // All before the first frame: as far behind as a stroke can get.
         (1..path.len()).for_each(|i| sculptor.sample(&mut mesh, &view, sample(i)));
+        sculptor.frame(&mut mesh, &view, 1.0 / 60.0);
+        let _ = mesh.take_dirty();
         let widen = sculptor.lag().map_or(1.0, |lag| lag.widen);
         sculptor.end(&mut mesh, &view);
         let fresh = sphere(60_000);
@@ -303,11 +351,12 @@ fn a_pull_far_behind_catches_up_in_longer_steps() {
     let (dabs, tip, moved, _) = run(Pace::Unpaced);
     let (late_dabs, late_tip, late_moved, widen) = run(Pace::Dabs(1));
     println!("kept up: {dabs} steps, moved {moved:.3}; far behind: {late_dabs} steps (widened {widen:.1}), moved {late_moved:.3}");
-    assert_eq!(dabs, 300, "a step a sample, as the pull goes");
-    assert!(widen > 1.5, "300 steps waiting at 60 a second should be laid wider: {widen}");
+    assert_eq!(dabs, 300, "a step a sample, as a pull that wavers goes");
+    assert!(widen > 1.5, "the steps waiting at 60 a second should be laid wider: {widen}");
     assert!(late_dabs * 3 < dabs, "{late_dabs} steps against {dabs}");
     assert!(late_tip.distance(tip) < 1e-4, "the tip ended at {late_tip}, not where the pen did ({tip})");
-    assert!(moved > RADIUS && (late_moved - moved).abs() < 0.25 * moved, "moved {late_moved} against {moved}");
+    let way = Vec3::new(0.25, 0.05, 0.0).length();
+    assert!(moved > RADIUS && (late_moved - way).abs() < 0.15 * way, "moved {late_moved} against {moved}, the way being {way}");
 }
 
 /// What the hold costs: `--bench`'s Snake Hook strokes, each timed with the

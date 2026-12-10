@@ -146,7 +146,11 @@ fn row(
                 let per_frame = STAGES.with(std::cell::Cell::get);
                 let named = prof::Stage::ALL.iter().zip(per_frame).filter(|&(_, ms)| ms >= 0.005 * mean.max(1e-9));
                 let parts: Vec<String> = named.map(|(stage, ms)| format!("{} {ms:.2}", stage.name())).collect();
-                stages.push(format!("{:>10}    r={radius_px:.0}{}: {}", "", if symmetry { "+mirror" } else { "" }, parts.join(", ")));
+                // Dabs a frame, the release's included: how many times a
+                // frame the stages that run once a dab ran.
+                let dabs = sculptor.dabs_applied as f64 / 40.0;
+                let mirrored = if symmetry { "+mirror" } else { "" };
+                stages.push(format!("{:>10}    r={radius_px:.0}{mirrored}: {dabs:.1} dabs, {}", "", parts.join(", ")));
             }
             line += &format!("  {mean:>6.2}/{worst:<6.2}");
             changed.push(format!("{}k", verts / 1000));
