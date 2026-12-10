@@ -20,6 +20,14 @@ use crate::timelapse::rig::Shot;
 const FRAME_BUDGET: Duration = Duration::from_millis(40);
 /// Frames a scripted render lets pass first, so it is of a settled view.
 const SCRIPT_LEAD_IN: u32 = 12;
+/// Stop When Clean: the fewest samples a picture is measured at, and how
+/// unsure a pixel's brightness may still be (path.rs's `NOISE`) with the
+/// denoiser to come and without it, and the share of pixels that may be
+/// unsurer than that.
+const CLEAN_FIRST: u32 = 32;
+const CLEAN_DENOISED: f32 = 0.1;
+const CLEAN_RAW: f32 = 0.03;
+const CLEAN_SHARE: f32 = 0.005;
 
 pub(super) struct StillRun {
     target: Target,
@@ -34,6 +42,11 @@ pub(super) struct StillRun {
     denoise: bool,
     /// With `denoise`: Intel's denoiser (render/oidn.rs), if its files are there.
     intel: bool,
+    /// Stop When Clean, how many samples were asked for, and when the noise
+    /// is next measured (`CLEAN_FIRST`); `samples` drops to where it stops.
+    stop_clean: bool,
+    asked: u32,
+    next_check: u32,
     /// While Intel's denoiser works on a worker thread: its result goes here.
     denoising: Option<Arc<Mutex<Option<Denoised>>>>,
     /// What Intel's denoiser ran on, once it has; or why it could not.
@@ -109,6 +122,7 @@ impl Running {
                 s.path_traced = self.args.render_path && s.ray_traced;
                 s.denoise = !self.args.render_no_denoise;
                 s.intel = !self.args.render_quick_denoise;
+                s.stop_clean = self.args.render_stop_clean;
                 self.start_still(Some(path));
             }
         }
@@ -149,6 +163,9 @@ impl Running {
             path_traced: settings.ray_traced && settings.path_traced && self.gpu.rays,
             denoise: settings.denoise,
             intel: settings.intel,
+            stop_clean: settings.stop_clean,
+            asked: settings.samples.max(1),
+            next_check: CLEAN_FIRST,
             denoising: None,
             intel_ran: None,
             path,
@@ -243,14 +260,19 @@ impl Running {
                         (true, false, _) => ", ray traced".into(),
                         _ => String::new(),
                     };
-                    still.status = format!("Saved {name} ({w} x {h}, {} samples{traced}) in {place}", run.shown);
+                    let samples = if run.shown < run.asked {
+                        format!("{} samples, clean before {}", run.shown, run.asked)
+                    } else {
+                        format!("{} samples", run.shown)
+                    };
+                    still.status = format!("Saved {name} ({w} x {h}, {samples}{traced}) in {place}");
                     still.status_ok = true;
                     if let Some(reply) = &run.reply {
                         Reply::answer(reply, Ok(format!("{} The file is {}.", still.status, run.path.display())));
                     }
                     if self.args.render_picture.is_some() {
                         let seconds = run.started.elapsed().as_secs_f32();
-                        println!("render: {w}x{h}, {} samples{traced}, {seconds:.2} s, in {}", run.shown, run.path.display());
+                        println!("render: {w}x{h}, {samples}{traced}, {seconds:.2} s, in {}", run.path.display());
                         event_loop.exit();
                     }
                 }
@@ -277,6 +299,7 @@ impl Running {
         self.renderer.ray_traced = run.traced;
         self.renderer.path_traced = run.path_traced;
         self.renderer.denoise = run.denoise;
+        self.renderer.measure_noise = run.path_traced && run.stop_clean;
         self.held_time = Some(run.clock);
         let (done, drawn, shown) =
             self.draw_capture(&mut run.target, camera, run.samples, run.transparent, run.samples, FRAME_BUDGET);
@@ -284,8 +307,21 @@ impl Running {
         self.renderer.ray_traced = false;
         self.renderer.path_traced = false;
         self.renderer.denoise = false;
+        self.renderer.measure_noise = false;
         run.drawn += drawn;
         run.shown = shown.min(run.samples);
+        // Stop When Clean: the noise measured now and then, and once little
+        // is left, one sample more is the last (the built-in denoiser runs
+        // as the last sample goes in).
+        if run.path_traced && run.stop_clean && !done && run.shown >= run.next_check {
+            let limit = if run.denoise { CLEAN_DENOISED } else { CLEAN_RAW };
+            if let Some(noisy) = self.renderer.path_noise(&self.gpu, run.target.size, run.shown, limit) {
+                if noisy <= CLEAN_SHARE {
+                    run.samples = run.samples.min(run.shown + 1);
+                }
+            }
+            run.next_check = (run.shown + 16).max(run.shown * 5 / 4);
+        }
         let finished = done || run.drawn >= run.samples.saturating_mul(4);
         let intel = finished && run.for_intel();
         self.doc.still.progress =

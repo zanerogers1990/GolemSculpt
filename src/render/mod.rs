@@ -524,6 +524,10 @@ pub struct Renderer {
     /// Set while drawing a path-traced render that is denoised once it has
     /// all its samples (denoise.rs).
     pub denoise: bool,
+    /// Set while drawing a path-traced render that may stop once it is
+    /// clean: the samples are summed as for the denoiser, so `path_noise`
+    /// can measure them.
+    pub measure_noise: bool,
     /// The ray pass, made the first time a render asks for it, and whether
     /// that was tried (a card refusing its shader is not asked again).
     rays: Option<ray::Rays>,
@@ -890,6 +894,7 @@ impl Renderer {
             ray_traced: false,
             path_traced: false,
             denoise: false,
+            measure_noise: false,
             rays: None,
             rays_tried: false,
             path: None,
@@ -1089,6 +1094,12 @@ impl Renderer {
     /// another frame even if nothing changes.
     pub fn refining(&self) -> bool {
         self.refine_pending
+    }
+
+    /// How much of the path-traced picture of `size` and `samples` samples
+    /// is still noisy (path.rs's `noise`), when its samples were summed.
+    pub fn path_noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32) -> Option<f32> {
+        self.path.as_mut()?.noise(gpu, size, samples, limit)
     }
 
     /// How many samples the picture last drawn into the current target holds.
@@ -1349,6 +1360,7 @@ impl Renderer {
             && self.denoise
             && self.refine_to >= denoise::LEAST_SAMPLES
             && path::Path::can_denoise(&gpu.device, size);
+        let summing = denoising || (path && self.measure_noise && path::Path::can_denoise(&gpu.device, size));
         let plastic = lit && !path &&(surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
         // The view through resin is traced too when the picture may have some.
         let through = traced && !path && (surface == pipelines::SURFACE_RESIN || painted_lure);
@@ -1712,7 +1724,7 @@ impl Renderer {
                 lens = dof::traced_lens(settings);
                 lens[2] = look.cam_params[1];
             }
-            let params = path::params(&globals.view_proj, sample, self.transparent, denoising, lens);
+            let params = path::params(&globals.view_proj, sample, self.transparent, summing, lens);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, path::Variant::of(&look));
             }

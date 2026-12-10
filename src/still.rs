@@ -41,11 +41,23 @@ pub struct Settings {
     /// With `denoise`: Intel's denoiser (render/oidn.rs) where its files
     /// are beside the exe, the built-in one otherwise.
     pub intel: bool,
+    /// With `path_traced`: stop before `samples` once the picture is clean
+    /// (app/still.rs), `samples` being the most it takes.
+    pub stop_clean: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { scale: 2, samples: 256, transparent: false, ray_traced: true, path_traced: true, denoise: true, intel: true }
+        Self {
+            scale: 2,
+            samples: 256,
+            transparent: false,
+            ray_traced: true,
+            path_traced: true,
+            denoise: true,
+            intel: true,
+            stop_clean: true,
+        }
     }
 }
 
@@ -196,6 +208,10 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                     }
                 });
                 if s.lighting() == Lighting::PathTraced {
+                    tip(
+                        theme::checkbox(ui, &mut s.stop_clean, "Stop When Clean", ACCENT()),
+                        "Stops as soon as the picture is clean enough, before the samples above if it gets there sooner: they become the most it takes. A simple scene finishes in a fraction of the time; a hard one (glass, fog, dark corners) still takes them all.",
+                    );
                     tip(
                         theme::checkbox(ui, &mut s.denoise, "Denoise", ACCENT()),
                         "Once every sample is in, smooths away the grain that is left, keeping edges, detail and the finish's pattern sharp: a clean picture from far fewer samples. Off shows the samples as they are.",

@@ -230,6 +230,77 @@ pub struct Path {
     /// picture's size, and the denoiser.
     sums: Option<(wgpu::Buffer, (u32, u32))>,
     denoise: super::denoise::Denoise,
+    /// What measures how much noise is left (`noise`), made the first time.
+    noise: Option<Noise>,
+}
+
+/// The pass that counts a picture's pixels still noisier than a limit
+/// (`NOISE`), its inputs, and where its two counts are read back from.
+struct Noise {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    params: wgpu::Buffer,
+    counts: wgpu::Buffer,
+    read: wgpu::Buffer,
+}
+
+impl Noise {
+    fn new(device: &wgpu::Device) -> Noise {
+        let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("path noise"),
+            entries: &[
+                storage(0, true),
+                storage(1, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("path noise"),
+            source: wgpu::ShaderSource::Wgsl(NOISE.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("path noise"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("path noise"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("cs_noise"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
+        };
+        use wgpu::BufferUsages as U;
+        Noise {
+            pipeline,
+            layout,
+            params: buffer("path noise params", 16, U::UNIFORM | U::COPY_DST),
+            counts: buffer("path noise counts", 8, U::STORAGE | U::COPY_SRC | U::COPY_DST),
+            read: buffer("path noise read", 8, U::MAP_READ | U::COPY_DST),
+        }
+    }
 }
 
 impl Path {
@@ -385,6 +456,7 @@ impl Path {
             copy_layout,
             sums: None,
             denoise: super::denoise::Denoise::new(device),
+            noise: None,
         })
     }
 
@@ -797,6 +869,50 @@ impl Path {
         Some(data)
     }
 
+    /// How much of a picture of `size` and `samples` samples is still noisy:
+    /// of its pixels that show something, the share whose brightness the
+    /// samples so far leave less sure than `limit` (`NOISE`). Needs the
+    /// samples summed (`params`' denoise), as for the denoiser. Waits for
+    /// the card, which has only two numbers to give back.
+    pub fn noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32) -> Option<f32> {
+        let (sums, at) = self.sums.as_ref()?;
+        if *at != size || samples < 2 || !Self::can_denoise(&gpu.device, size) {
+            return None;
+        }
+        let noise = self.noise.get_or_insert_with(|| Noise::new(&gpu.device));
+        let params: [u32; 4] = [size.0, size.1, samples, limit.to_bits()];
+        gpu.queue.write_buffer(&noise.params, 0, bytemuck::cast_slice(&params));
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("path noise"),
+            layout: &noise.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: sums.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: noise.counts.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: noise.params.as_entire_binding() },
+            ],
+        });
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&noise.counts, 0, None);
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&noise.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&noise.counts, 0, &noise.read, 0, 8);
+        gpu.queue.submit([encoder.finish()]);
+        let slice = noise.read.slice(..);
+        let (send, mapped) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).ok()?;
+        mapped.recv().ok()?.ok()?;
+        let counts: [u32; 2] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().ok()?);
+        noise.read.unmap();
+        Some(counts[0] as f32 / counts[1].max(1) as f32)
+    }
+
     /// Puts `light`, denoised by Intel's denoiser, into `target`'s colour.
     pub fn show_light(
         &mut self,
@@ -817,6 +933,45 @@ impl Path {
         self.denoise.release();
     }
 }
+
+/// Counts a picture's noisy pixels from the sums the pass keeps
+/// (`pt_sum`): of each pixel that shows something (its first hits' distances
+/// add up to more than nothing), whether its brightness is still unsure by
+/// more than the limit. Unsure is the standard error of its mean (how far
+/// the samples' average may yet be from where they settle), against the
+/// square root of that average, as Cycles' noise threshold measures it: a
+/// grain in the dark shows as much as a larger one in the light.
+const NOISE: &str = r#"
+struct NoiseParams {
+    size: vec2<u32>,
+    samples: u32,
+    limit: u32,
+};
+
+@group(0) @binding(0) var<storage, read> sums: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> counts: array<atomic<u32>, 2>;
+@group(0) @binding(2) var<uniform> p: NoiseParams;
+
+@compute @workgroup_size(8, 8)
+fn cs_noise(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= p.size.x || id.y >= p.size.y) {
+        return;
+    }
+    let i = (id.y * p.size.x + id.x) * 3u;
+    if (sums[i + 1u].w <= 0.0) {
+        return;
+    }
+    atomicAdd(&counts[1], 1u);
+    let light = sums[i];
+    let n = f32(p.samples);
+    let mean = dot(light.xyz, vec3<f32>(0.2126729, 0.7151522, 0.0721750)) / n;
+    let spread = max(light.w / n - mean * mean, 0.0);
+    let unsure = sqrt(spread / n) / sqrt(max(mean, 0.0) + 1e-3);
+    if (unsure > bitcast<f32>(p.limit)) {
+        atomicAdd(&counts[0], 1u);
+    }
+}
+"#;
 
 const COPY: &str = r#"
 @group(0) @binding(0) var traced: texture_2d<f32>;
@@ -850,6 +1005,9 @@ mod tests {
     fn the_path_shader_is_valid() {
         if let Err(why) = validate(&shader_source()) {
             panic!("{why}");
+        }
+        if let Err(why) = validate(NOISE) {
+            panic!("the noise measure: {why}");
         }
     }
 

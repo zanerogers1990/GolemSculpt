@@ -726,6 +726,9 @@ impl Running {
         if let Some(intel) = flag(args, "intel_denoiser") {
             settings.intel = intel;
         }
+        if let Some(stop) = flag(args, "stop_when_clean") {
+            settings.stop_clean = stop;
+        }
         if let Some(path_traced) = flag(args, "path_traced") {
             settings.path_traced = path_traced;
             settings.ray_traced |= path_traced;
