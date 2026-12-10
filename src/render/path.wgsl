@@ -798,6 +798,30 @@ fn pt_fresnel_dielectric(c: f32, eta: f32) -> f32 {
 
 // ---- light ----------------------------------------------------------------------
 
+// The world a glossy bounce sees, read as blurred as the bounce's own spread
+// of directions allows (filtered importance sampling, Colbert and Krivanek):
+// a direction picked with a small chance stands for a wide patch of the
+// sky, more so in the early samples. Read sharp, a picture's small bright
+// panels are found only now and then, and show as speckles that crawl when
+// the camera moves. The blur narrows as the samples add up, so the picture
+// still comes to the sharp reflection.
+fn pt_environment(dir: vec3<f32>, pdf: f32) -> vec3<f32> {
+    if (look.env_params.x <= 0.5 || pdf <= 0.0) {
+        return environment(dir, 0.0);
+    }
+    let size = vec2<f32>(textureDimensions(hdri_tex));
+    let samples = max(pt.params.x + 1.0, 1.0);
+    // The patch of sky this sample stands for, over one texel's (on average).
+    let footprint = 1.0 / (samples * pdf);
+    let texel = 4.0 * PT_PI / (size.x * size.y);
+    // Never sharper than `environment` reads it for the pixel.
+    let pixel = select(2.0 * g.viewport.z / max(g.viewport.y, 1.0), 0.002, g.viewport.z <= 0.0) * 3.0;
+    let least = max(log2(pixel * size.x / TAU), 0.0);
+    let lod = max(0.5 * log2(footprint / texel), least);
+    return textureSampleLevel(hdri_tex, hdri_smp, hdri_uv(dir, look.bg_params.y), lod).rgb
+        * look.bg_params.z * look.env_params.y;
+}
+
 // The sky's light from one direction: the ambient light narrowed back, so a
 // matte surface averaging it over an open sky gets exactly `ambient` again
 // (as ray.wgsl's `sky_light`).
@@ -1607,7 +1631,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             } else if (matte) {
                 beyond = pt_sky(dir);
             } else {
-                beyond = environment(dir, 0.0);
+                beyond = pt_environment(dir, picked_pdf);
             }
             var add = carried * beyond;
             if (clamp_indirect > 0.0 && bounce > 1u) {
