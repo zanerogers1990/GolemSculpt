@@ -128,9 +128,29 @@ struct ObjectRef {
     pad: [u32; 2],
 }
 
+/// Which build of the pass a picture needs: its finish and whether the glow
+/// is on are fixed in each (`PT_FINISH`, `PT_GLOW` in path.wgsl), so the
+/// card's compiler leaves out the code of every other finish. A pass with
+/// less to hold runs more pixels side by side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    pub finish: u32,
+    pub glow: bool,
+}
+
+impl Variant {
+    pub fn of(look: &crate::look::LookUniform) -> Variant {
+        Variant { finish: look.matcap_params[2].round().max(0.0) as u32, glow: look.glow.v[2][0] > 0.5 }
+    }
+}
+
 /// The path tracing pass.
 pub struct Path {
-    pipeline: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    /// The builds made so far, and those the card refused.
+    pipelines: Vec<(Variant, wgpu::ComputePipeline)>,
+    refused: Vec<Variant>,
     inputs: wgpu::BindGroupLayout,
     own: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
@@ -217,15 +237,6 @@ impl Path {
             bind_group_layouts: &[Some(&inputs), Some(&own)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("path tracing"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("cs_path"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-
         // The copy into the picture: one triangle over it, each pixel read as is.
         let copy_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("path copy"),
@@ -279,7 +290,53 @@ impl Path {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Some(Path { pipeline, inputs, own, params, pool: None, out: None, copy, copy_layout })
+        Some(Path {
+            module,
+            layout,
+            pipelines: Vec::new(),
+            refused: Vec::new(),
+            inputs,
+            own,
+            params,
+            pool: None,
+            out: None,
+            copy,
+            copy_layout,
+        })
+    }
+
+    /// Makes the build of the pass `variant` needs, unless it is made
+    /// already: gives back whether the card took it (a picture it refuses
+    /// is left to the hybrid pass). The first picture of a finish waits the
+    /// moment this takes; the build is kept for the next.
+    pub fn ready(&mut self, device: &wgpu::Device, variant: Variant) -> bool {
+        if self.pipelines.iter().any(|(v, _)| *v == variant) {
+            return true;
+        }
+        if self.refused.contains(&variant) {
+            return false;
+        }
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let constants = [("PT_FINISH", variant.finish as f64), ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 })];
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("path tracing"),
+            layout: Some(&self.layout),
+            module: &self.module,
+            entry_point: Some("cs_path"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                // The pass shares no memory between its pixels.
+                zero_initialize_workgroup_memory: false,
+            },
+            cache: None,
+        });
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            log::warn!("the path tracing pass for {variant:?} could not be made: {e}");
+            self.refused.push(variant);
+            return false;
+        }
+        self.pipelines.push((variant, pipeline));
+        true
     }
 
     /// Copies the normals, curvature and faces of every mesh among `items`
@@ -384,8 +441,10 @@ impl Path {
         params: &PathParams,
         target: &wgpu::TextureView,
         size: (u32, u32),
+        variant: Variant,
     ) {
         let Some(pool) = &self.pool else { return };
+        let Some((_, pipeline)) = self.pipelines.iter().find(|(v, _)| *v == variant) else { return };
         let device = &gpu.device;
         if self.out.as_ref().is_none_or(|(_, s)| *s != size) {
             let view = device
@@ -441,7 +500,7 @@ impl Path {
         {
             let mut pass =
                 encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path trace"), timestamp_writes: None });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &read, &[]);
             pass.set_bind_group(1, &own, &[]);
             pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
@@ -570,6 +629,14 @@ mod tests {
             ..Default::default()
         }))
         .expect("device");
-        assert!(Path::new(&device).is_some(), "the path tracing pass was refused");
+        let mut path = Path::new(&device).expect("the path tracing pass was refused");
+        // Every finish (resin is 6), with the glow and without.
+        for finish in 0..=6 {
+            for glow in [false, true] {
+                let started = std::time::Instant::now();
+                assert!(path.ready(&device, Variant { finish, glow }), "finish {finish}, glow {glow} refused");
+                println!("finish {finish}, glow {glow}: made in {:.0?}", started.elapsed());
+            }
+        }
     }
 }

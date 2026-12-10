@@ -58,9 +58,38 @@ struct ObjectRef {
 
 const PT_PI: f32 = 3.14159265;
 
+// The finish (look.matcap_params.z) and whether the glow is on, fixed for
+// each pipeline (path.rs makes one for each it meets): the card's compiler
+// then leaves out every other finish's code, and the pass, holding less,
+// runs more pixels at once.
+override PT_FINISH: u32 = 0u;
+override PT_GLOW: bool = false;
+
 // ---- random numbers ---------------------------------------------------------
 
+// Not plain random numbers: each pixel's samples spread their choices
+// evenly over all there is to choose (an Owen-scrambled Sobol sequence,
+// Burley's "Practical Hash-based Owen Scrambling", 2020, as Cycles has
+// it), so a picture clears with fewer samples than with random ones. Each
+// choice a path makes (a point on a light, a bounce's direction) is a
+// "dimension" of its own: its pairs of numbers spread evenly over the
+// square for each pixel, independent of every other dimension's and every
+// other pixel's.
+
+// The pixel's own scrambling, the sample's number, the next dimension.
 var<private> pt_rng: u32;
+var<private> pt_index: u32;
+var<private> pt_dim: u32;
+
+// How many dimensions each bounce may use: more than any uses (3 lights,
+// a lobe, a direction, an ending), so one bounce's never take another's.
+const PT_DIMS_PER_BOUNCE: u32 = 16u;
+
+// The least roughness (GGX alpha) of a highlight seen past a matte bounce.
+const PT_SOFTEN: f32 = 0.3;
+
+// The bounce from which paths carrying little light may end.
+const PT_ROULETTE_FROM: u32 = 2u;
 
 // A PCG hash: a well mixed number from any number.
 fn pt_hash(x: u32) -> u32 {
@@ -69,21 +98,68 @@ fn pt_hash(x: u32) -> u32 {
     return (w >> 22u) ^ w;
 }
 
-// Starts the pixel's numbers for this sample: different for every pixel
-// and every sample.
+// Starts the pixel's numbers for this sample.
 fn pt_seed(pixel: vec2<u32>, sample: u32) {
-    pt_rng = pt_hash(pixel.x ^ pt_hash(pixel.y ^ pt_hash(sample + 0x9E3779B9u)));
+    pt_rng = pt_hash(pixel.x ^ pt_hash(pixel.y + 0x9E3779B9u));
+    pt_index = sample;
+    pt_dim = 0u;
+}
+
+// The bounce's dimensions start here, whatever the bounces before used.
+fn pt_bounce_dims(bounce: u32) {
+    pt_dim = 1u + bounce * PT_DIMS_PER_BOUNCE;
+}
+
+// Owen scrambling of a number in 0..1 (as 32 bits): its halves swapped or
+// not, each half's halves swapped or not, and so on, as `seed` says (Nathan
+// Vegdahl's hash, the better of the Laine-Karras kind).
+fn pt_owen(x_in: u32, seed: u32) -> u32 {
+    var x = reverseBits(x_in);
+    x ^= x * 0x3d20adeau;
+    x += seed;
+    x *= (seed >> 16u) | 1u;
+    x ^= x * 0x05526c56u;
+    x ^= x * 0x53a22864u;
+    return reverseBits(x);
+}
+
+// The Sobol sequence's second dimension (its first is the bits reversed).
+fn pt_sobol1(i_in: u32) -> u32 {
+    var i = i_in;
+    var v = 0x80000000u;
+    var x = 0u;
+    loop {
+        if (i == 0u) {
+            break;
+        }
+        if ((i & 1u) != 0u) {
+            x ^= v;
+        }
+        i >>= 1u;
+        v ^= v >> 1u;
+    }
+    return x;
+}
+
+// This dimension's sample number, its samples shuffled for this pixel.
+fn pt_shuffled() -> vec2<u32> {
+    let seed = pt_hash(pt_rng ^ pt_hash(pt_dim + 0x68bc21ebu));
+    pt_dim += 1u;
+    return vec2<u32>(pt_owen(pt_index, seed), seed);
 }
 
 // The next number in 0..1.
 fn pt_random() -> f32 {
-    pt_rng = pt_hash(pt_rng);
-    return f32(pt_rng >> 8u) / 16777216.0;
+    let s = pt_shuffled();
+    return f32(pt_owen(reverseBits(s.x), pt_hash(s.y ^ 0xa511e9b3u)) >> 8u) / 16777216.0;
 }
 
+// The next pair, spread evenly over the square.
 fn pt_random2() -> vec2<f32> {
-    let a = pt_random();
-    return vec2<f32>(a, pt_random());
+    let s = pt_shuffled();
+    let x = pt_owen(reverseBits(s.x), pt_hash(s.y ^ 0xa511e9b3u));
+    let y = pt_owen(pt_sobol1(s.x), pt_hash(s.y ^ 0x63d83595u));
+    return vec2<f32>(f32(x >> 8u), f32(y >> 8u)) / 16777216.0;
 }
 
 // ---- directions -------------------------------------------------------------
@@ -187,7 +263,7 @@ fn pt_clear(start: vec3<f32>, dir: vec3<f32>, far: f32) -> bool {
 // milkiness, as a studio renderer lets light through glass (KeyShot's way;
 // the light is not bent, so glass casts a coloured shadow, not caustics).
 fn pt_visibility(start: vec3<f32>, dir: vec3<f32>, far: f32) -> vec3<f32> {
-    if (u32(look.matcap_params.z + 0.5) != PT_RESIN) {
+    if (PT_FINISH != PT_RESIN) {
         return select(vec3<f32>(0.0), vec3<f32>(1.0), pt_clear(start, dir, far));
     }
     let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));
@@ -381,7 +457,11 @@ struct PtBsdf {
     p_sheen: f32,
 };
 
-fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>) -> PtBsdf {
+// `least_a` the least roughness a highlight may have here: highlights seen
+// only by way of a matte bounce are blurred, which costs little of the look
+// and keeps the paths that find a light by a pinpoint highlight from
+// leaving sparkles (as Cycles' Filter Glossy does).
+fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>, least_a: f32) -> PtBsdf {
     var b: PtBsdf;
     // A bumped normal facing away from the eye shades as one just facing it.
     var n = normalize(m.normal);
@@ -394,12 +474,12 @@ fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>) -> PtBsdf {
     b.diffuse = m.albedo * (1.0 - metallic);
     b.f0 = mix(vec3<f32>(0.04), m.albedo, metallic);
     let rough = saturate(1.0 - m.smoothness);
-    b.a = max(rough * rough, 0.0078125);
+    b.a = max(max(rough * rough, 0.0078125), least_a);
     let nv = max(dot(n, v), 1e-4);
-    let dfg = dfg_lookup(nv, rough);
+    let dfg = dfg_lookup(nv, sqrt(b.a));
     b.energy = 1.0 + b.f0 * (1.0 / max(dfg.y, 1e-3) - 1.0);
     b.sheen = max(m.sheen_amount, 0.0);
-    b.sheen_a = clamp(sqrt(2.0 / (max(m.sheen_power, 0.0) + 2.0)), 0.0078125, 1.0);
+    b.sheen_a = max(clamp(sqrt(2.0 / (max(m.sheen_power, 0.0) + 2.0)), 0.0078125, 1.0), least_a);
     b.scatter = m.scatter_color;
     b.wrap = m.scatter_wrap;
     b.scatter_shadow = m.scatter_shadow;
@@ -741,7 +821,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     let reach = pt.params.w;
     let most = u32(pt.params.y);
     let clamp_indirect = pt.more.x;
-    let finish = u32(look.matcap_params.z + 0.5);
+    let finish = PT_FINISH;
 
     // The pixel's line of sight (the view is moved a fraction of a pixel
     // each sample, which smooths the edges as the samples add up).
@@ -768,8 +848,11 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     var picked_pdf = 0.0;
     // Inside resin, which tints what crosses it.
     var inside = false;
+    // Highlights are blurred (past a matte bounce).
+    var least_a = 0.0;
 
     for (var bounce = 0u; bounce <= most; bounce++) {
+        pt_bounce_dims(bounce);
         let h = pt_meet(origin, dir, reach);
         let far = select(reach, h.t, h.kind != 0u);
         // The light straight from the softboxes, for a ray a surface sent
@@ -959,7 +1042,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         var dim = m.dim;
         var given_off = select(m.emission, vec3<f32>(0.0), resin);
-        if (look.glow.v[2].x > 0.5) {
+        if (PT_GLOW) {
             // The glow gives off light, which lights the rest of the model.
             let glow = finish_glow(s, look.glow);
             given_off = given_off * glow.dim + glow.emission;
@@ -967,7 +1050,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         var add = carried * given_off;
         carried *= dim;
-        let b = pt_bsdf(m, v, h.geo);
+        let b = pt_bsdf(m, v, h.geo, least_a);
         add += carried * pt_direct(b, h.at, lifted, h.geo, v);
         if (clamp_indirect > 0.0 && bounce > 0u) {
             add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
@@ -989,11 +1072,16 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         seen = false;
         matte = !next.glossy;
         picked_pdf = f.a;
+        if (matte) {
+            least_a = max(least_a, PT_SOFTEN);
+        }
         spread = max(spread, select(0.3, b.a, next.glossy));
         inside = false;
 
-        // Paths that carry little light end early, the rest carry more.
-        if (bounce >= 3u) {
+        // Paths that carry little light end early, the rest carry more
+        // (from the second bounce: as clear a picture as from the third,
+        // sooner).
+        if (bounce >= PT_ROULETTE_FROM) {
             let keep = clamp(pt_max3(carried), 0.05, 0.95);
             if (pt_random() > keep) {
                 break;

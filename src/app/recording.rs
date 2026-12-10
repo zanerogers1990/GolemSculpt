@@ -653,6 +653,10 @@ impl Running {
         let started = Instant::now();
         self.renderer.swap_side(&mut target.side);
         let (mut done, mut drawn) = (false, 0);
+        // The sample before this one: waited for instead of the one just
+        // sent, so the card has the next sample to start on while this
+        // one is made ready, and never stands idle between them.
+        let mut previous: Option<wgpu::SubmissionIndex> = None;
         while !done && drawn < draws.max(1) {
             // Each sample goes out as its own batch of work: the renderer's
             // settings are shared with the window's frame, and each batch
@@ -668,13 +672,15 @@ impl Running {
                 &self.doc.opts,
                 &self.recording.items,
             );
-            self.gpu.queue.submit([encoder.finish()]);
+            let sent = self.gpu.queue.submit([encoder.finish()]);
             drawn += 1;
             done = !self.renderer.refining();
             if !done && budget != Duration::MAX {
                 // Waited for, so the budget is the graphics card's time and
                 // not only the time to hand it the work.
-                let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+                if let Some(before) = previous.replace(sent) {
+                    let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(before), timeout: None });
+                }
                 if started.elapsed() >= budget {
                     break;
                 }

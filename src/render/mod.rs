@@ -1298,6 +1298,7 @@ impl Renderer {
             && !settings.depth_of_field
             && !painted.contains(&true)
             && self.ensure_path(gpu)
+            && self.path.as_mut().unwrap().ready(&gpu.device, path::Variant::of(look))
             && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count());
         let plastic = lit && !path && (surface == 1 || surface == pipelines::SURFACE_RESIN || painted_lure);
         // The view through resin is traced too when the picture may have some.
@@ -1657,7 +1658,7 @@ impl Renderer {
             };
             let params = path::params(&globals.view_proj, sample, self.transparent);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
-                tracer.trace(gpu, encoder, &inputs, scene, &params, out, size);
+                tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, path::Variant::of(&look));
             }
         } else {
             // With no backdrop, the picture starts as black marked as not

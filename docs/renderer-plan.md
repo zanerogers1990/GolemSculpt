@@ -115,7 +115,7 @@ Work happens on branch `pathtrace` in `.claude/worktrees/pathtrace`, following t
 
 New files `render/path.rs` and `render/path.wgsl`. Shared files get only call-ins.
 
-- **Every pixel's light is traced, from the camera on.** For each sample, a compute pass traces a ray per pixel from the (jittered) camera. At each surface it meets, it lights the point from every light and bounces on. Up to 8 bounces, with Russian roulette after the third. The result goes where the raster pass's sample went, so refinement (`refine.rs`), bloom, the tone curve and the LUT work unchanged.
+- **Every pixel's light is traced, from the camera on.** For each sample, a compute pass traces a ray per pixel from the (jittered) camera. At each surface it meets, it lights the point from every light and bounces on. Up to 8 bounces, with Russian roulette from the second. The result goes where the raster pass's sample went, so refinement (`refine.rs`), bloom, the tone curve and the LUT work unchanged.
 - **The surfaces are the finishes themselves.** At a hit the pass builds the same `Surface` that `mesh_surface` builds for a pixel: object-space pattern position, scale, axes, smooth normal, curvature, surface grain. Then it calls `surface_material`, so clay, metal, wood and plastic patterns show in bounces and reflections too. One pipeline per finish (the `FINISH` override), made the first time a finish is rendered.
 - **Smooth normals and curvature at hits.** For every object in the picture, the mesh's normals, curvature and faces are copied once per render into shared storage buffers, with a table of where each object starts. A hit reads its triangle's three corners from them. The faces buffer must be the one the acceleration structure was built from, so primitive indices match.
 - **One material model.** Diffuse + GGX specular (F0 from metallic), the finish's sheen as a second, sharper lobe, and its scatter as wrapped diffuse. The lobe is picked by estimated Fresnel weight. Light from each light is sampled directly every bounce: softboxes as rectangles, distant lights as discs as wide as their size.
@@ -125,6 +125,22 @@ New files `render/path.rs` and `render/path.wgsl`. Shared files get only call-in
 - **Paint.** Painted objects fall back to the Phase 4 hybrid until stage 1b reads the paint composite at hits.
 - **Card setting.** Render Picture's "Ray Traced" tick becomes a three-way **Lighting** choice: *Viewport* (the raster render), *Ray Traced* (Phase 4) and *Path Traced* (new, the default on cards with ray queries). There is also `--render-path` for scripted runs, and `path_traced` on the agent's `look` command.
 - **Tests.** Shader validated with naga (as `ray.rs` does). A GPU test, ignored by default, renders a lit sphere and checks it converges: brighter facing the key, no NaNs, and the energy of a white furnace scene staying at 1. Times at 1M, 5M and 10M triangles go in `bench_render`.
+
+**Speed pass (2026-12-09), measured.** Oni (clay, 1280x800, 1024 samples, RTX 4090), scored by error against a 16,384-sample render:
+
+| Change | Time | Error | Kept |
+|---|---|---|---|
+| Stage 1 as first built | 3.96 s | 4.26e-3 | |
+| Owen-scrambled Sobol numbers (Burley 2020), dimensions fixed per bounce | same | -8% | yes |
+| Highlights past a matte bounce at least alpha 0.3 (Filter Glossy) | same | -16% | yes |
+| One light picked per bounce past the first | no faster | +36% | no |
+| One pipeline per finish and glow (`PT_FINISH`, `PT_GLOW` overrides): the compiler leaves out the other finishes, so registers drop and more pixels run at once | 3.76 → 1.65 s | identical picture | yes |
+| Still renders wait for the sample before last, not the last: the card never idles between samples (fixed cost 0.48 → 0.23 ms per sample) | in the line above | same | yes |
+| Russian roulette from bounce 2 (from 3) | 1.65 → 1.50 s | same | yes |
+| Russian roulette from bounce 1 | 1.24 s | +5% | no, darker hollows get noisier |
+| Workgroups 8x4, 16x8, 16x16, 32x2 | 8x8 is fastest | | 8x8 |
+
+Together: 1.50 s at 3.67e-3, against 3.96 s at 4.26e-3 before, so about 3.5 times sooner to the same noise. Each finish's pipeline takes 0.5-1 s to make the first time it is rendered in a session.
 
 ### Stage 1b: paint at hits
 
