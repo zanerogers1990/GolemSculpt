@@ -1165,16 +1165,26 @@ impl Mesh {
     /// wait for the frame's [`Self::flush_normals`]. They are left for that
     /// to do again, with what hangs on them (the renderer's copy, curvature).
     ///
-    /// Every vertex there, whether or not its leaf has moved since that flush:
-    /// a vertex that has not moved beside a leaf that has still turns, and
-    /// which vertices share a leaf has nothing to do with the mirror, so
-    /// going by the leaves let mirror twins read different normals. Summed in
-    /// double as every normal is, so a vertex and its mirror twin agree.
+    /// Every vertex there whose normal can have turned since that flush,
+    /// which is every vertex of the leaves the flush has still to do
+    /// (`pending_normals`: the leaves a dab reached and their neighbours, so a
+    /// vertex that has not moved beside one that has is among them). The
+    /// leaves come from the ring, not from a dab's own list of leaves, which
+    /// has nothing to do with the mirror: going by that let mirror twins read
+    /// different normals. A leaf nothing has moved in or beside since the
+    /// flush has the normals the flush gave it, and working them out again
+    /// would give the same ones: the first dab of a frame, which is most
+    /// dabs of a slow stroke, has nothing to bring up to date at all. Summed
+    /// in double as every normal is, so a vertex and its mirror twin agree.
     pub fn refresh_normals_within(&mut self, center: Vec3, radius: f32) {
+        if !self.pending_normals.any() {
+            return;
+        }
         let _timed = prof::scope(prof::Stage::Refresh);
         let r2 = radius * radius;
         let mut stale = Vec::new();
         self.bvh.leaves_in_sphere(center, radius, &mut stale);
+        stale.retain(|&l| self.pending_normals.get(l as usize));
         stale.sort_unstable();
         stale.dedup();
         let (positions, indices, vt, bvh) = (&self.positions, &self.indices, &self.vt, &self.bvh);
