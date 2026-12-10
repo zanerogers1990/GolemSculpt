@@ -8,7 +8,7 @@
 use super::super::{Command, Kind, Setting};
 use super::{choice, flag, number, text};
 
-pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cinematic", "golden", "moody", "dramatic"];
+pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cinematic", "golden", "moody", "dramatic", "strip_studio", "rim_strips", "neon_strips", "top_bar"];
 pub const FINISHES: &[&str] = &["none", "lure", "metal", "clay", "wood", "resin"];
 pub const TONEMAPS: &[&str] = &["pbr_neutral", "agx", "aces", "neutral", "none"];
 

@@ -64,9 +64,14 @@ pub struct LightingPreset {
     /// hard source casts crisp shadows, a big softbox soft ones. The shadow
     /// is crisp where it meets what casts it and softens with distance.
     pub light_size: f32,
+    /// Each light's softbox as the preset shapes it, in degrees across and
+    /// up as seen from the subject (key, fill, rim, kicker, top); none for
+    /// the usual shapes from `light_size` (`softbox`). Long thin ones are
+    /// strip lights: on metal they show as clean lines along the form.
+    pub boxes: Option<[(f32, f32); 5]>,
 }
 
-pub const LIGHTING: [LightingPreset; 8] = [
+pub const LIGHTING: [LightingPreset; 12] = [
     LightingPreset {
         id: "studio",
         name: "Studio",
@@ -84,6 +89,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.75,
         reflection: 0.6,
         light_size: 6.0,
+        boxes: None,
     },
     LightingPreset {
         id: "softclay",
@@ -102,6 +108,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.35,
         reflection: 0.4,
         light_size: 14.0,
+        boxes: None,
     },
     LightingPreset {
         id: "highkey",
@@ -120,6 +127,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.25,
         reflection: 0.8,
         light_size: 16.0,
+        boxes: None,
     },
     LightingPreset {
         id: "vibrant",
@@ -138,6 +146,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.7,
         reflection: 0.7,
         light_size: 6.0,
+        boxes: None,
     },
     LightingPreset {
         id: "cinematic",
@@ -156,6 +165,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.9,
         reflection: 0.5,
         light_size: 4.0,
+        boxes: None,
     },
     LightingPreset {
         id: "golden",
@@ -174,6 +184,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 0.85,
         reflection: 0.6,
         light_size: 3.0,
+        boxes: None,
     },
     LightingPreset {
         id: "moody",
@@ -192,6 +203,7 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 1.0,
         reflection: 0.25,
         light_size: 5.0,
+        boxes: None,
     },
     LightingPreset {
         id: "dramatic",
@@ -210,6 +222,83 @@ pub const LIGHTING: [LightingPreset; 8] = [
         shadow_strength: 1.0,
         reflection: 0.2,
         light_size: 2.0,
+        boxes: None,
+    },
+    LightingPreset {
+        id: "strip_studio",
+        name: "Strip Studio",
+        description: "Tall strip lights either side in a dark studio - clean lines of light down metal and glossy forms.",
+        lights: [
+            light(-55.0, 15.0, 1.00, 0.97, 0.93, 1.5),
+            light(65.0, 10.0, 0.93, 0.96, 1.00, 0.55),
+            light(170.0, 35.0, 1.00, 1.00, 1.00, 1.2),
+            light(-135.0, 5.0, 1.00, 0.97, 0.93, 0.8),
+            light(0.0, 80.0, 1.00, 1.00, 1.00, 0.25),
+        ],
+        ambient_sky: [0.025, 0.025, 0.03],
+        ambient_equator: [0.012, 0.012, 0.012],
+        ambient_ground: [0.004, 0.004, 0.004],
+        shadow_strength: 0.9,
+        reflection: 0.08,
+        light_size: 8.0,
+        boxes: Some([(9.0, 75.0), (7.0, 75.0), (70.0, 7.0), (6.0, 70.0), (80.0, 10.0)]),
+    },
+    LightingPreset {
+        id: "rim_strips",
+        name: "Rim Strips",
+        description: "Two strip lights behind the model draw bright edges round a dark form - silhouettes and spines.",
+        lights: [
+            light(-125.0, 12.0, 1.00, 0.98, 0.95, 1.7),
+            light(125.0, 12.0, 0.95, 0.97, 1.00, 1.6),
+            light(180.0, 45.0, 1.00, 1.00, 1.00, 0.7),
+            light(-30.0, 20.0, 1.00, 0.97, 0.93, 0.22),
+            light(0.0, 85.0, 1.00, 1.00, 1.00, 0.1),
+        ],
+        ambient_sky: [0.015, 0.015, 0.02],
+        ambient_equator: [0.008, 0.008, 0.008],
+        ambient_ground: [0.003, 0.003, 0.003],
+        shadow_strength: 1.0,
+        reflection: 0.05,
+        light_size: 8.0,
+        boxes: Some([(8.0, 80.0), (8.0, 80.0), (60.0, 8.0), (10.0, 60.0), (60.0, 10.0)]),
+    },
+    LightingPreset {
+        id: "neon_strips",
+        name: "Neon Strips",
+        description: "A teal strip on one side and a magenta one on the other, out of the dark - sci-fi and biomechanical.",
+        lights: [
+            light(-100.0, 10.0, 0.20, 0.90, 1.00, 1.6),
+            light(100.0, 10.0, 1.00, 0.25, 0.70, 1.4),
+            light(180.0, 40.0, 0.90, 0.90, 1.00, 0.6),
+            light(-20.0, 15.0, 0.30, 0.85, 1.00, 0.2),
+            light(0.0, 85.0, 0.80, 0.80, 1.00, 0.1),
+        ],
+        ambient_sky: [0.02, 0.015, 0.035],
+        ambient_equator: [0.01, 0.008, 0.015],
+        ambient_ground: [0.004, 0.003, 0.006],
+        shadow_strength: 1.0,
+        reflection: 0.06,
+        light_size: 8.0,
+        boxes: Some([(8.0, 80.0), (8.0, 80.0), (60.0, 8.0), (8.0, 60.0), (60.0, 10.0)]),
+    },
+    LightingPreset {
+        id: "top_bar",
+        name: "Top Bar",
+        description: "A long bar of light above and in front, as in a car studio - a bright line along every top edge.",
+        lights: [
+            light(0.0, 55.0, 1.00, 0.98, 0.95, 1.6),
+            light(0.0, -15.0, 0.95, 0.97, 1.00, 0.25),
+            light(180.0, 20.0, 1.00, 1.00, 1.00, 1.0),
+            light(-90.0, 5.0, 1.00, 0.98, 0.95, 0.45),
+            light(0.0, 88.0, 1.00, 1.00, 1.00, 0.2),
+        ],
+        ambient_sky: [0.025, 0.025, 0.03],
+        ambient_equator: [0.012, 0.012, 0.012],
+        ambient_ground: [0.004, 0.004, 0.004],
+        shadow_strength: 0.9,
+        reflection: 0.08,
+        light_size: 8.0,
+        boxes: Some([(90.0, 10.0), (80.0, 8.0), (80.0, 6.0), (6.0, 60.0), (60.0, 12.0)]),
     },
 ];
 
@@ -1922,9 +2011,13 @@ pub struct Frame {
 const SOFTBOX_DISTANCE: f32 = 3.0;
 
 /// The softbox light `i` of a preset is, in degrees across and up as seen
-/// from the subject: the key as the preset's light size, the fill a bank
-/// twice that, the rim and kicker tall strips, the top a wide overhead.
+/// from the subject: as the preset shapes it, or else the key as the
+/// preset's light size, the fill a bank twice that, the rim and kicker tall
+/// strips, the top a wide overhead.
 fn softbox(preset: &LightingPreset, i: usize) -> (f32, f32) {
+    if let Some(boxes) = preset.boxes {
+        return boxes[i.min(4)];
+    }
     let s = preset.light_size;
     match i {
         0 => (s, s),
@@ -2722,6 +2815,37 @@ mod tests {
         assert!((depth - FOG_DEPTH * 0.25).abs() < 1e-4, "{depth}");
         assert!((u.fog[1] - 48f32.sqrt() * 0.5 * fog_spread()).abs() < 1e-4, "the scene's half diagonal times the spread");
         assert!(u.fog_color[0] < look.fog_color[0], "the colour picker's grey, made linear");
+    }
+
+    #[test]
+    fn a_strip_preset_makes_long_thin_softboxes_the_way_it_says() {
+        let strips = LIGHTING.iter().position(|p| p.id == "strip_studio").unwrap();
+        let bar = LIGHTING.iter().position(|p| p.id == "top_bar").unwrap();
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            scene_min: Vec3::splat(-1.0),
+            scene_max: Vec3::splat(1.0),
+            model_size: 2.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        let size = |u: &LookUniform, i: usize| {
+            (Vec3::from_slice(&u.light_side[i][..3]).length(), Vec3::from_slice(&u.light_up[i][..3]).length())
+        };
+        let u = Look { lighting: strips, ..Look::default() }.uniform(&frame);
+        let (across, up) = size(&u, 0);
+        assert!(up > across * 5.0, "the key stands as a tall strip: {across} by {up}");
+        let u = Look { lighting: bar, ..Look::default() }.uniform(&frame);
+        let (across, up) = size(&u, 0);
+        assert!(across > up * 5.0, "the key lies as a long bar: {across} by {up}");
+        // The presets from before keep their shapes from the light's size.
+        assert!(LIGHTING[..8].iter().all(|p| p.boxes.is_none()));
     }
 
     #[test]

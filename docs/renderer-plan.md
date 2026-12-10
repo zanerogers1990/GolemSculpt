@@ -225,6 +225,17 @@ Zane said "start fog" on 2026-12-09. Fog is a Look setting under Lighting: Fog, 
   - Fog low by the floor (height falloff).
 - `--look fog=0.35,fogtoward=0.8,fogspread=1,fogcolor=0.95` for scripted pictures. The agent's `environment` command takes `fog`, `fog_spread`, `fog_toward_lights`, `fog_colour`.
 
+### Stage 2e: dark presets with strip lights
+
+Four lighting presets were added at the end of the list (2026-12-10), so the presets saved in files keep their numbers. Each preset can now shape its own softboxes (`LightingPreset::boxes`, degrees across and up; `None` keeps the shapes from `light_size`). Long thin ones are strip lights: on glossy metal they show as clean lines along the form. The viewport (LTC softboxes), Ray Traced and Path Traced all show them, and the viewport is close to the path tracer.
+
+- **Strip Studio**: tall strips either side, a horizontal strip behind and above, a bar overhead. The ambient is near black.
+- **Rim Strips**: two tall strips behind the model, which draw bright edges round a dark form.
+- **Neon Strips**: a teal strip on one side and a magenta one on the other.
+- **Top Bar**: a long bar above and in front, as in a car studio, which puts a line along every top edge.
+
+Strips show best on smooth metal (smoothness 0.85 or more) or under Lacquer; on rough metal they blur into soft light. The presets set no background: a dark background suits them. The agent's `lighting` command and `--look light=` take the new ids: `strip_studio`, `rim_strips`, `neon_strips`, `top_bar`.
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.
