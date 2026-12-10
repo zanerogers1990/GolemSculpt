@@ -633,6 +633,7 @@ impl Running {
         // camera, so those are lent this shot for the moment.
         let window_view = std::mem::replace(&mut self.view, view);
         let window_camera = std::mem::replace(&mut self.doc.camera, camera);
+        self.doc.opts.look.hdri.settle_aim(self.view.forward, self.view.right);
         let mut globals = self.globals();
         let look = self.recording_look(self.look_uniform());
         self.doc.camera = window_camera;

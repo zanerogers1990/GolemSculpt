@@ -1466,6 +1466,15 @@ pub struct HdriSettings {
     pub exposure: f32,
     pub ambient: f32,
     pub reflection: f32,
+    /// Where the loaded picture's brightest light is, as a direction in the
+    /// picture before it is turned (`brightest_direction`).
+    #[serde(skip)]
+    pub brightest: Option<Vec3>,
+    /// A side of the view the brightest light was asked to shine from, for
+    /// the next frame to turn the picture to (`settle_aim`): it needs the
+    /// camera.
+    #[serde(skip)]
+    pub aim: Option<LightSide>,
 }
 
 impl HdriSettings {
@@ -1473,6 +1482,140 @@ impl HdriSettings {
     pub fn active(&self) -> bool {
         self.enabled && self.loaded
     }
+
+    /// Turns the picture so its brightest light shines from `side` of a
+    /// view looking along `forward` with `right` to its right, if one was
+    /// asked for and the picture's brightest light is known. Only its
+    /// heading follows: a sun high in the picture stays high.
+    pub fn settle_aim(&mut self, forward: Vec3, right: Vec3) {
+        let (Some(side), Some(bright)) = (self.aim, self.brightest) else {
+            return;
+        };
+        self.aim = None;
+        let toward = side.toward(forward, right);
+        if toward.x.abs() + toward.z.abs() < 1e-6 || bright.x.abs() + bright.z.abs() < 1e-6 {
+            return;
+        }
+        // The picture shows world heading h at its own heading h + turn
+        // (`hdri_uv` in the shaders).
+        let turn = bright.z.atan2(bright.x) - toward.z.atan2(toward.x);
+        self.rotation = turn.to_degrees().rem_euclid(360.0);
+    }
+}
+
+/// A side of the view an HDRI's brightest light can be turned to shine from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LightSide {
+    Left,
+    Front,
+    Right,
+    Back,
+}
+
+impl LightSide {
+    pub const ALL: [LightSide; 4] = [LightSide::Left, LightSide::Front, LightSide::Right, LightSide::Back];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LightSide::Left => "Left",
+            LightSide::Front => "Front",
+            LightSide::Right => "Right",
+            LightSide::Back => "Back",
+        }
+    }
+
+    /// The word the agent commands and `--look` use.
+    pub fn key(self) -> &'static str {
+        match self {
+            LightSide::Left => "left",
+            LightSide::Front => "front",
+            LightSide::Right => "right",
+            LightSide::Back => "back",
+        }
+    }
+
+    pub fn from_key(word: &str) -> Option<LightSide> {
+        LightSide::ALL.into_iter().find(|s| s.key() == word)
+    }
+
+    /// From the model toward the light, level: Front from behind the eye,
+    /// lighting the side seen; Back from behind the model, a rim light.
+    fn toward(self, forward: Vec3, right: Vec3) -> Vec3 {
+        let level = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        match self {
+            LightSide::Left => level(-right),
+            LightSide::Front => level(-forward),
+            LightSide::Right => level(right),
+            LightSide::Back => level(forward),
+        }
+    }
+}
+
+/// The direction of an environment picture's brightest light, before it is
+/// turned: the brightest patch of it, each patch weighted by how much of the
+/// sky it covers (the rows near the poles cover little), and the patches
+/// blurred with their neighbours so one hot pixel does not win over a sun.
+pub fn brightest_direction(image: &HdriImage) -> Option<Vec3> {
+    const WIDE: usize = 64;
+    const HIGH: usize = 32;
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.pixels.len() < w * h * 4 {
+        return None;
+    }
+    let mut cells = vec![0.0f64; WIDE * HIGH];
+    for y in 0..h {
+        let row = (y * HIGH / h).min(HIGH - 1);
+        let latitude = (0.5 - (y as f64 + 0.5) / h as f64) * std::f64::consts::PI;
+        let area = latitude.cos();
+        for x in 0..w {
+            let p = &image.pixels[(y * w + x) * 4..][..3];
+            let light = 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64;
+            if light.is_finite() {
+                cells[row * WIDE + (x * WIDE / w).min(WIDE - 1)] += light.max(0.0) * area;
+            }
+        }
+    }
+    let mut best = (0.0, 0usize, 0usize);
+    for row in 0..HIGH {
+        for col in 0..WIDE {
+            let mut sum = 0.0;
+            for dy in -1i32..=1 {
+                let r = row as i32 + dy;
+                if !(0..HIGH as i32).contains(&r) {
+                    continue;
+                }
+                for dx in -1i32..=1 {
+                    // Round the sides: the picture wraps.
+                    let c = (col as i32 + dx).rem_euclid(WIDE as i32) as usize;
+                    sum += cells[r as usize * WIDE + c];
+                }
+            }
+            if sum > best.0 {
+                best = (sum, row, col);
+            }
+        }
+    }
+    if best.0 <= 0.0 {
+        return None;
+    }
+    // The light's own middle: the winning patch's cells, each by its light.
+    let cell = |row: usize, col: usize| {
+        let heading = ((col as f32 + 0.5) / WIDE as f32 - 0.5) * std::f32::consts::TAU;
+        let up = (0.5 - (row as f32 + 0.5) / HIGH as f32) * std::f32::consts::PI;
+        Vec3::new(up.cos() * heading.cos(), up.sin(), up.cos() * heading.sin())
+    };
+    let mut middle = Vec3::ZERO;
+    for dy in -1i32..=1 {
+        let r = best.1 as i32 + dy;
+        if !(0..HIGH as i32).contains(&r) {
+            continue;
+        }
+        for dx in -1i32..=1 {
+            let c = (best.2 as i32 + dx).rem_euclid(WIDE as i32) as usize;
+            middle += cell(r as usize, c) * cells[r as usize * WIDE + c] as f32;
+        }
+    }
+    Some(middle.try_normalize().unwrap_or_else(|| cell(best.1, best.2)))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1772,6 +1915,8 @@ impl Default for Look {
                 exposure: 1.0,
                 ambient: 1.0,
                 reflection: 1.0,
+                brightest: None,
+                aim: None,
             },
             floor: FloorSettings::default(),
             hdri_background: false,
@@ -1875,6 +2020,7 @@ impl Look {
     /// lights where they are on screen right then. Only the heading is kept:
     /// a world rig stays level whatever angle it was unlocked at.
     pub fn track_camera(&mut self, cam_forward: Vec3, cam_up: Vec3) {
+        self.hdri.settle_aim(cam_forward, cam_forward.cross(cam_up));
         if !self.follow_camera {
             return;
         }
@@ -2689,6 +2835,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "grain" => look.film_grain = number.unwrap_or(0.0),
             "sharpen" => look.sharpen = number.unwrap_or(0.0),
             "rotation" => look.rotation = number.unwrap_or(0.0),
+            "hdriaim" => look.hdri.aim = LightSide::from_key(value),
             "metallic" => look.metallic = number.unwrap_or(0.0),
             "smoothness" => opts.smoothness = number.unwrap_or(0.4),
             "normal" => look.normal_strength = number.unwrap_or(0.0),
@@ -2866,6 +3013,41 @@ mod tests {
         assert!((depth - FOG_DEPTH * 0.25).abs() < 1e-4, "{depth}");
         assert!((u.fog[1] - 48f32.sqrt() * 0.5 * fog_spread()).abs() < 1e-4, "the scene's half diagonal times the spread");
         assert!(u.fog_color[0] < look.fog_color[0], "the colour picker's grey, made linear");
+    }
+
+    #[test]
+    fn the_brightest_light_of_an_hdri_is_found_and_turned_to_the_side_asked() {
+        // A dim sky with a sun a quarter of the way along and well up.
+        let (w, h) = (128u32, 64u32);
+        let mut pixels = vec![0.05f32; (w * h * 4) as usize];
+        for (x, y) in [(32, 16), (33, 16), (32, 17), (33, 17)] {
+            pixels[((y * w + x) * 4) as usize..][..3].copy_from_slice(&[500.0; 3]);
+        }
+        let sun = brightest_direction(&HdriImage { width: w, height: h, pixels }).unwrap();
+        // u 0.25 is a heading of -90 degrees, v 0.25 45 degrees up.
+        let heading = sun.z.atan2(sun.x).to_degrees();
+        let up = sun.y.asin().to_degrees();
+        assert!((heading + 90.0).abs() < 6.0 && (up - 45.0).abs() < 6.0, "{heading} {up}");
+
+        let mut hdri = Look::default().hdri;
+        hdri.brightest = Some(sun);
+        let (forward, right) = (Vec3::NEG_Z, Vec3::X);
+        for side in LightSide::ALL {
+            hdri.aim = Some(side);
+            hdri.settle_aim(forward, right);
+            assert_eq!(hdri.aim, None, "done once");
+            // Where the picture's sun lands in the world, turned back as
+            // `hdri_uv` turns it.
+            let turn = hdri.rotation.to_radians();
+            let world = sun.z.atan2(sun.x) - turn;
+            let at = Vec3::new(world.cos(), 0.0, world.sin());
+            assert!(at.dot(side.toward(forward, right).normalize()) > 0.999, "{side:?}");
+        }
+        hdri.brightest = None;
+        hdri.aim = Some(LightSide::Left);
+        let before = hdri.rotation;
+        hdri.settle_aim(forward, right);
+        assert_eq!(hdri.rotation, before, "no picture: nothing to turn");
     }
 
     #[test]

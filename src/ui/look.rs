@@ -425,6 +425,25 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         if hdri.loaded {
             theme::checkbox(ui, &mut hdri.enabled, "Light with the HDRI", ACCENT());
             theme::slider(ui, "HDRI Rotation", &mut hdri.rotation, 0.0..=360.0, |v| format!("{v:.0}\u{b0}"));
+            if hdri.brightest.is_some() {
+                ui.label(egui::RichText::new("Brightest Light From").font(theme::font(12.0)).color(theme::TEXT()));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let w = theme::row_width(ui, 4, 6.0);
+                    for side in look::LightSide::ALL {
+                        let button = theme::button(ui, w, side.name(), ButtonStyle::default());
+                        if tip(
+                            button,
+                            tips,
+                            "Turns the HDRI so its brightest light (the sun, a window) shines from this side of the view. Front lights the side you see; Back makes a rim light.",
+                        )
+                        .clicked()
+                        {
+                            hdri.aim = Some(side);
+                        }
+                    }
+                });
+            }
             theme::slider(ui, "Exposure", &mut hdri.exposure, 0.0..=4.0, two);
             theme::slider(ui, "Ambient", &mut hdri.ambient, 0.0..=3.0, two);
             theme::slider(ui, "Reflection", &mut hdri.reflection, 0.0..=1.0, two);

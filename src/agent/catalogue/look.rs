@@ -105,6 +105,7 @@ pub static COMMANDS: &[Command] = &[
             flag("clear_hdri", "Drop the HDRI."),
             flag("hdri_background", "Show the HDRI behind the model."),
             number("hdri_rotation", "Turn the light about the model, 0 to 360 degrees."),
+            choice("hdri_aim", &["left", "front", "right", "back"], "Turn the HDRI so its brightest light (sun, window) shines from that side of the current view: front lights the side seen, back makes a rim light. Sets hdri_rotation."),
             number("hdri_exposure", "0 to 4."),
             number("hdri_ambient", "0 to 3."),
             number("hdri_reflection", "0 to 1."),

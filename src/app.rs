@@ -1632,6 +1632,7 @@ impl Running {
                 hdri.enabled = false;
                 hdri.failed = false;
                 hdri.path = None;
+                hdri.brightest = None;
                 hdri.status = "No HDRI loaded.".into();
             }
             Action::Frame => self.frame_view(),
@@ -1726,6 +1727,7 @@ impl Running {
         match crate::look::load_hdri(&path) {
             Ok(image) => {
                 let hdri = &mut self.doc.opts.look.hdri;
+                hdri.brightest = crate::look::brightest_direction(&image);
                 hdri.status = format!("{name} ({}x{})", image.width, image.height);
                 hdri.path = Some(path);
                 hdri.loaded = true;

@@ -534,6 +534,16 @@ impl Running {
         if let Some(v) = between(args, "hdri_rotation", 0.0, 360.0) {
             o.look.hdri.rotation = v;
         }
+        if let Some(word) = text(args, "hdri_aim") {
+            let side = crate::look::LightSide::from_key(word)
+                .ok_or_else(|| format!("There is no hdri_aim \"{word}\": left, front, right or back."))?;
+            if o.look.hdri.brightest.is_none() {
+                return Err("No HDRI with a bright light is loaded. Give hdri with a path.".into());
+            }
+            o.look.hdri.aim = Some(side);
+            o.look.hdri.settle_aim(self.view.forward, self.view.right);
+            said.push(format!("The HDRI's brightest light now shines from the {} ({:.0} degrees).", word, o.look.hdri.rotation));
+        }
         if let Some(v) = between(args, "hdri_exposure", 0.0, 4.0) {
             o.look.hdri.exposure = v;
         }
