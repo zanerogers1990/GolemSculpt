@@ -2357,6 +2357,7 @@ fn weighs_by_start(brush: Brush) -> bool {
 /// For Snake Hook, only what the pull holds (`hooked`): a part the ring
 /// passes over is not pulled, and is not smoothed either.
 fn tidy(mesh: &mut Mesh, p: &Params, d: &Dab, leaves: &[u32], scratch: &mut Scratch, hooked: Option<&Hooked>) {
+    let hooked = hooked.map(Hooked::holding);
     // For the dabs since the last that tidied (`Params::tidy`).
     let p = &Params { dose: p.tidy, ..*p };
     let passes = (p.auto_smooth * d.pressure * p.dose * SMOOTH_MOST_PASSES).clamp(0.0, SMOOTH_MOST_PASSES);
@@ -2711,6 +2712,7 @@ fn snake(mesh: &mut Mesh, p: &Params, d: &Dab, leaves: &[u32], hooked: &Hooked) 
     // turns of a step, and no sine or cosine for every vertex.
     let turn = (d.dir != Vec3::ZERO && d.heading != Vec3::ZERO && d.dir != d.heading)
         .then(|| glam::Quat::from_rotation_arc(d.dir, d.heading));
+    let hooked = hooked.holding();
     mesh.move_within(leaves, d.center, r2, |_, vt| {
         let pos = vt.pos;
         let d2 = pos.distance_squared(d.center);

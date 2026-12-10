@@ -195,31 +195,50 @@ fn a_pull_on_a_single_ball_is_what_it_was() {
     }
 }
 
-/// The held set read off the flags (`hook::read_off`) is the set sorted, to
-/// the vertex, and leaves the flags clear; told the wrong count, it touches
-/// nothing.
+/// Letting go of what the ring has left (`hook::let_go`) clears those flags
+/// and no others, lists what it let go in order, and says how many flags are
+/// left and in which words: for a few held vertices, read through on one
+/// thread, and for many, on all of them.
 #[test]
-fn reading_the_held_set_off_the_flags_is_sorting_it() {
+fn what_the_ring_has_left_is_let_go_in_order() {
     use std::sync::atomic::{AtomicU64, Ordering};
-    let words: Vec<AtomicU64> = (0..5000).map(|_| AtomicU64::new(0)).collect();
-    // A scatter of vertices, found in no order, some sharing words, one at
-    // either end of a run of words a task takes.
-    let mut held: Vec<u32> = (0..40_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 300_000 + 1000).collect();
-    held.extend([64 * 1024 - 1, 64 * 1024, 64 * 4999 + 63]);
-    held.sort_unstable();
-    held.dedup();
-    let mut found = held.clone();
-    found.reverse();
-    found.swap(3, 900);
-    for &v in &found {
-        words[v as usize >> 6].fetch_or(1 << (v & 63), Ordering::Relaxed);
+    for many in [300u32, 40_000] {
+        let words: Vec<AtomicU64> = (0..5000).map(|_| AtomicU64::new(0)).collect();
+        // A scatter of vertices, some sharing words, and one in the last
+        // word of all.
+        let mut held: Vec<u32> = (0..many).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 300_000 + 1000).collect();
+        held.extend([64 * 1024 - 1, 64 * 1024, 64 * 4999 + 63]);
+        held.sort_unstable();
+        held.dedup();
+        for &v in &held {
+            words[v as usize >> 6].fetch_or(1 << (v & 63), Ordering::Relaxed);
+        }
+        let stays = |v: u32| v % 3 != 0 && v < 250_000;
+        let span = (held[0] as usize >> 6)..(held[held.len() - 1] as usize >> 6) + 1;
+        // Something already in the list is left there.
+        let mut gone = vec![7];
+        let (left, left_in) = super::hook::let_go(&words, span, held.len(), &mut gone, stays);
+        let kept: Vec<u32> = held.iter().copied().filter(|&v| stays(v)).collect();
+        let lost: Vec<u32> = held.iter().copied().filter(|&v| !stays(v)).collect();
+        assert!(!kept.is_empty() && !lost.is_empty());
+        assert_eq!(gone[0], 7);
+        assert_eq!(&gone[1..], &lost[..], "{many}: what was let go, in order");
+        assert_eq!(left, kept.len(), "{many}");
+        assert_eq!(left_in, (kept[0] as usize >> 6)..(kept[kept.len() - 1] as usize >> 6) + 1, "{many}");
+        let mut flagged = Vec::new();
+        for (i, word) in words.iter().enumerate() {
+            let mut bits = word.load(Ordering::Relaxed);
+            while bits != 0 {
+                flagged.push(i as u32 * 64 + bits.trailing_zeros());
+                bits &= bits - 1;
+            }
+        }
+        assert_eq!(flagged, kept, "{many}: the flags left set");
+        // With nothing staying, nothing is left, in no words.
+        let (left, left_in) = super::hook::let_go(&words, left_in, left, &mut gone, |_| false);
+        assert_eq!((left, left_in), (0, 0..0));
+        assert!(words.iter().all(|w| w.load(Ordering::Relaxed) == 0), "flags left set");
     }
-    let lo = held[0] as usize >> 6;
-    assert!(!super::hook::read_off(&words[lo..], lo, &mut found[1..]), "one short");
-    assert!(words.iter().any(|w| w.load(Ordering::Relaxed) != 0), "the flags were touched");
-    assert!(super::hook::read_off(&words[lo..], lo, &mut found));
-    assert_eq!(found, held);
-    assert!(words.iter().all(|w| w.load(Ordering::Relaxed) == 0), "flags left set");
 }
 
 /// A flick: the pen jumps far from the tip in one sample, which Snake Hook
