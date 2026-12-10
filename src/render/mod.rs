@@ -104,7 +104,14 @@ impl Gpu {
             label: Some("sculpt"),
             required_features: if rays { ray::FEATURES } else { wgpu::Features::empty() },
             required_limits: if rays {
-                limits.clone().using_acceleration_structure_values(adapter.limits())
+                // The path tracer reads more storage buffers than the
+                // default eight (path.rs: twelve with paint); every card
+                // that traces rays has room for them.
+                let mut traced = limits.clone().using_acceleration_structure_values(adapter.limits());
+                traced.max_storage_buffers_per_shader_stage = traced
+                    .max_storage_buffers_per_shader_stage
+                    .max(adapter.limits().max_storage_buffers_per_shader_stage.min(16));
+                traced
             } else {
                 limits.clone()
             },
@@ -372,7 +379,7 @@ fn sync_paint(
         paint::Sync::Create => {
             let data: &[u8] = bytemuck::cast_slice(stream);
             let room = buffers.vertex_room as u64 * paint::STRIDE;
-            buffers.paint = Some(roomy_buffer(gpu, "paint", data, room, wgpu::BufferUsages::VERTEX));
+            buffers.paint = Some(roomy_buffer(gpu, "paint", data, room, wgpu::BufferUsages::VERTEX | traced_usage(gpu)));
             bytes = data.len();
         }
         paint::Sync::Write(ranges) => {
@@ -1156,7 +1163,7 @@ impl Renderer {
         let shown = mesh.visible_indices();
         let stream = mesh.paint_stream();
         let painted = (stream.len() == mesh.vertex_count() && !stream.is_empty())
-            .then(|| make("paint", bytemuck::cast_slice(stream), vertex));
+            .then(|| make("paint", bytemuck::cast_slice(stream), vertex | traced_usage(gpu)));
         let paint_bytes = if painted.is_some() { stream.len() * paint::STRIDE as usize } else { 0 };
         let buffers = MeshBuffers {
             uid: mesh.uid,
@@ -1346,14 +1353,25 @@ impl Renderer {
             });
         // A render with Path Traced on (path.rs): the whole picture's light
         // traced, in place of every pass below up to the post effects, depth
-        // of field with it (through a lens). Paint is not traced yet: those
-        // pictures are ray traced as before.
+        // of field with it (through a lens) and the paint (a build of the
+        // pass made for the palette, when any object shows paint).
+        let variant = path::Variant {
+            paint: if painted.contains(&true) { self.painted.path_key() } else { 0 },
+            ..path::Variant::of(look)
+        };
         let path = traced
             && self.path_traced
-            && !painted.contains(&true)
             && self.ensure_path(gpu)
-            && self.path.as_mut().unwrap().ready(&gpu.device, path::Variant::of(look))
-            && self.path.as_mut().unwrap().prepare(gpu, encoder, &self.meshes, items, self.uploads.count(), &look.glow);
+            && self.path.as_mut().unwrap().ready(&gpu.device, variant, || self.painted.path_part())
+            && self.path.as_mut().unwrap().prepare(
+                gpu,
+                encoder,
+                &self.meshes,
+                items,
+                &painted,
+                self.uploads.count(),
+                &look.glow,
+            );
         // Summed for the denoiser while samples come, when there will be
         // enough of them.
         let denoising = path
@@ -1718,6 +1736,7 @@ impl Renderer {
                 hdri: &self.env.hdri_view,
                 hdri_sampler: &self.env.hdri_sampler,
                 dfg: &self.dfg,
+                through: &self.ray_none,
             };
             let mut lens = [0.0; 4];
             if settings.depth_of_field {
@@ -1726,7 +1745,8 @@ impl Renderer {
             }
             let params = path::params(&globals.view_proj, sample, self.transparent, summing, lens);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
-                tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, path::Variant::of(&look));
+                let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
+                tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, variant, paint);
             }
         } else {
             // With no backdrop, the picture starts as black marked as not

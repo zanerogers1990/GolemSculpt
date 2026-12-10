@@ -388,6 +388,30 @@ impl Painted {
         self.bind.as_ref().unwrap()
     }
 
+    /// For the path tracer (path.rs): which palette the paint's code is for,
+    /// as a number other than 0 (a hash of `module_key`), and that code
+    /// (`generated`) when asked.
+    pub fn path_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.module_key().hash(&mut hasher);
+        hasher.finish() | 1
+    }
+
+    pub fn path_part(&self) -> String {
+        let key = self.module_key();
+        let kinds: BTreeSet<Kind> = self.upload.kinds.iter().copied().filter(|k| key.kinds.contains(&(*k as u32))).collect();
+        let customs: Vec<Code> =
+            self.upload.customs.iter().filter(|c| key.customs.iter().any(|(id, h)| *id == c.id && *h == c.hash)).cloned().collect();
+        generated(&kinds, &customs)
+    }
+
+    /// The palette, the objects' tables and the show switches, as the path
+    /// tracer binds them.
+    pub fn path_inputs(&self) -> super::path::PaintInputs<'_> {
+        super::path::PaintInputs { palette: &self.palette, tables: &self.tables, flags: &self.flags }
+    }
+
     /// The module key for the palette as it is, less the custom materials
     /// the card has refused.
     pub fn module_key(&self) -> ModuleKey {

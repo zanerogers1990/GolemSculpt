@@ -195,7 +195,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                         (
                             Lighting::PathTraced,
                             "Path Traced",
-                            "Traces all the light, as Blender's Cycles does: light bounces many times between the model and the floor, creases fill with soft bounced light, reflections show the model's own finish, and resin is real glass. The slowest and the most real; 256 samples or more for a clean picture. Pictures with paint or depth of field are ray traced for now.",
+                            "Traces all the light, as Blender's Cycles does: light bounces many times between the model and the floor, creases fill with soft bounced light, reflections show the model's own finish, and resin is real glass. The slowest and the most real; 256 samples or more for a clean picture.",
                         ),
                     ];
                     let w = theme::row_width(ui, choices.len(), 4.0);

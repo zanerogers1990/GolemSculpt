@@ -186,23 +186,29 @@ struct Paint {
 // finish given what is left; a sliver of it below a byte's step goes to
 // the materials instead. The result is never negative and sums to one.
 fn paint_at(in: PaintedOut) -> Paint {
+    return paint_from(in.colour, in.rough_metal, in.weights_a, in.weights_b, in.item);
+}
+
+// The same from the interpolated paint as `PaintedOut` holds it, for drawn
+// object `item`: what the path tracer (path.rs) works out at a hit.
+fn paint_from(colour: vec4<f32>, rough_metal: vec4<f32>, weights_a: vec4<f32>, weights_b: vec4<f32>, item: u32) -> Paint {
     var p: Paint;
     let show_colour = paint_flags.show.x > 0.5;
     let show_materials = paint_flags.show.y > 0.5;
-    let cover = saturate(in.colour.a);
+    let cover = saturate(colour.a);
     p.cover = select(0.0, cover, show_colour && cover > 1e-5);
-    p.colour = select(vec3<f32>(0.0), in.colour.rgb / max(in.colour.a, 1e-5), p.cover > 0.0);
-    let rm = in.rough_metal;
+    p.colour = select(vec3<f32>(0.0), colour.rgb / max(colour.a, 1e-5), p.cover > 0.0);
+    let rm = rough_metal;
     p.rough_w = select(0.0, saturate(rm.y), show_materials);
     p.metal_w = select(0.0, saturate(rm.w), show_materials);
     p.rough = select(0.0, saturate(rm.x / max(rm.y, 1e-5)), rm.y > 1e-5);
     p.metal = select(0.0, saturate(rm.z / max(rm.w, 1e-5)), rm.w > 1e-5);
 
-    p.rows_a = tables[in.item * 2u];
-    p.rows_b = tables[in.item * 2u + 1u];
+    p.rows_a = tables[item * 2u];
+    p.rows_b = tables[item * 2u + 1u];
     let zero = vec4<f32>(0.0);
-    let a = saturate(in.weights_a);
-    let b = saturate(in.weights_b);
+    let a = saturate(weights_a);
+    let b = saturate(weights_b);
     var w_a = select(zero, a, (a >= vec4<f32>(PAINT_EPS)) & (p.rows_a != vec4<u32>(0u)));
     var w_b = select(zero, b, (b >= vec4<f32>(PAINT_EPS)) & (p.rows_b != vec4<u32>(0u)));
     if (!show_materials) {

@@ -44,11 +44,89 @@ const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The pass's shader: the surface shader's inputs and finishes, then
 /// path.wgsl, with the ray query extensions enabled ahead of them all.
 pub fn shader_source() -> String {
+    shader_source_with(None)
+}
+
+/// The pass's shader, with the paint's code for a palette when `paint` is
+/// its part made by paint.rs (`generated`): painted.wgsl, its bindings moved
+/// to the pass's own group, and `pt_painted`, which reads the paint at a hit
+/// and mixes its materials as a painted pixel does. Without, `pt_painted`
+/// is only the finish (no object is painted in such a build).
+pub fn shader_source_with(paint: Option<&str>) -> String {
     let mut out = String::from("enable wgpu_ray_query;\nenable wgpu_ray_query_vertex_return;\n");
     out.push_str(include_str!("shader.wgsl"));
     out.push_str(include_str!("sculpt_pbr.wgsl"));
     out.push_str(include_str!("path.wgsl"));
+    match paint {
+        Some(part) => {
+            let mut painted = include_str!("painted.wgsl").to_owned();
+            for (from, to) in PAINT_BINDINGS {
+                assert!(painted.contains(from), "painted.wgsl binds {from}");
+                painted = painted.replace(from, to);
+            }
+            out.push_str(&painted);
+            out.push_str(part);
+            out.push_str(PAINT_AT_HITS);
+        }
+        None => out.push_str(NO_PAINT),
+    }
     out
+}
+
+/// painted.wgsl's bindings, and where the pass's own group has them.
+const PAINT_BINDINGS: [(&str, &str); 3] = [
+    ("@group(1) @binding(0) var<storage, read> palette", "@group(1) @binding(10) var<storage, read> palette"),
+    ("@group(1) @binding(1) var<storage, read> tables", "@group(1) @binding(11) var<storage, read> tables"),
+    ("@group(1) @binding(2) var<uniform> paint_flags", "@group(1) @binding(12) var<uniform> paint_flags"),
+];
+
+const NO_PAINT: &str = r#"
+// No object is painted in this build.
+fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
+    return pt_material(s, PT_FINISH);
+}
+"#;
+
+/// The paint at a hit: its three corners' paint (the composite of
+/// paint.rs, sent as the painted pipelines' vertex buffer has it, then
+/// prepared as `vs_painted` does), mixed by where the hit is between them,
+/// then made a mixture of materials (`paint_from`) and evaluated as a
+/// painted pixel is (`evaluate_surface`, the Look's own finish for its share
+/// by the `FINISH` this build is made with).
+const PAINT_AT_HITS: &str = r#"
+// ---- paint at hits (path.rs) ----
+
+// Every traced mesh's paint, four lots of four bytes a vertex (colour and
+// coverage; roughness, metal and their weights; two of four material
+// weights), as `pt_normals`; only an object drawn painted reads it.
+@group(1) @binding(13) var<storage, read> pt_paint: array<vec4<u32>>;
+
+fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
+    let w = vec3<f32>(1.0 - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
+    var colour = vec4<f32>(0.0);
+    var rough_metal = vec4<f32>(0.0);
+    var weights_a = vec4<f32>(0.0);
+    var weights_b = vec4<f32>(0.0);
+    for (var k = 0u; k < 3u; k++) {
+        let q = pt_paint[h.corners[k]];
+        let c = unpack4x8unorm(q.x);
+        colour += vec4<f32>(paint_linear(c.rgb) * c.a, c.a) * w[k];
+        let rm = unpack4x8unorm(q.y);
+        rough_metal += vec4<f32>(rm.x * rm.z, rm.z, rm.y * rm.w, rm.w) * w[k];
+        weights_a += unpack4x8unorm(q.z) * w[k];
+        weights_b += unpack4x8unorm(q.w) * w[k];
+    }
+    return evaluate_surface(s, paint_from(colour, rough_metal, weights_a, weights_b, h.object));
+}
+"#;
+
+/// What a painted build of the pass reads besides its own: the palette's
+/// rows, each drawn object's local table and which of the paint shows
+/// (paint.rs's `Painted`).
+pub struct PaintInputs<'a> {
+    pub palette: &'a wgpu::Buffer,
+    pub tables: &'a wgpu::Buffer,
+    pub flags: &'a wgpu::Buffer,
 }
 
 /// The pass's own settings; `PathParams` in path.wgsl.
@@ -119,7 +197,7 @@ enum Shared {
     Sampler,
 }
 
-const SHARED: [(u32, Shared); 7] = [
+const SHARED: [(u32, Shared); 8] = [
     (0, Shared::Uniform),
     (4, Shared::Uniform),
     (5, Shared::Texture(wgpu::TextureViewDimension::Cube)),
@@ -127,6 +205,9 @@ const SHARED: [(u32, Shared); 7] = [
     (11, Shared::Texture(wgpu::TextureViewDimension::D2)),
     (12, Shared::Sampler),
     (13, Shared::Texture(wgpu::TextureViewDimension::D2)),
+    // The view through resin, which a painted resin's code names but never
+    // reads under the tracer (it traces the resin itself).
+    (19, Shared::Texture(wgpu::TextureViewDimension::D2)),
 ];
 
 pub struct Inputs<'a> {
@@ -137,6 +218,8 @@ pub struct Inputs<'a> {
     pub hdri: &'a wgpu::TextureView,
     pub hdri_sampler: &'a wgpu::Sampler,
     pub dfg: &'a wgpu::TextureView,
+    /// Bound as the view through resin (`SHARED`'s 19): a stand-in.
+    pub through: &'a wgpu::TextureView,
 }
 
 /// Every traced mesh's positions, normals, curvature and faces one after
@@ -148,6 +231,10 @@ struct Pool {
     curv: wgpu::Buffer,
     corners: wgpu::Buffer,
     objects: wgpu::Buffer,
+    /// The painted meshes' paint (`pt_paint`), when any mesh has paint, and
+    /// which meshes it holds.
+    paint: Option<wgpu::Buffer>,
+    painted: std::collections::HashSet<u64>,
     /// Room, in vertices, corners and objects.
     room: (u64, u64, u64),
     /// The renderer's upload count and the meshes of the items, in order.
@@ -181,6 +268,9 @@ struct ObjectRef {
     triangles: u32,
     /// Its matrix by rows, less the last.
     rows: [[f32; 4]; 3],
+    /// 1 if it is drawn with its paint.
+    painted: u32,
+    _pad: [u32; 3],
 }
 
 /// Which build of the pass a picture needs: its finish and whether the glow
@@ -193,6 +283,9 @@ pub struct Variant {
     pub finish: u32,
     pub glow: bool,
     pub fog: bool,
+    /// The palette the paint's code is made for (a hash of paint.rs's
+    /// `ModuleKey`), 0 for a build with no paint.
+    pub paint: u64,
 }
 
 impl Variant {
@@ -201,6 +294,7 @@ impl Variant {
             finish: look.matcap_params[2].round().max(0.0) as u32,
             glow: look.glow.v[2][0] > 0.5,
             fog: look.fog[3] > 0.5 && look.fog[0] > 0.0,
+            paint: 0,
         }
     }
 }
@@ -208,6 +302,9 @@ impl Variant {
 /// The path tracing pass.
 pub struct Path {
     module: wgpu::ShaderModule,
+    /// The shader with the paint's code, for each palette met (by
+    /// `Variant::paint`).
+    paint_modules: Vec<(u64, wgpu::ShaderModule)>,
     layout: wgpu::PipelineLayout,
     /// The builds made so far, and those the card refused.
     pipelines: Vec<(Variant, wgpu::ComputePipeline)>,
@@ -218,8 +315,12 @@ pub struct Path {
     inputs: wgpu::BindGroupLayout,
     own: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
-    /// Bound where the glowing triangles' table goes while there is none.
+    /// Bound where the glowing triangles' table goes while there is none,
+    /// and (apart: that one is written, these only read) where the paint's
+    /// buffers go in a build without paint.
     token: wgpu::Buffer,
+    paint_token: wgpu::Buffer,
+    uniform_token: wgpu::Buffer,
     pool: Option<Pool>,
     /// Where the pass writes, at the picture's size.
     out: Option<(wgpu::TextureView, (u32, u32))>,
@@ -360,6 +461,10 @@ impl Path {
                 buffer_entry(7, wgpu::BufferBindingType::Storage { read_only: false }),
                 buffer_entry(8, storage),
                 buffer_entry(9, wgpu::BufferBindingType::Storage { read_only: false }),
+                buffer_entry(10, storage),
+                buffer_entry(11, storage),
+                buffer_entry(12, wgpu::BufferBindingType::Uniform),
+                buffer_entry(13, storage),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: compute,
@@ -440,9 +545,24 @@ impl Path {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+        let paint_token = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path paint token"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let uniform_token = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("path paint token"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
         Some(Path {
             token,
+            paint_token,
+            uniform_token,
             module,
+            paint_modules: Vec::new(),
             layout,
             pipelines: Vec::new(),
             glow_pipelines: Vec::new(),
@@ -464,26 +584,57 @@ impl Path {
     /// already: gives back whether the card took it (a picture it refuses
     /// is left to the hybrid pass). The first picture of a finish waits the
     /// moment this takes; the build is kept for the next.
-    pub fn ready(&mut self, device: &wgpu::Device, variant: Variant) -> bool {
+    /// `paint` gives the paint's code for `variant.paint`'s palette (paint.rs's
+    /// `generated`), asked for only the first time that palette is met.
+    pub fn ready(&mut self, device: &wgpu::Device, variant: Variant, paint: impl FnOnce() -> String) -> bool {
         if self.pipelines.iter().any(|(v, _)| *v == variant) {
             return true;
         }
         if self.refused.contains(&variant) {
             return false;
         }
+        if variant.paint != 0 && !self.paint_modules.iter().any(|(p, _)| *p == variant.paint) {
+            let source = shader_source_with(Some(&paint()));
+            if let Err(why) = validate(&source) {
+                log::warn!("the path tracing shader with paint was refused: {why}");
+                self.refused.push(variant);
+                return false;
+            }
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("path tracing with paint"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            if let Some(e) = pollster::block_on(scope.pop()) {
+                log::warn!("the path tracing shader with paint could not be made: {e}");
+                self.refused.push(variant);
+                return false;
+            }
+            self.paint_modules.push((variant.paint, module));
+        }
+        let module = match variant.paint {
+            0 => &self.module,
+            p => &self.paint_modules.iter().find(|(q, _)| *q == p).unwrap().1,
+        };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let lights = variant.glow && GLOW_LIGHTS;
-        let constants = [
+        let mut constants = vec![
             ("PT_FINISH", variant.finish as f64),
             ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 }),
             ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
             ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
         ];
+        if variant.paint != 0 {
+            // The Look's own finish under the paint, as the painted
+            // pipelines have it (the numbers are the same).
+            constants.push(("PT_PAINT", 1.0));
+            constants.push(("FINISH", variant.finish as f64));
+        }
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&self.layout),
-                module: &self.module,
+                module,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &constants,
@@ -522,6 +673,7 @@ impl Path {
         encoder: &mut wgpu::CommandEncoder,
         meshes: &HashMap<u64, MeshBuffers>,
         items: &[DrawItem],
+        painted: &[bool],
         uploads: u64,
         glow: &crate::look::FinishParams,
     ) -> bool {
@@ -535,15 +687,17 @@ impl Path {
 
         // Where each object stands, and where its triangles start among all.
         let mut placed = uploads.to_le_bytes().to_vec();
-        for item in items {
+        for (k, item) in items.iter().enumerate() {
             placed.extend_from_slice(&item.mesh.to_le_bytes());
             placed.extend_from_slice(bytemuck::bytes_of(&item.model));
+            placed.push(painted.get(k).copied().unwrap_or(false) as u8);
         }
         if pool.placed != placed {
             let mut triangles = 0u64;
             let table: Vec<ObjectRef> = items
                 .iter()
-                .map(|item| {
+                .enumerate()
+                .map(|(k, item)| {
                     let m = item.model;
                     let rows = [
                         [m[0][0], m[1][0], m[2][0], m[3][0]],
@@ -562,6 +716,8 @@ impl Path {
                         glow_base: at.min(u32::MAX as u64) as u32,
                         triangles: count.min(u32::MAX as u64) as u32,
                         rows,
+                        painted: (painted.get(k).copied().unwrap_or(false) && pool.painted.contains(&item.mesh)) as u32,
+                        _pad: [0; 3],
                     }
                 })
                 .collect();
@@ -626,6 +782,8 @@ impl Path {
                 curv: make("path curvature", (room.0 * 4).min(limit)),
                 corners: make("path corners", (room.1 * 4).min(limit)),
                 objects: make("path objects", room.2 * std::mem::size_of::<ObjectRef>() as u64),
+                paint: None,
+                painted: Default::default(),
                 room,
                 made_from: None,
                 bases: HashMap::new(),
@@ -638,6 +796,21 @@ impl Path {
             });
         }
         let pool = self.pool.as_mut().unwrap();
+        // The paint, sixteen bytes a vertex, only while some mesh has any
+        // (and fits: else its objects are traced without it).
+        let any_paint = bases.keys().any(|id| meshes[id].paint.is_some());
+        let paint_room = pool.room.0 * super::paint::STRIDE;
+        if !any_paint || paint_room > limit {
+            pool.paint = None;
+        } else if pool.paint.as_ref().is_none_or(|b| b.size() < paint_room) {
+            pool.paint = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("path paint"),
+                size: paint_room,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        pool.painted.clear();
         for (id, &(vertex_base, index_base)) in &bases {
             let mesh = &meshes[id];
             let room = mesh.vertex_room as u64;
@@ -645,6 +818,11 @@ impl Path {
             encoder.copy_buffer_to_buffer(&mesh.normals, 0, &pool.normals, vertex_base * 12, Some(room * 12));
             encoder.copy_buffer_to_buffer(&mesh.curv, 0, &pool.curv, vertex_base * 4, Some(room * 4));
             encoder.copy_buffer_to_buffer(&mesh.indices, 0, &pool.corners, index_base * 4, Some(mesh.index_count as u64 * 4));
+            if let (Some(from), Some(into)) = (&mesh.paint, &pool.paint) {
+                let bytes = from.size().min(room * super::paint::STRIDE);
+                encoder.copy_buffer_to_buffer(from, 0, into, vertex_base * super::paint::STRIDE, Some(bytes));
+                pool.painted.insert(*id);
+            }
         }
         pool.bases = bases;
         pool.made_from = Some((uploads, wanted.to_vec()));
@@ -668,6 +846,7 @@ impl Path {
         target: &wgpu::TextureView,
         size: (u32, u32),
         variant: Variant,
+        paint: Option<PaintInputs>,
     ) {
         let device = &gpu.device;
         // The glowing triangles' table: room for it, and whether it is to be
@@ -744,6 +923,7 @@ impl Path {
                     11 => wgpu::BindingResource::TextureView(inputs.hdri),
                     12 => wgpu::BindingResource::Sampler(inputs.hdri_sampler),
                     13 => wgpu::BindingResource::TextureView(inputs.dfg),
+                    19 => wgpu::BindingResource::TextureView(inputs.through),
                     _ => unreachable!("binding {binding} is not one the pass reads"),
                 };
                 wgpu::BindGroupEntry { binding, resource }
@@ -770,6 +950,22 @@ impl Path {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: pool.glow.as_ref().map_or(&self.token, |(buffer, _)| buffer).as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: paint.as_ref().map_or(&self.paint_token, |p| p.palette).as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: paint.as_ref().map_or(&self.paint_token, |p| p.tables).as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: paint.as_ref().map_or(&self.uniform_token, |p| p.flags).as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: pool.paint.as_ref().unwrap_or(&self.paint_token).as_entire_binding(),
                 },
             ],
         });
@@ -1016,20 +1212,29 @@ mod tests {
     /// texture would otherwise only fail on the card.
     #[test]
     fn the_layout_holds_what_the_shader_reads() {
-        let source = shader_source();
-        let module = naga::front::wgsl::parse_str(&source).unwrap();
-        let info = validate(&source).unwrap();
-        let entry = module.entry_points.iter().position(|e| e.name == "cs_path").expect("cs_path");
-        let function = info.get_entry_point(entry);
-        let mut read: Vec<u32> = module
-            .global_variables
-            .iter()
-            .filter(|(handle, _)| !function[*handle].is_empty())
-            .filter_map(|(_, global)| global.binding.as_ref())
-            .filter(|binding| binding.group == 0)
-            .map(|binding| binding.binding)
-            .collect();
+        // The build without paint, and one with every kind of material
+        // painted: between them they read every binding laid out.
+        use crate::materials::Kind;
+        let kinds = [Kind::Plain, Kind::Lure, Kind::Metal, Kind::Clay, Kind::Wood, Kind::Resin, Kind::Glow].into_iter().collect();
+        let painted = super::super::paint::generated(&kinds, &[]);
+        let mut read = Vec::new();
+        for source in [shader_source(), shader_source_with(Some(&painted))] {
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            let info = validate(&source).unwrap();
+            let entry = module.entry_points.iter().position(|e| e.name == "cs_path").expect("cs_path");
+            let function = info.get_entry_point(entry);
+            read.extend(
+                module
+                    .global_variables
+                    .iter()
+                    .filter(|(handle, _)| !function[*handle].is_empty())
+                    .filter_map(|(_, global)| global.binding.as_ref())
+                    .filter(|binding| binding.group == 0)
+                    .map(|binding| binding.binding),
+            );
+        }
         read.sort_unstable();
+        read.dedup();
         let laid_out: Vec<u32> = SHARED.iter().map(|(binding, _)| *binding).collect();
         assert_eq!(read, laid_out);
     }
@@ -1044,7 +1249,7 @@ mod tests {
         assert_eq!(p.params[2], 1.0);
         assert_eq!(params(&identity, 0, false, false, [0.0; 4]).params[2], 0.0);
         assert_eq!(std::mem::size_of::<PathParams>(), 128);
-        assert_eq!(std::mem::size_of::<ObjectRef>(), 64);
+        assert_eq!(std::mem::size_of::<ObjectRef>(), 80);
     }
 
     /// Whether the pass is made on this card: the shader compiles for it and
@@ -1077,11 +1282,18 @@ mod tests {
         let mut path = Path::new(&device).expect("the path tracing pass was refused");
         // Every finish (resin is 6), with the glow and without, with fog
         // and without.
+        // And with paint of every kind of material.
+        use crate::materials::Kind;
+        let kinds = [Kind::Plain, Kind::Lure, Kind::Metal, Kind::Clay, Kind::Wood, Kind::Resin, Kind::Glow].into_iter().collect();
+        let part = super::super::paint::generated(&kinds, &[]);
         for finish in 0..=6 {
             for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
-                let started = std::time::Instant::now();
-                assert!(path.ready(&device, Variant { finish, glow, fog }), "finish {finish}, glow {glow}, fog {fog} refused");
-                println!("finish {finish}, glow {glow}, fog {fog}: made in {:.0?}", started.elapsed());
+                for paint in [0, 7] {
+                    let started = std::time::Instant::now();
+                    let variant = Variant { finish, glow, fog, paint };
+                    assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
+                    println!("{variant:?}: made in {:.0?}", started.elapsed());
+                }
             }
         }
     }

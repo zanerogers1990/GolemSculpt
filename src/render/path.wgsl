@@ -56,6 +56,9 @@ struct ObjectRef {
     row0: vec4<f32>,
     row1: vec4<f32>,
     row2: vec4<f32>,
+    // 1 if it is drawn with its paint (its mesh's paint is in `pt_paint`
+    // from `vertex_base` on, as its other vertex data is).
+    painted: u32,
 };
 
 @group(1) @binding(0) var pt_scene: acceleration_structure<vertex_return>;
@@ -122,6 +125,9 @@ override PT_GLOW: bool = false;
 override PT_GLOW_LIGHTS: bool = false;
 // Fog round the model (look.fog).
 override PT_FOG: bool = false;
+// Paint on some object (`pt_painted`, made for the scene's palette by
+// path.rs); only in a build with the paint's code.
+override PT_PAINT: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -322,6 +328,10 @@ struct PtHit {
     mx: vec3<f32>,
     my: vec3<f32>,
     mz: vec3<f32>,
+    // The triangle's corners among the shared vertices, and where in it
+    // the point is (the second and third corners' shares): for its paint.
+    corners: vec3<u32>,
+    bary: vec2<f32>,
 };
 
 fn pt_normal_of(i: u32) -> vec3<f32> {
@@ -420,6 +430,8 @@ fn pt_closest(start: vec3<f32>, dir: vec3<f32>, far: f32) -> PtHit {
     let i0 = object.vertex_base + pt_corners[first];
     let i1 = object.vertex_base + pt_corners[first + 1u];
     let i2 = object.vertex_base + pt_corners[first + 2u];
+    h.corners = vec3<u32>(i0, i1, i2);
+    h.bary = b;
     let n_local = pt_normal_of(i0) * w0 + pt_normal_of(i1) * b.x + pt_normal_of(i2) * b.y;
     h.curv = pt_curv[i0] * w0 + pt_curv[i1] * b.x + pt_curv[i2] * b.y;
     var smooth_n = geo;
@@ -1193,6 +1205,8 @@ fn pt_hit_on(oi: u32, prim: u32, b: vec2<f32>) -> PtHit {
     h.flow = vec4<f32>(0.0);
     h.object = oi;
     h.prim = prim;
+    h.corners = vec3<u32>(i0, i1, i2);
+    h.bary = b;
     return h;
 }
 
@@ -1741,6 +1755,8 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
             // A milky resin scatters light back out in its colour.
             m = material(s, look.finish.v[0].rgb);
             m.smoothness = look.finish.v[1].y;
+        } else if (PT_PAINT && pt_objects[h.object].painted != 0u) {
+            m = pt_painted(s, h);
         } else {
             m = pt_material(s, finish);
         }
