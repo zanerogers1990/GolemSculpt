@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 
-use crate::util::{BitSet, SharedMut};
+use crate::util::{BitSet, SharedMut, prof};
 use bvh::{Aabb, Bvh, Hit, Leaf};
 use lists::Lists;
 
@@ -1075,6 +1075,7 @@ impl Mesh {
     /// cover every triangle that references a moved vertex (the leaves a brush
     /// sphere intersects always do).
     pub fn positions_changed(&mut self, leaves: &[u32]) {
+        let _timed = prof::scope(prof::Stage::Refit);
         self.bvh.refit_leaves(leaves, &self.positions, &self.indices, self.in_stroke);
         for &l in leaves {
             let l = l as usize;
@@ -1126,6 +1127,7 @@ impl Mesh {
         if !self.pending_normals.any() {
             return;
         }
+        let _timed = prof::scope(prof::Stage::Normals);
         let mut leaves = Vec::new();
         self.pending_normals.for_each(|l| leaves.push(l as u32));
         self.pending_normals.clear();
@@ -1169,6 +1171,7 @@ impl Mesh {
     /// going by the leaves let mirror twins read different normals. Summed in
     /// double as every normal is, so a vertex and its mirror twin agree.
     pub fn refresh_normals_within(&mut self, center: Vec3, radius: f32) {
+        let _timed = prof::scope(prof::Stage::Refresh);
         let r2 = radius * radius;
         let mut stale = Vec::new();
         self.bvh.leaves_in_sphere(center, radius, &mut stale);

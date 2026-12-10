@@ -66,7 +66,7 @@ use rayon::prelude::*;
 
 use crate::camera::View;
 use crate::mesh::{Mesh, StrokeDelta};
-use crate::util::BitSet;
+use crate::util::{BitSet, prof};
 pub use falloff::{Falloff, FalloffCurve, FalloffPreset, focal_k, shifted};
 pub use input::PenMeter;
 use input::{LazyRope, PenPressure};
@@ -2227,8 +2227,10 @@ impl Sculptor {
         let began = Instant::now();
         // On as many threads as suit the dab's size (sculpt/pool.rs).
         let mut near = Vec::new();
+        let timed = prof::scope(prof::Stage::Leaves);
         mesh.bvh.leaves_in_sphere(center, radius, &mut near);
         let reach = kernels::leaf_vertex_total(mesh, &near);
+        drop(timed);
         pool::run(reach, || Self::apply_symmetric(mesh, stroke, &p, dab));
         stroke.meter.dab(began.elapsed());
         // The path's own place, not the scattered one: the next dab's
@@ -2303,7 +2305,9 @@ impl Sculptor {
         }
         // How high the dab stands over the surface under it, which is how
         // high each copy is set over its own side's (`Dab::copied`).
+        let timed = prof::scope(prof::Stage::Height);
         let height = if stroke.ops.len() > 1 { kernels::height_over(mesh, &p, dab.center, dab.normal) } else { None };
+        drop(timed);
         if let Some(walk) = stroke.radial.as_mut() {
             return walk.apply(mesh, &p, &dab, reach, height, &mut stroke.scratch);
         }
@@ -2342,7 +2346,10 @@ impl Sculptor {
             // the saved copies below are laid out in, and what lets a dab's
             // vertices be shared out between threads.
             copies.clear();
+            let timed = prof::scope(prof::Stage::Height);
             copies.extend(group.iter().map(|&op| dab.copied(mesh, &p, op, height)));
+            drop(timed);
+            let timed = prof::scope(prof::Stage::Leaves);
             reached.clear();
             ends.clear();
             for copy in &copies {
@@ -2355,6 +2362,7 @@ impl Sculptor {
             leaves.extend_from_slice(reached);
             leaves.sort_unstable();
             leaves.dedup();
+            drop(timed);
             if leaves.is_empty() {
                 continue;
             }
@@ -2373,6 +2381,7 @@ impl Sculptor {
                 // stood before any of them, and what they did to a vertex
                 // shared out between them.
                 let sharing = p.sharing();
+                let timed = prof::scope(prof::Stage::Share);
                 let total = kernels::layout(mesh, leaves, starts);
                 save(mesh, leaves, starts, total, saved);
                 let mut shared = std::mem::take(&mut scratch.shared);
@@ -2385,6 +2394,7 @@ impl Sculptor {
                 shared.truncate(total);
                 kernels::each_stretch(&mut shared, starts, |_, part| part.fill(Shared::default()));
                 let mut tally = Tally::default();
+                drop(timed);
                 // A copy moves the vertices of its own leaves only, unless
                 // they are too few for `Mesh::move_vertices` to share out
                 // between threads and the set's are not: then it is handed
@@ -2402,14 +2412,17 @@ impl Sculptor {
                     let few = mine < kernels::PAR_MIN;
                     let moves = if shares && few { &leaves[..] } else { own(k) };
                     kernels::apply(mesh, &p, &copies[k], moves, leaves, scratch);
+                    let _timed = prof::scope(prof::Stage::Share);
                     tally.add(share::bank(mesh, own(k), leaves, starts, saved, &mut shared, sharing));
                 }
+                let timed = prof::scope(prof::Stage::Share);
                 let (saved, settling) = (&*saved, Settling::of(sharing, &tally));
                 mesh.move_vertices(leaves, |at, vt| {
                     let step = settling.step(&shared[at])?;
                     Some(share::held_on(&across_near, vt.start, saved[at] + step, on_plane))
                 });
                 scratch.shared = shared;
+                drop(timed);
             }
 
             if p.mask {

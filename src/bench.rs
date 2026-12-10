@@ -9,6 +9,7 @@ use crate::camera::Camera;
 use crate::mesh::primitives::{self, Primitive};
 use crate::mesh::{Mesh, StrokeDelta};
 use crate::sculpt::{Brush, PointerSample, Sculptor};
+use crate::util::prof;
 
 const SIZE: Vec2 = Vec2::new(1920.0, 1080.0);
 
@@ -35,6 +36,8 @@ pub fn stroke(
     }
     let total = frames * samples_per_frame;
     let (mut sum, mut worst) = (0.0f64, 0.0f64);
+    // The stages of the frames timed below, and nothing from before them.
+    let _ = prof::take();
     for f in 0..frames {
         let start = Instant::now();
         for s in 0..samples_per_frame {
@@ -49,6 +52,7 @@ pub fn stroke(
         sum += ms;
         worst = worst.max(ms);
     }
+    STAGES.with(|stages| stages.set(prof::take().map(|ms| ms / frames as f64)));
     // Paced (`SCULPT_BENCH_PACE`), what the frames could not afford is laid
     // here, at the release; how long that takes is reported beside the row.
     let release = Instant::now();
@@ -71,6 +75,9 @@ pub fn stroke(
 thread_local! {
     /// How long the last stroke's release took, in milliseconds.
     static RELEASE_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// What each stage of the last stroke's frames took, in milliseconds a
+    /// frame (`util::prof`); noughts unless the stages are being timed.
+    static STAGES: std::cell::Cell<[f64; prof::Stage::ALL.len()]> = const { std::cell::Cell::new([0.0; prof::Stage::ALL.len()]) };
 }
 
 /// Whether the strokes are paced as a stroke drawn by hand is (`Pace::LIVE`):
@@ -124,6 +131,7 @@ fn row(
     }
     let mut line = format!("{label:>10}");
     let (mut changed, mut releases) = (Vec::new(), Vec::new());
+    let mut stages = Vec::new();
     for &radius_px in &[40.0f32, 150.0] {
         for symmetry in [false, true] {
             let mut sculptor = holding(radius_px, symmetry);
@@ -132,6 +140,14 @@ fn row(
             }
             // 40 frames of 4 pointer samples.
             let (mean, worst, verts) = stroke(mesh, &mut sculptor, camera, path, 40, 4);
+            if profiled() {
+                // What each stage took of the frame, the release and the undo
+                // after it left out as they are from the mean.
+                let per_frame = STAGES.with(std::cell::Cell::get);
+                let named = prof::Stage::ALL.iter().zip(per_frame).filter(|&(_, ms)| ms >= 0.005 * mean.max(1e-9));
+                let parts: Vec<String> = named.map(|(stage, ms)| format!("{} {ms:.2}", stage.name())).collect();
+                stages.push(format!("{:>10}    r={radius_px:.0}{}: {}", "", if symmetry { "+mirror" } else { "" }, parts.join(", ")));
+            }
             line += &format!("  {mean:>6.2}/{worst:<6.2}");
             changed.push(format!("{}k", verts / 1000));
             releases.push(format!("{:.0}", RELEASE_MS.with(std::cell::Cell::get)));
@@ -140,6 +156,16 @@ fn row(
     // Vertex counts make a row that touched almost nothing obvious.
     let release = if paced() { format!("  release ms: {}", releases.join(" / ")) } else { String::new() };
     println!("{line}  verts changed: {}{release}", changed.join(" / "));
+    for stage in stages {
+        println!("{stage}");
+    }
+}
+
+/// Whether each row also says where its frames' time went, stage by stage
+/// (`util::prof`), in milliseconds a frame: with `SCULPT_BENCH_PROF` set.
+/// Stages that took under a two-hundredth of the frame are left out.
+fn profiled() -> bool {
+    std::env::var_os("SCULPT_BENCH_PROF").is_some()
 }
 
 /// A sculptor holding the library brush called `name`, as its preset has it.
@@ -163,6 +189,7 @@ fn kernel(brush: Brush, radius_px: f32, symmetry: bool) -> Sculptor {
 }
 
 pub fn run(sizes: &[usize]) {
+    prof::enable(profiled());
     println!("threads: {}", rayon::current_num_threads());
     println!("columns: mean/worst ms per frame for r=40px, r=40px+mirror, r=150px, r=150px+mirror");
     println!("rows ending in | run up and down beside the mirror plane instead of across it");

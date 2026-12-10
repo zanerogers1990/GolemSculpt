@@ -24,7 +24,7 @@ use super::modes::{FlattenMode, SmoothMode};
 use super::share::{Shared, Sharing};
 use crate::mesh::{Mesh, Rings, StrokeVertex};
 use crate::mesh::bvh::Leaf;
-use crate::util::SharedMut;
+use crate::util::{SharedMut, prof};
 
 pub(super) mod untangle;
 
@@ -851,10 +851,12 @@ pub fn apply(mesh: &mut Mesh, p: &Params, d: &Dab, leaves: &[u32], fit: &[u32], 
     // tidies only that (hook.rs). Taken out of the scratch buffers for the
     // dab, as Auto Smooth below works in them too.
     let hooked = (p.brush == Brush::SnakeHook).then(|| {
+        let _timed = prof::scope(prof::Stage::Hold);
         let mut hooked = std::mem::take(&mut scratch.hooked);
         hooked.take_hold(mesh, p.radius, d, leaves);
         hooked
     });
+    let timed = prof::scope(prof::Stage::Kernel);
     match p.brush {
         Brush::Inflate => inflate(mesh, p, d, leaves, scratch),
         Brush::Standard => standard(mesh, p, d, leaves, scratch),
@@ -874,14 +876,17 @@ pub fn apply(mesh: &mut Mesh, p: &Params, d: &Dab, leaves: &[u32], fit: &[u32], 
         // dabbed. Erase Layer and Paint were seen to above.
         Brush::Move | Brush::Pose | Brush::EraseLayer | Brush::Paint => return,
     }
+    drop(timed);
     // Smooth is smoothing already. A brush with neither at nought is left
     // exactly as it was: nothing more is read or written.
     if p.brush != Brush::Smooth && p.tidy > 0.0 && (p.auto_smooth > 0.0 || p.even_out > 0.0) {
         if hooked.as_ref().is_none_or(Hooked::holds_any) {
+            let _timed = prof::scope(prof::Stage::Tidy);
             tidy(mesh, p, d, leaves, scratch, hooked.as_ref());
         }
     }
     if let Some(mut hooked) = hooked {
+        let _timed = prof::scope(prof::Stage::Hold);
         hooked.keep(d.copy);
         scratch.hooked = hooked;
     }
@@ -2858,6 +2863,7 @@ pub fn clay_relax(
     if centres.is_empty() || relax <= 0.0 {
         return;
     }
+    let timed = prof::scope(prof::Stage::Finish);
     let mut leaves = std::mem::take(&mut scratch.frame_leaves);
     let Scratch { weights, starts, .. } = scratch;
     leaves.clear();
@@ -2902,6 +2908,7 @@ pub fn clay_relax(
             (held != vt.pos).then_some(held)
         });
     }
+    drop(timed);
     mesh.positions_changed(&leaves);
     scratch.frame_leaves = leaves;
 }
