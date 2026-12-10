@@ -1468,12 +1468,66 @@ pub struct Look {
     pub focus_distance: f32,
     /// The lens's f-number, 1-32: lower blurs more.
     pub aperture: f32,
+    /// A clear lacquer over whatever finish is on (not resin): 0 none, 1 a
+    /// full wet coat. Its own sharp highlight over the finish's, which it
+    /// dims a little where it reflects most.
+    #[serde(default)]
+    pub lacquer: f32,
+    /// How glossy the lacquer is: 0 satin, 1 a mirror.
+    #[serde(default = "lacquer_gloss")]
+    pub lacquer_gloss: f32,
+    /// Brushed: fine grooves that stretch the highlights across them, as on
+    /// machined or brushed metal. 0 none, 1 strong.
+    #[serde(default)]
+    pub brushed: f32,
+    /// Which way the grooves run.
+    #[serde(default)]
+    pub brushed_way: BrushedWay,
+}
+
+/// Which way a brushed surface's grooves run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum BrushedWay {
+    /// Along each part's length: down a tube, along a rib, where the surface
+    /// bends least.
+    #[default]
+    FollowsShape,
+    /// Straight up and down the object.
+    Straight,
+    /// Round the object's upright axis, as a part turned on a lathe.
+    Around,
+}
+
+impl BrushedWay {
+    pub const ALL: [BrushedWay; 3] = [BrushedWay::FollowsShape, BrushedWay::Straight, BrushedWay::Around];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BrushedWay::FollowsShape => "Follow Shape",
+            BrushedWay::Straight => "Straight",
+            BrushedWay::Around => "Around",
+        }
+    }
+
+    /// The name the agent's commands use.
+    pub fn key(self) -> &'static str {
+        match self {
+            BrushedWay::FollowsShape => "follow_shape",
+            BrushedWay::Straight => "straight",
+            BrushedWay::Around => "around",
+        }
+    }
+
 }
 
 /// For settings added after scenes were first saved: what a file without
 /// them reads as.
 fn one() -> f32 {
     1.0
+}
+
+fn lacquer_gloss() -> f32 {
+    0.9
 }
 
 fn yes() -> bool {
@@ -1589,6 +1643,10 @@ impl Default for Look {
             depth_of_field: false,
             focus_distance: 10.0,
             aperture: 5.6,
+            lacquer: 0.0,
+            lacquer_gloss: lacquer_gloss(),
+            brushed: 0.0,
+            brushed_way: BrushedWay::FollowsShape,
         }
     }
 }
@@ -1740,6 +1798,10 @@ pub struct LookUniform {
     /// around come from the rays, y 1 when the view through resin does too.
     /// The renderer sets it.
     pub rays: [f32; 4],
+    /// Over the finish: x the lacquer (0 none), y its smoothness, z brushed
+    /// (0 none), w which way the grooves run (0 along the shape, 1 straight
+    /// up the object, 2 round it).
+    pub layers: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2105,6 +2167,15 @@ impl Look {
             u.contact[0] = 1.0 / 60.0;
         }
         u.finish = self.finish_params(self.finish, f);
+        // Resin is glass: a lacquer or grooves on it mean nothing.
+        if self.finish != Finish::Resin {
+            let way = match self.brushed_way {
+                BrushedWay::FollowsShape => 0.0,
+                BrushedWay::Straight => 1.0,
+                BrushedWay::Around => 2.0,
+            };
+            u.layers = [clamp01(self.lacquer), clamp01(self.lacquer_gloss), clamp01(self.brushed), way];
+        }
         if self.glow.on {
             u.glow = self.pack_glow(self.size_of(self.glow.reference, f));
         }
@@ -2368,6 +2439,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// `floor` (on / off) with `floorshadow`, `floorreflect`, `floorrough` (numbers);
 /// `softboxes` (on / off);
 /// `backdrop` (a grey, 0 black to 1 white); `grain`, `sharpen` (0 to 1);
+/// `lacquer`, `lacquergloss`, `brushed` (0 to 1) and `brushedway`
+/// (follow_shape, straight, around);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -2415,6 +2488,14 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "metallic" => look.metallic = number.unwrap_or(0.0),
             "smoothness" => opts.smoothness = number.unwrap_or(0.4),
             "normal" => look.normal_strength = number.unwrap_or(0.0),
+            "lacquer" => look.lacquer = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "lacquergloss" => look.lacquer_gloss = number.unwrap_or(0.9).clamp(0.0, 1.0),
+            "brushed" => look.brushed = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "brushedway" => {
+                if let Some(way) = BrushedWay::ALL.into_iter().find(|w| w.key() == value) {
+                    look.brushed_way = way;
+                }
+            }
             "hdri" => hdri = Some(PathBuf::from(value)),
             "tonemap" => {
                 look.tonemap = match value {

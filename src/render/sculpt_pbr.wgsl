@@ -100,6 +100,10 @@ struct Look {
     // around come from the rays (`ray_lights` and the others below), y 1
     // when the view through resin does too
     rays: vec4<f32>,
+    // Over the finish: x the lacquer (0 none), y its smoothness, z brushed
+    // (0 none), w which way the grooves run (0 along the shape, 1 straight
+    // up the object, 2 round it)
+    layers: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;
@@ -296,6 +300,10 @@ struct Surface {
     // Eye depth of the nearest back face under this pixel, 0 for none (or
     // when no back faces were drawn this frame).
     back_depth: f32,
+    // The way the surface bends least here (a unit vector across smooth_n,
+    // either way along it), and how sure that is (w, 0..1: 0 on a ball or a
+    // flat, which bend alike every way). Brushed grooves follow it.
+    flow: vec4<f32>,
 };
 
 // What a finish makes of a pixel, to be lit by `light_sample`. Every field
@@ -558,6 +566,127 @@ fn v_smith(nv: f32, nl: f32, a: f32) -> f32 {
     return 0.5 / max(gv + gl, 1e-6);
 }
 
+// ---- lacquer and brushing (look.layers) -------------------------------------
+//
+// Over any finish but resin: a clear lacquer, its own sharp highlight over
+// the finish's, and brushing, fine grooves that stretch the highlights
+// across them. Biomechanical pieces live on both: wet black lacquer over
+// ribbing, brushed steel down tubes and pistons.
+
+// The way a surface bends least, across `n`, from how its normal changes
+// (`dn1`, `dn2`) over two steps along it (`e1`, `e2`): the shape operator,
+// and its eigenvector of the smaller curvature. In w how sure (0..1): how
+// much more it bends the other way. 0 where the steps say nothing.
+fn least_bend(n: vec3<f32>, e1: vec3<f32>, e2: vec3<f32>, dn1: vec3<f32>, dn2: vec3<f32>) -> vec4<f32> {
+    var u = e1 - n * dot(e1, n);
+    if (dot(u, u) < 1e-24) {
+        return vec4<f32>(0.0);
+    }
+    u = normalize(u);
+    let w = cross(n, u);
+    let a = vec2<f32>(dot(e1, u), dot(e1, w));
+    let b = vec2<f32>(dot(e2, u), dot(e2, w));
+    let det = a.x * b.y - b.x * a.y;
+    if (abs(det) < 1e-24) {
+        return vec4<f32>(0.0);
+    }
+    // S [a b] = [da db], so S = [da db] [a b]^-1.
+    let inv = mat2x2<f32>(vec2<f32>(b.y, -a.y), vec2<f32>(-b.x, a.x)) * (1.0 / det);
+    let m = mat2x2<f32>(vec2<f32>(dot(dn1, u), dot(dn1, w)), vec2<f32>(dot(dn2, u), dot(dn2, w))) * inv;
+    // Its symmetric part (the true one is; steps across a triangle's
+    // interpolated normals are not quite).
+    let sxx = m[0].x;
+    let syy = m[1].y;
+    let sxy = 0.5 * (m[1].x + m[0].y);
+    let half_diff = 0.5 * (sxx - syy);
+    let root = sqrt(half_diff * half_diff + sxy * sxy);
+    let mean = 0.5 * (sxx + syy);
+    let k1 = mean + root;
+    let k2 = mean - root;
+    let least = select(k1, k2, abs(k2) < abs(k1));
+    // (S - least) v = 0: whichever of its rows says more.
+    var v = vec2<f32>(sxy, least - sxx);
+    let v2 = vec2<f32>(least - syy, sxy);
+    if (dot(v2, v2) > dot(v, v)) {
+        v = v2;
+    }
+    if (dot(v, v) < 1e-30) {
+        return vec4<f32>(0.0);
+    }
+    v = normalize(v);
+    // Curvature below 0.05 (a bend 20 units across) counts as flat.
+    let sure = saturate(abs(abs(k1) - abs(k2)) / (abs(k1) + abs(k2) + 0.05));
+    return vec4<f32>(normalize(u * v.x + w * v.y), sure * sure);
+}
+
+// Which way the grooves run at a point shaded with normal `n`: along the
+// part (where it bends least; straight up the object where that is unsure),
+// straight up the object, or round its upright axis, as look.layers.w says.
+fn groove_direction(s: Surface, n: vec3<f32>) -> vec3<f32> {
+    let up = normalize(s.my);
+    var straight = up - n * dot(up, n);
+    let way = look.layers.w;
+    var d: vec3<f32>;
+    if (way > 1.5) {
+        d = cross(up, n);
+    } else {
+        if (dot(straight, straight) > 1e-8) {
+            straight = normalize(straight);
+        }
+        d = straight;
+        if (way < 0.5 && s.flow.w > 0.0) {
+            var f = s.flow.xyz;
+            if (dot(f, straight) < 0.0) {
+                f = -f;
+            }
+            d = mix(straight, f, s.flow.w);
+        }
+    }
+    d -= n * dot(d, n);
+    if (dot(d, d) < 1e-8) {
+        // Square to the axis (the top of a part turned round it): any way.
+        d = cross(n, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.9));
+    }
+    return normalize(d);
+}
+
+// GGX roughness along the grooves (x) and across them (y) of a surface of
+// roughness `a` brushed by `amount` (0..1): across, rough enough to smear a
+// mirror's highlight into a streak; along, a little sharper than it was.
+fn brushed_alphas(a: f32, amount: f32) -> vec2<f32> {
+    let across = mix(a, max(a * 2.5, 0.3), amount);
+    let along = max(mix(a, a * 0.5, amount), 0.0078125);
+    return vec2<f32>(along, across);
+}
+
+// GGX's microfacet distribution stretched: `h` the half vector in the
+// frame (along the grooves, across them, the normal), `al` the roughness
+// along and across.
+fn d_ggx_aniso(h: vec3<f32>, al: vec2<f32>) -> f32 {
+    let x = h.x / al.x;
+    let y = h.y / al.y;
+    let d = x * x + y * y + h.z * h.z;
+    return 1.0 / (3.14159265 * al.x * al.y * d * d);
+}
+
+// Height-correlated Smith visibility, stretched: `v` and `l` in the frame.
+fn v_smith_aniso(v: vec3<f32>, l: vec3<f32>, al: vec2<f32>) -> f32 {
+    let gv = l.z * length(vec3<f32>(al.x * v.x, al.y * v.y, v.z));
+    let gl = v.z * length(vec3<f32>(al.x * l.x, al.y * l.y, l.z));
+    return 0.5 / max(gv + gl, 1e-6);
+}
+
+// The lacquer's reflectance at cosine `c` (a clear coat of index 1.5).
+fn coat_fresnel(c: f32) -> f32 {
+    return 0.04 + 0.96 * pow5(1.0 - saturate(c));
+}
+
+// The lacquer's GGX roughness (alpha), from look.layers.y.
+fn coat_alpha() -> f32 {
+    let rough = saturate(1.0 - look.layers.y);
+    return max(rough * rough, 0.0078125);
+}
+
 // How much of the reflected surroundings a crease still sees (Lagarde's fit
 // from the ambient occlusion): a smooth surface's narrow reflection is
 // blocked less than the open sky above it, a rough one's about as much.
@@ -708,9 +837,29 @@ fn softbox_glint(s: Surface, n: vec3<f32>, nv: f32, a: f32, f0: vec3<f32>, energ
 fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, smoothness: f32, occlusion: f32) -> vec3<f32> {
     let diffuse = albedo * (1.0 - metallic);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
-    let perceptual_roughness = saturate(1.0 - smoothness);
-    let a = max(perceptual_roughness * perceptual_roughness, 0.0078125);
+    var perceptual_roughness = saturate(1.0 - smoothness);
+    var a = max(perceptual_roughness * perceptual_roughness, 0.0078125);
     let nv = max(dot(n, s.v), 1e-4);
+    // Brushed: the roughness along the grooves and across them, and the
+    // frame they make. Where one roughness must do (the surroundings, the
+    // softboxes), their geometric mean, which keeps the highlight's energy.
+    let brushed = look.layers.z > 0.0;
+    var groove = vec3<f32>(0.0);
+    var al = vec2<f32>(a);
+    var r = reflect(-s.v, n);
+    if (brushed) {
+        groove = groove_direction(s, n);
+        al = brushed_alphas(a, look.layers.z);
+        a = sqrt(al.x * al.y);
+        perceptual_roughness = sqrt(a);
+        // The reflection as a stretched lobe sees it: off a normal bent
+        // toward the one the view would see along the grooves (Filament's
+        // bent reflection vector).
+        let stretch = (al.y - al.x) / (al.y + al.x);
+        let across = cross(groove, s.v);
+        let seen = cross(across, groove);
+        r = reflect(-s.v, normalize(mix(n, seen, stretch)));
+    }
     let dfg = dfg_lookup(nv, perceptual_roughness);
     // What the surroundings give back, all of the lobe, and the factor that
     // returns what bounces between microfacets more than once.
@@ -719,7 +868,6 @@ fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, 
 
     // Indirect. A bumped normal can reflect a direction below the surface's
     // real horizon, which it could not see: that fades out.
-    let r = reflect(-s.v, n);
     let horizon = min(1.0 + dot(r, s.smooth_n), 1.0);
     let ao = min(s.ao, occlusion);
     let reflection = environment(r, perceptual_roughness);
@@ -798,7 +946,12 @@ fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, 
         let nh = saturate(dot(n, h));
         let lh = saturate(dot(light.dir, h));
         let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow5(1.0 - lh);
-        let spec = fresnel * (d_ggx(nh, a) * v_smith(nv, nl, a) * 3.14159265) * energy;
+        var peak = d_ggx(nh, a) * v_smith(nv, nl, a);
+        if (brushed) {
+            let frame = transpose(mat3x3<f32>(groove, cross(n, groove), n));
+            peak = d_ggx_aniso(frame * h, al) * v_smith_aniso(frame * s.v, frame * light.dir, al);
+        }
+        let spec = fresnel * (peak * 3.14159265) * energy;
         color += (direct_diffuse + spec) * light.color * (s.ao_direct * light.shadow * nl);
     }
     return color;
@@ -829,7 +982,76 @@ fn light_sample(s: Surface, m: MaterialSample) -> vec3<f32> {
         }
         color += sheen * m.sheen_amount + scatter * m.scatter_color;
     }
+    if (look.layers.x > 0.0) {
+        color = lacquer_over(s, color);
+    }
     return color * m.dim + m.emission;
+}
+
+// The lacquer over `under`, the finish as lit: the finish seen through it,
+// less what the coat reflects, and the coat's own reflection of the
+// surroundings and highlight of each light. It lies smooth over the fine
+// grain and grooves, on the smooth normal.
+fn lacquer_over(s: Surface, under: vec3<f32>) -> vec3<f32> {
+    let k = look.layers.x;
+    let n = s.smooth_n;
+    let nv = max(dot(n, s.v), 1e-4);
+    let a = coat_alpha();
+    let perceptual = sqrt(a);
+    let dfg = dfg_lookup(nv, perceptual);
+    let reflects = k * mix(dfg.x, dfg.y, 0.04);
+    var color = under * (1.0 - k * coat_fresnel(nv));
+
+    let r = reflect(-s.v, n);
+    let horizon = min(1.0 + dot(r, s.smooth_n), 1.0);
+    var reflection = environment(r, perceptual);
+    var kept = specular_occlusion(nv, s.ao, a);
+    if (look.rays.x > 0.5) {
+        let traced = textureLoad(ray_specular, s.pixel, 0);
+        if (traced.a > -0.5) {
+            reflection = reflection * traced.a + traced.rgb;
+            kept = 1.0;
+        }
+    }
+    color += reflection * reflects * (kept * horizon * horizon);
+
+    let count = light_count();
+    for (var i = 0; i < count; i++) {
+        let light = get_light(i, s);
+        var dir = light.dir;
+        var widen = a;
+        var falloff = 1.0;
+        if (look.light_pos[i].w > 0.5) {
+            // A softbox: its point nearest the reflection, the lobe widened
+            // by how big it looks (as `softbox_glint`).
+            let c = look.light_pos[i].xyz;
+            let side = look.light_side[i].xyz;
+            let up = look.light_up[i].xyz;
+            let facing = cross(side, up);
+            let along = dot(r, facing);
+            var q = c;
+            let t = dot(c - s.world, facing) / select(along, 1e-6, abs(along) < 1e-6);
+            if (t > 0.0) {
+                let hit = s.world + r * t - c;
+                q = c + side * clamp(dot(hit, side) / dot(side, side), -1.0, 1.0)
+                    + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
+            }
+            let to = q - s.world;
+            let far = dot(c - s.world, c - s.world);
+            dir = normalize(to);
+            widen = saturate(a + sqrt(length(side) * length(up)) / (2.0 * sqrt(far)));
+            falloff = look.light_up[i].w / max(far, 1e-12) * (a / widen) * (a / widen);
+        }
+        let nl = saturate(dot(n, dir));
+        if (nl <= 0.0) {
+            continue;
+        }
+        let h = normalize(dir + s.v);
+        let f = k * coat_fresnel(dot(s.v, h));
+        let spec = d_ggx(saturate(dot(n, h)), widen) * v_smith(nv, nl, widen) * 3.14159265;
+        color += light.color * (f * spec * nl * falloff * s.ao_direct * light.shadow);
+    }
+    return color;
 }
 
 // ---- plain ----------------------------------------------------------------
@@ -1773,6 +1995,12 @@ fn mesh_surface(in: VsOut, front: bool) -> Surface {
     s.ao_direct = 1.0;
     s.bent = smooth_n;
     s.back_depth = 0.0;
+    s.flow = vec4<f32>(0.0);
+    if (look.layers.z > 0.0 && look.layers.w < 0.5) {
+        // How the normal turns from this pixel to the next, against how far
+        // along the surface that is.
+        s.flow = least_bend(smooth_n, dpdx(in.world), dpdy(in.world), dpdx(smooth_n), dpdy(smooth_n));
+    }
 
     // Surface grain: a small bump straight from the object-space position,
     // which reads through a matcap exactly as it does under real lights.

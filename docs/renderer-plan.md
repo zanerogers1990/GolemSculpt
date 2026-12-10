@@ -170,6 +170,21 @@ Measured on oni (clay, against 16,384 samples):
 
 Raw 1024 samples is 4.26e-3. Clay is the easy case. The difference shows on resin: at 256 samples the built-in denoiser leaves the blue specks of light seen through the resin, and Intel's leaves none. A glass sphere is clean from 64 samples. See-through backgrounds keep their alpha (the denoised colour is written under it).
 
+### Stage 2b: lacquer and brushed metal (for biomechanical pieces)
+
+Zane said on 2026-12-09 that his renders will mostly be biomechanical designs, not people, so the order changed: subsurface (stage 3) moved down, and two material layers came first. Both are Look settings over any finish but resin, under the Surface Grain card (`Look::lacquer`, `lacquer_gloss`, `brushed`, `brushed_way`; `layers` in the look uniform). The viewport, Ray Traced and Path Traced all show them. The path tracer has them exactly; the viewport is close.
+
+- **Lacquer**: a clear coat (index 1.5) on the smooth normal, so it lies flat over grain and grooves. It has its own GGX highlight (Lacquer Gloss) over the finish. The finish under it gets the light the coat lets through, both coming in and going out. In the tracer it is a fourth lobe, picked by its Fresnel weight. In the viewport (`lacquer_over`) it adds a reflection of the surroundings (the traced one under Ray Traced) and one highlight per light, with softboxes widened as `softbox_glint` does.
+- **Brushed**: anisotropic GGX. Across the grooves the roughness becomes at least 0.3 (a mirror's highlight smears into a streak), and along them it halves. The grooves run one of three ways:
+  - *Follow Shape*: where the surface bends least, from the shape operator of how the normals turn across the triangle in the tracer, or across the pixel in the viewport (`least_bend`). Where the curvature is the same every way, such as a ball or a flat, it falls back to straight.
+  - *Straight*: up the object.
+  - *Around*: round its upright axis, as a lathe leaves them.
+  
+  The tracer samples the stretched visible normals (Heitz) in the groove frame. The viewport uses stretched GGX for plain lights, and Filament's bent reflection vector for the surroundings and softboxes.
+- Already there before this, so not part of the stage: the rough-metal energy fix (multi-scatter compensation, `energy` from the DFG table) in both the viewport and the tracer.
+- Not done: a separate edge colour for metals (F82 tint). Its effect at these sizes is small next to lacquer and brushing.
+- Checks: shaders validated by naga (path, ray, raster), the look uniform layout test, and the GPU path test. `--look lacquer=1,lacquergloss=0.95,brushed=1,brushedway=around` for scripted pictures. The agent's `finish` command takes `lacquer`, `lacquer_gloss`, `brushed`, `brushed_way`.
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.

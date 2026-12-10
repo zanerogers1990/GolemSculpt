@@ -158,6 +158,46 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
         theme::slider(ui, "Scale", &mut o.look.normal_scale, 1.0..=300.0, |v| format!("{v:.0}"));
     }
 
+    // Resin is clear glass: neither means anything on it.
+    if o.look.finish != Finish::Resin {
+        theme::heading(ui, "Lacquer");
+        tip(
+            theme::slider(ui, "Lacquer", &mut o.look.lacquer, 0.0..=1.0, percent),
+            tips,
+            "A clear glossy coat over the finish, as wet paint or varnish: a sharp highlight of its own over whatever is under it.",
+        );
+        if o.look.lacquer > 0.0 {
+            tip(
+                theme::slider(ui, "Lacquer Gloss", &mut o.look.lacquer_gloss, 0.0..=1.0, percent),
+                tips,
+                "How glossy the coat is: low for satin, high for a mirror-wet shine.",
+            );
+        }
+
+        theme::heading(ui, "Brushed");
+        tip(
+            theme::slider(ui, "Brushed", &mut o.look.brushed, 0.0..=1.0, percent),
+            tips,
+            "Fine grooves, as on brushed or machined metal: highlights stretch into streaks across them. Strongest on glossy metal.",
+        );
+        if o.look.brushed > 0.0 {
+            let ways = look::BrushedWay::ALL;
+            let names: Vec<&str> = ways.iter().map(|w| w.name()).collect();
+            let at = ways.iter().position(|&w| w == o.look.brushed_way).unwrap_or(0);
+            if let Some(i) = choice(ui, &names, at) {
+                o.look.brushed_way = ways[i];
+            }
+            theme::hint(
+                ui,
+                match o.look.brushed_way {
+                    look::BrushedWay::FollowsShape => "Grooves run along each part: down tubes, along ribs.",
+                    look::BrushedWay::Straight => "Grooves run straight up and down the object.",
+                    look::BrushedWay::Around => "Grooves run round the object's upright axis, as on a lathe.",
+                },
+            );
+        }
+    }
+
     theme::heading(ui, "Glow");
     let mut on = o.look.glow.on;
     let toggled = tip(

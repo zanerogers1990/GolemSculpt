@@ -217,9 +217,14 @@ fn pt_cosine(n: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
 // as it is seen (Heitz, "Sampling the GGX distribution of visible normals",
 // 2018).
 fn pt_visible_normal(n: vec3<f32>, v: vec3<f32>, a: f32, u: vec2<f32>) -> vec3<f32> {
-    let f = pt_frame(n);
+    return pt_visible_normal_in(pt_frame(n), v, vec2<f32>(a), u);
+}
+
+// The same for a surface rough by `al.x` along the frame's first axis and
+// `al.y` along its second (brushed), the normal its third.
+fn pt_visible_normal_in(f: mat3x3<f32>, v: vec3<f32>, al: vec2<f32>, u: vec2<f32>) -> vec3<f32> {
     let ve = transpose(f) * v;
-    let vh = normalize(vec3<f32>(a * ve.x, a * ve.y, max(ve.z, 1e-4)));
+    let vh = normalize(vec3<f32>(al.x * ve.x, al.y * ve.y, max(ve.z, 1e-4)));
     let across = vh.x * vh.x + vh.y * vh.y;
     let t1 = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(across), across > 1e-7);
     let t2 = cross(vh, t1);
@@ -229,7 +234,14 @@ fn pt_visible_normal(n: vec3<f32>, v: vec3<f32>, a: f32, u: vec2<f32>) -> vec3<f
     let blend = 0.5 * (1.0 + vh.z);
     let p2 = (1.0 - blend) * sqrt(max(1.0 - p1 * p1, 0.0)) + blend * r * sin(turn);
     let nh = p1 * t1 + p2 * t2 + sqrt(max(1.0 - p1 * p1 - p2 * p2, 0.0)) * vh;
-    return f * normalize(vec3<f32>(a * nh.x, a * nh.y, max(nh.z, 1e-6)));
+    return f * normalize(vec3<f32>(al.x * nh.x, al.y * nh.y, max(nh.z, 1e-6)));
+}
+
+// `pt_reflection_pdf` stretched: `v` and `h` in the frame, `al` as above.
+fn pt_reflection_pdf_in(v: vec3<f32>, h: vec3<f32>, al: vec2<f32>) -> f32 {
+    let nv = max(v.z, 1e-4);
+    let g1 = 2.0 * nv / max(nv + length(vec3<f32>(al.x * v.x, al.y * v.y, nv)), 1e-6);
+    return g1 * d_ggx_aniso(h, al) / (4.0 * nv);
 }
 
 // Smith's masking of one direction `nx` (its cosine to the normal) for GGX.
@@ -269,6 +281,9 @@ struct PtHit {
     // The outside of the surface was met (not the inside of a shell).
     front: bool,
     curv: f32,
+    // The way the surface bends least, and how sure (see `least_bend`):
+    // only worked out for brushing along the shape.
+    flow: vec4<f32>,
     // The point in the object's own space, and the object's axes.
     local: vec3<f32>,
     mx: vec3<f32>,
@@ -368,6 +383,20 @@ fn pt_closest(start: vec3<f32>, dir: vec3<f32>, far: f32) -> PtHit {
     let n_local = pt_normal_of(i0) * w0 + pt_normal_of(i1) * b.x + pt_normal_of(i2) * b.y;
     h.curv = pt_curv[i0] * w0 + pt_curv[i1] * b.x + pt_curv[i2] * b.y;
     var smooth_n = geo;
+    h.flow = vec4<f32>(0.0);
+    if (look.layers.z > 0.0 && look.layers.w < 0.5) {
+        // How the corners' normals turn across the triangle, against its
+        // sides, in the world.
+        let n0 = cofactors * pt_normal_of(i0) * hand;
+        let n1 = cofactors * pt_normal_of(i1) * hand;
+        let n2 = cofactors * pt_normal_of(i2) * hand;
+        if (dot(n0, n0) > 1e-20 && dot(n1, n1) > 1e-20 && dot(n2, n2) > 1e-20 && dot(n_local, n_local) > 1e-12) {
+            let u0 = normalize(n0);
+            let to_world = mat3x3<f32>(m[0], m[1], m[2]);
+            h.flow = least_bend(normalize(cofactors * n_local * hand), to_world * (c[1] - c[0]), to_world * (c[2] - c[0]),
+                normalize(n1) - u0, normalize(n2) - u0);
+        }
+    }
     if (dot(n_local, n_local) > 1e-12) {
         smooth_n = normalize(cofactors * n_local * hand);
         // The mesh's normals say which side is outside, whichever way its
@@ -468,14 +497,19 @@ fn pt_mis(a: f32, b: f32) -> f32 {
 
 // ---- surfaces -----------------------------------------------------------------
 
-// How a surface scatters light: matte, a GGX highlight, and a second,
-// sharper one (the finish's wet film or wax), each picked as often as it
+// How a surface scatters light: matte, a GGX highlight (stretched across
+// the grooves where it is brushed), a second, sharper one (the finish's wet
+// film or wax), and over them all the lacquer's, each picked as often as it
 // is likely to matter.
 struct PtBsdf {
     n: vec3<f32>,
     diffuse: vec3<f32>,
     f0: vec3<f32>,
-    a: f32,
+    // The highlight's roughness along and across the frame's first two axes
+    // (the grooves and across them; equal where it is not brushed), and the
+    // frame, the normal its third axis.
+    al: vec2<f32>,
+    frame: mat3x3<f32>,
     // What returns the light that bounces between microfacets more than once.
     energy: vec3<f32>,
     sheen: f32,
@@ -483,16 +517,24 @@ struct PtBsdf {
     scatter: vec3<f32>,
     wrap: f32,
     scatter_shadow: f32,
+    // The lacquer: how much (0 none), its roughness, the smooth normal it
+    // lies on, and how much of the light the finish under it gets through
+    // toward the eye.
+    coat: f32,
+    coat_a: f32,
+    coat_n: vec3<f32>,
+    coat_through: f32,
     p_diffuse: f32,
     p_spec: f32,
     p_sheen: f32,
+    p_coat: f32,
 };
 
 // `least_a` the least roughness a highlight may have here: highlights seen
 // only by way of a matte bounce are blurred, which costs little of the look
 // and keeps the paths that find a light by a pinpoint highlight from
 // leaving sparkles (as Cycles' Filter Glossy does).
-fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>, least_a: f32) -> PtBsdf {
+fn pt_bsdf(m: MaterialSample, s: Surface, v: vec3<f32>, geo: vec3<f32>, least_a: f32) -> PtBsdf {
     var b: PtBsdf;
     // A bumped normal facing away from the eye shades as one just facing it.
     var n = normalize(m.normal);
@@ -505,28 +547,50 @@ fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>, least_a: f32) -> PtB
     b.diffuse = m.albedo * (1.0 - metallic);
     b.f0 = mix(vec3<f32>(0.04), m.albedo, metallic);
     let rough = saturate(1.0 - m.smoothness);
-    b.a = max(max(rough * rough, 0.0078125), least_a);
+    let a = max(rough * rough, 0.0078125);
+    if (look.layers.z > 0.0) {
+        let groove = groove_direction(s, n);
+        b.frame = mat3x3<f32>(groove, cross(n, groove), n);
+        b.al = max(brushed_alphas(a, look.layers.z), vec2<f32>(least_a));
+    } else {
+        b.frame = pt_frame(n);
+        b.al = vec2<f32>(max(a, least_a));
+    }
     let nv = max(dot(n, v), 1e-4);
-    let dfg = dfg_lookup(nv, sqrt(b.a));
+    let dfg = dfg_lookup(nv, sqrt(sqrt(b.al.x * b.al.y)));
     b.energy = 1.0 + b.f0 * (1.0 / max(dfg.y, 1e-3) - 1.0);
     b.sheen = max(m.sheen_amount, 0.0);
     b.sheen_a = max(clamp(sqrt(2.0 / (max(m.sheen_power, 0.0) + 2.0)), 0.0078125, 1.0), least_a);
     b.scatter = m.scatter_color;
     b.wrap = m.scatter_wrap;
     b.scatter_shadow = m.scatter_shadow;
+
+    b.coat = look.layers.x;
+    b.coat_a = max(coat_alpha(), least_a);
+    var cn = s.smooth_n;
+    let cnv0 = dot(cn, v);
+    if (cnv0 < 1e-3) {
+        cn = normalize(cn + v * (1e-3 - cnv0));
+    }
+    b.coat_n = cn;
+    let w_coat = b.coat * coat_fresnel(dot(cn, v));
+    b.coat_through = 1.0 - w_coat;
+
     let fresnel = b.f0 + (vec3<f32>(1.0) - b.f0) * pow5(1.0 - nv);
-    let w_spec = luminance(fresnel * b.energy);
-    let w_diffuse = luminance(b.diffuse) * (1.0 - luminance(fresnel));
-    let w_sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - nv));
-    let total = w_spec + w_diffuse + w_sheen;
+    let w_spec = luminance(fresnel * b.energy) * b.coat_through;
+    let w_diffuse = luminance(b.diffuse) * (1.0 - luminance(fresnel)) * b.coat_through;
+    let w_sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - nv)) * b.coat_through;
+    let total = w_spec + w_diffuse + w_sheen + w_coat;
     if (total <= 1e-6) {
         b.p_diffuse = 1.0;
         b.p_spec = 0.0;
         b.p_sheen = 0.0;
+        b.p_coat = 0.0;
     } else {
         b.p_diffuse = w_diffuse / total;
         b.p_spec = w_spec / total;
         b.p_sheen = w_sheen / total;
+        b.p_coat = w_coat / total;
     }
     return b;
 }
@@ -535,25 +599,47 @@ fn pt_bsdf(m: MaterialSample, v: vec3<f32>, geo: vec3<f32>, least_a: f32) -> PtB
 // per unit of that light, times the cosine (rgb), and how likely
 // `pt_sample` picks `l` (a).
 fn pt_eval(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> vec4<f32> {
-    let nl = dot(b.n, l);
-    if (nl <= 0.0) {
-        return vec4<f32>(0.0);
-    }
-    let nv = max(dot(b.n, v), 1e-4);
+    var f = vec3<f32>(0.0);
+    var pdf = 0.0;
     let h = normalize(v + l);
-    let nh = saturate(dot(b.n, h));
     let vh = saturate(dot(v, h));
-    let fresnel = b.f0 + (vec3<f32>(1.0) - b.f0) * pow5(1.0 - vh);
-    let spec = fresnel * (d_ggx(nh, b.a) * v_smith(nv, nl, b.a)) * b.energy;
-    let matte = b.diffuse * ((1.0 - 0.04) / PT_PI);
-    var sheen = 0.0;
-    var p_sheen = 0.0;
-    if (b.sheen > 0.0) {
-        sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - vh)) * d_ggx(nh, b.sheen_a) * v_smith(nv, nl, b.sheen_a);
-        p_sheen = pt_reflection_pdf(nv, nh, b.sheen_a);
+    let nl = dot(b.n, l);
+    if (nl > 0.0) {
+        let nv = max(dot(b.n, v), 1e-4);
+        let nh = saturate(dot(b.n, h));
+        let to_frame = transpose(b.frame);
+        let vf = to_frame * v;
+        let lf = to_frame * l;
+        let hf = to_frame * h;
+        let fresnel = b.f0 + (vec3<f32>(1.0) - b.f0) * pow5(1.0 - vh);
+        let spec = fresnel * (d_ggx_aniso(hf, b.al) * v_smith_aniso(vf, lf, b.al)) * b.energy;
+        let matte = b.diffuse * ((1.0 - 0.04) / PT_PI);
+        var sheen = 0.0;
+        var p_sheen = 0.0;
+        if (b.sheen > 0.0) {
+            sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - vh)) * d_ggx(nh, b.sheen_a) * v_smith(nv, nl, b.sheen_a);
+            p_sheen = pt_reflection_pdf(nv, nh, b.sheen_a);
+        }
+        // Light the lacquer reflects on the way in or out never reaches
+        // the finish under it, or the eye.
+        var through = 1.0;
+        if (b.coat > 0.0) {
+            through = b.coat_through * (1.0 - b.coat * coat_fresnel(dot(b.coat_n, l)));
+        }
+        f = (matte + spec + vec3<f32>(sheen)) * (nl * through);
+        pdf = b.p_diffuse * nl / PT_PI + b.p_spec * pt_reflection_pdf_in(vf, hf, b.al) + b.p_sheen * p_sheen;
     }
-    let pdf = b.p_diffuse * nl / PT_PI + b.p_spec * pt_reflection_pdf(nv, nh, b.a) + b.p_sheen * p_sheen;
-    return vec4<f32>((matte + spec + vec3<f32>(sheen)) * nl, pdf);
+    if (b.coat > 0.0) {
+        let cl = dot(b.coat_n, l);
+        if (cl > 0.0) {
+            let cnv = max(dot(b.coat_n, v), 1e-4);
+            let cnh = saturate(dot(b.coat_n, h));
+            let coat = b.coat * coat_fresnel(vh) * d_ggx(cnh, b.coat_a) * v_smith(cnv, cl, b.coat_a);
+            f += vec3<f32>(coat * cl);
+            pdf += b.p_coat * pt_reflection_pdf(cnv, cnh, b.coat_a);
+        }
+    }
+    return vec4<f32>(f, pdf);
 }
 
 // A direction to carry the path on along, picked by one of the lobes, and
@@ -567,15 +653,16 @@ fn pt_sample(b: PtBsdf, v: vec3<f32>) -> PtSampled {
     var s: PtSampled;
     let pick = pt_random();
     let u = pt_random2();
+    s.glossy = true;
     if (pick < b.p_diffuse) {
         s.dir = pt_cosine(b.n, u);
         s.glossy = false;
     } else if (pick < b.p_diffuse + b.p_spec) {
-        s.dir = reflect(-v, pt_visible_normal(b.n, v, b.a, u));
-        s.glossy = true;
-    } else {
+        s.dir = reflect(-v, pt_visible_normal_in(b.frame, v, b.al, u));
+    } else if (pick < b.p_diffuse + b.p_spec + b.p_sheen) {
         s.dir = reflect(-v, pt_visible_normal(b.n, v, b.sheen_a, u));
-        s.glossy = true;
+    } else {
+        s.dir = reflect(-v, pt_visible_normal(b.coat_n, v, b.coat_a, u));
     }
     return s;
 }
@@ -616,6 +703,7 @@ fn pt_surface(h: PtHit, v: vec3<f32>, pixel: vec2<u32>, width: f32) -> Surface {
     s.ao_direct = 1.0;
     s.bent = h.smooth_n;
     s.back_depth = 0.0;
+    s.flow = h.flow;
     return s;
 }
 
@@ -1090,7 +1178,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         var add = carried * given_off;
         carried *= dim;
-        let b = pt_bsdf(m, v, h.geo, least_a);
+        let b = pt_bsdf(m, s, v, h.geo, least_a);
         if (bounce == 0u) {
             guide = PtGuide(min((b.diffuse + b.f0) * dim, vec3<f32>(1.0)), b.n, h.t);
         }
@@ -1118,7 +1206,7 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         if (matte) {
             least_a = max(least_a, PT_SOFTEN);
         }
-        spread = max(spread, select(0.3, b.a, next.glossy));
+        spread = max(spread, select(0.3, max(b.al.x, b.al.y), next.glossy));
         inside = false;
 
         // Paths that carry little light end early, the rest carry more

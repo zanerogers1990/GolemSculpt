@@ -186,6 +186,8 @@ impl Running {
             "glow": { "on": look.glow.on, "preset": glow },
             "metallic": look.metallic, "smoothness": o.smoothness,
             "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
+            "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,
+            "brushed": look.brushed, "brushed_way": look.brushed_way.key(),
             "colour": rgb255(o.base_color),
         })
     }
@@ -334,6 +336,15 @@ impl Running {
             None => None,
         };
         let base = colour(args, "colour")?;
+        let brushed_way = match text(args, "brushed_way") {
+            Some(word) => Some(
+                look::BrushedWay::ALL
+                    .into_iter()
+                    .find(|w| key(w.key()) == key(word))
+                    .ok_or_else(|| format!("There is no brushed_way \"{word}\": follow_shape, straight or around."))?,
+            ),
+            None => None,
+        };
         let mut said = Vec::new();
         let o = &mut self.doc.opts;
         match (preset, wanted) {
@@ -362,6 +373,18 @@ impl Running {
         }
         if let Some(v) = between(args, "normal_scale", 1.0, 300.0) {
             o.look.normal_scale = v;
+        }
+        if let Some(v) = between(args, "lacquer", 0.0, 1.0) {
+            o.look.lacquer = v;
+        }
+        if let Some(v) = between(args, "lacquer_gloss", 0.0, 1.0) {
+            o.look.lacquer_gloss = v;
+        }
+        if let Some(v) = between(args, "brushed", 0.0, 1.0) {
+            o.look.brushed = v;
+        }
+        if let Some(way) = brushed_way {
+            o.look.brushed_way = way;
         }
         if let Some(base) = base {
             o.base_color = base;
