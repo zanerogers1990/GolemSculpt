@@ -25,6 +25,8 @@ const RAISE_INK: Color32 = Color32::from_rgb(120, 204, 132);
 const DEFAULT_WALL: f32 = 0.2;
 /// Tiles across a row.
 const TILES_ACROSS: usize = 4;
+/// A finished preview on its way for longer than this is said to be, in place of the triangle count.
+const SAY_FINISHING_SECONDS: f64 = 0.6;
 
 const SHORTCUTS: &[(&str, &str)] = &[
     ("Tile, then click", "Place a shape (drag to size)"),
@@ -481,12 +483,19 @@ impl ShapesTool {
 
             let mut detail = self.session.shapes.detail;
             let r = theme::slider(ui, "Detail", &mut detail, MIN_DETAIL..=MAX_DETAIL, |v| format!("{:.0}", v.round()));
-            if theme::tip(r, cx.tips, "How finely the finished object is made: more detail keeps small shapes and sharp edges, and makes a heavier object.").changed() {
+            if theme::tip(r, cx.tips, "How finely the finished object is made: more detail keeps small shapes and sharp edges, and makes a heavier object. Leave the shapes alone for a moment and the view shows the object at this detail.").changed() {
                 self.panel_edit(cx, false, |shapes, _| shapes.detail = detail.round().clamp(MIN_DETAIL, MAX_DETAIL));
             }
-            let estimate = self.look.estimate(self.session.shapes.detail);
-            if estimate > 0 {
-                theme::line(ui, &format!("About {} triangles when done", theme::count(estimate)), theme::HINT());
+            // One line whatever it says, so nothing below it jumps as the preview comes and goes.
+            let size = match self.look.triangles(&self.session.shapes.build, self.session.shapes.detail) {
+                Some((triangles, true)) => Some(format!("{} triangles, shown as it will be made", theme::count(triangles))),
+                // A finished preview that takes a while is worth a word: the view is about to sharpen.
+                Some(_) if self.look.finishing().is_some_and(|seconds| seconds > SAY_FINISHING_SECONDS) => Some("Making the full-detail preview...".to_owned()),
+                Some((triangles, false)) if triangles > 0 => Some(format!("About {} triangles when done", theme::count(triangles))),
+                _ => None,
+            };
+            if let Some(size) = size {
+                theme::line(ui, &size, theme::HINT());
             }
 
             ui.horizontal(|ui| {

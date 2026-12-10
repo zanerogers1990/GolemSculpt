@@ -23,7 +23,7 @@ pub const MAX_SAMPLES: usize = 1_000_000_000;
 /// noise to hold back from, and at the usual strength a chamfer's two edges came out a few
 /// hundredths of a cell off true, some vertices high and some low, which smooth shading showed
 /// as teeth along them.
-const DAMPING: f32 = 0.01;
+pub(crate) const DAMPING: f32 = 0.01;
 
 impl Build {
     /// The build ready to be asked about any point.
@@ -96,13 +96,16 @@ pub fn surface_of_with(field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sy
     if cancel() {
         return Err(lattice::STOPPED.into());
     }
-    crate::creases::sharpen(&mut surface, field, grid.cell);
+    crate::creases::sharpen(&mut surface, field, grid.cell, cancel);
+    if cancel() {
+        return Err(lattice::STOPPED.into());
+    }
     Ok(surface)
 }
 
 /// The lattice of spacing `cell` over `bounds`, or a coarser one if that would be more than
 /// [`MAX_SAMPLES`].
-fn grid_for(bounds: &Aabb, cell: f32) -> Result<Grid, String> {
+pub(crate) fn grid_for(bounds: &Aabb, cell: f32) -> Result<Grid, String> {
     // The lattice keeps its coordinates in 16 bits, so no axis may have more samples than that.
     let mut cell = cell.max(bounds.size().max_element() / 8000.0);
     loop {

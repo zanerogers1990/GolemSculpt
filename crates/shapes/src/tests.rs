@@ -995,3 +995,86 @@ fn the_panel_draws_a_group_and_its_shapes() {
     ok(bench.command(&mut tool, "select", &args([("group", 1.into())])));
     draw(&mut bench, &mut tool, &ctx);
 }
+
+/// Frames until the view shows the build as it will be made.
+fn finished_preview(bench: &mut Bench, tool: &mut ShapesTool) {
+    for _ in 0..4000 {
+        bench.frame(tool);
+        let shapes = tool.shapes();
+        if tool.look.finished(&shapes.build, shapes.detail).is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the finished preview never came");
+}
+
+#[test]
+fn left_alone_the_view_shows_the_object_and_done_hands_it_over() {
+    let (mut bench, mut tool) = bench();
+    plate_bolt_and_bore(&mut bench, &mut tool);
+    ok(bench.command(&mut tool, "settings", &args([("detail", 140.0f32.into())])));
+    finished_preview(&mut bench, &mut tool);
+    let triangles = tool.look.preview.data().indices.len() / 3;
+    let list = ok(bench.command(&mut tool, "list", &Saved::Null));
+    assert!(list.contains("\"preview\": \"finished\"") && list.contains(&format!("\"triangles\": {triangles}")), "{list}");
+
+    // A change, and the view is a quick draft of it until it has been left alone again.
+    ok(bench.command(&mut tool, "set", &args([("shape", 2.into()), ("blend", 0.3f32.into())])));
+    bench.frame(&mut tool);
+    let list = ok(bench.command(&mut tool, "list", &Saved::Null));
+    assert!(list.contains("\"preview\": \"quick\""), "{list}");
+    finished_preview(&mut bench, &mut tool);
+    let (positions, indices) = (tool.look.preview.data().positions.clone(), tool.look.preview.data().indices.clone());
+
+    // The panel says so, either way.
+    let ctx = egui::Context::default();
+    sculpt_toolkit::theme::install(&ctx);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| bench.call(|cx| tool.panel(ui, cx)));
+    assert!(!output.shapes.is_empty());
+    output.textures_delta.clear();
+
+    // Done makes the object of the very mesh that was on screen.
+    ok(bench.command(&mut tool, "done", &Saved::Null));
+    let object = tool.editing().expect("the object was made");
+    let mesh = mesh_of(&mut bench, object);
+    assert_eq!(mesh.indices, indices);
+    assert_eq!(mesh.positions, positions);
+    bench.frame(&mut tool);
+    assert!(!tool.look.busy(), "the object shows its shapes: there is nothing to preview");
+    bench.leave(&mut tool);
+    assert!(tool.look.preview.is_empty(), "put away, the tool lets go of the preview");
+}
+
+#[test]
+fn done_at_once_and_done_after_the_preview_make_the_same_object() {
+    let made = |wait: bool| {
+        let (mut bench, mut tool) = bench();
+        plate_bolt_and_bore(&mut bench, &mut tool);
+        ok(bench.command(&mut tool, "settings", &args([("detail", 140.0f32.into())])));
+        if wait {
+            finished_preview(&mut bench, &mut tool);
+        }
+        ok(bench.command(&mut tool, "done", &Saved::Null));
+        let object = tool.editing().expect("the object was made");
+        mesh_of(&mut bench, object)
+    };
+    let (at_once, after) = (made(false), made(true));
+    assert!(at_once.indices.len() > 3000);
+    assert_eq!(at_once.indices, after.indices);
+    assert_eq!(at_once.positions, after.positions);
+}
+
+/// The mesh a finished preview holds is what the object is made of, put where the build stands in
+/// the object: whatever it is, so this one is not the build's at all.
+#[test]
+fn a_preview_that_is_the_object_is_handed_over_and_not_worked_out_again() {
+    let mut shapes = crate::shapes::Shapes::default();
+    shapes.push(sculpt_solid::Piece::new(Kind::Ball), None);
+    shapes.offset = Vec3::new(3.0, 0.0, 0.0);
+    let ready = sculpt_toolkit::Preview::from_mesh(cube(0.5));
+    let made = sculpt_toolkit::jobs::Jobs::plain().spawn("Build", move |job| crate::bake::build(&shapes, Some(ready), job)).wait().expect("made");
+    assert_eq!(made.triangles, 12);
+    let MeshData::Plain { mesh, .. } = made.mesh else { panic!("a plain mesh, on the bench") };
+    assert!(mesh.positions.iter().all(|p| (p.x - 3.0).abs() <= 0.5 + 1e-6));
+}

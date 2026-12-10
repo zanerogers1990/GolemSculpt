@@ -45,8 +45,9 @@ const DAMPING: f32 = 0.001;
 const ROUND: f32 = 1.0;
 
 /// Moves the vertices of `surface` that sit beside a crease of `field` on to it. `cell` is the
-/// size of the cells the surface was extracted with.
-pub(crate) fn sharpen(surface: &mut Surface, field: &Field, cell: f32) {
+/// size of the cells the surface was extracted with. Once `cancel` says so the rest are left
+/// where they are: the surface is then only part done, and the caller throws it away.
+pub(crate) fn sharpen(surface: &mut Surface, field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sync)) {
     let mirror = field.mirror();
     let positions = &surface.positions;
     // The vertices whose triangles do not all face one way.
@@ -74,6 +75,9 @@ pub(crate) fn sharpen(surface: &mut Surface, field: &Field, cell: f32) {
     let moved: Vec<Option<Vec3>> = list
         .par_iter()
         .map(|&v| {
+            if cancel() {
+                return None;
+            }
             let p = positions[v as usize];
             let mut to = on_crease(field, p, cell)?;
             // A vertex on a mirror plane stays on it.

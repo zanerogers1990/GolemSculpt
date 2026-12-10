@@ -118,3 +118,37 @@ fn times_a_mirrored_build() {
         time(&format!("50 mirrored, {detail} across"), &build, detail);
     }
 }
+
+/// Where a build's time goes at each level a preview is made at, from the quickest draft to the
+/// finished detail: sampling (which can be stopped part way), extraction and the crease pass.
+#[test]
+#[ignore]
+fn times_the_stages_of_a_build() {
+    use sculpt_volume::{ExtractOptions, extract};
+    println!("{:>24}  {:>8} {:>8} {:>8} {:>8}  {:>9}", "", "sample", "extract", "creases", "all", "triangles");
+    for count in [3, 10, 50, 200] {
+        let build = crowd(count);
+        for detail in [48.0, 70.0, 110.0, 200.0, 400.0] {
+            let cell = build.cell_for(detail);
+            let mut best = [f64::MAX; 4];
+            let mut triangles = 0;
+            for _ in 0..4 {
+                let start = Instant::now();
+                let field = build.field();
+                let grid = crate::mesh::grid_for(&field.bounds().expanded(cell), cell).unwrap();
+                let sampled = crate::lattice::sample(&field, &grid, &|| false).unwrap();
+                let sampled_at = start.elapsed().as_secs_f64() * 1000.0;
+                let options = ExtractOptions { mirror: field.mirror(), damping: crate::mesh::DAMPING, ..ExtractOptions::default() };
+                let mut surface = extract(&sampled, &grid, &options).unwrap();
+                let extracted_at = start.elapsed().as_secs_f64() * 1000.0;
+                crate::creases::sharpen(&mut surface, &field, grid.cell, &|| false);
+                let all = start.elapsed().as_secs_f64() * 1000.0;
+                triangles = surface.indices.len() / 3;
+                for (best, now) in best.iter_mut().zip([sampled_at, extracted_at - sampled_at, all - extracted_at, all]) {
+                    *best = best.min(now);
+                }
+            }
+            println!("{:>24}  {:8.2} {:8.2} {:8.2} {:8.2}  {triangles:>9}", format!("{count} pieces, {detail} across"), best[0], best[1], best[2], best[3]);
+        }
+    }
+}

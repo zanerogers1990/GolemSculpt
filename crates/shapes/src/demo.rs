@@ -200,6 +200,11 @@ pub(crate) fn demo(tool: &mut ShapesTool, cx: &mut Ctx, what: &str) {
     }
     let shown = tool.world_bounds();
     cx.frame_view(Aabb::union(shown, scene));
+    if !words.contains(&"made") {
+        // A picture of the build shows it as it will be made, whenever the picture is taken.
+        let shapes = &tool.session.shapes;
+        tool.look.settle(&shapes.build, shapes.detail);
+    }
     if words.contains(&"made") {
         let result = tool.finish_and_wait(cx);
         if let Err(e) = result {

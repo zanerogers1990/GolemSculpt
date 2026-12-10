@@ -2,9 +2,10 @@
 //! blend, which stays editable after it is made.
 //!
 //! The scene only ever holds an ordinary mesh; the tool holds the shapes. While the tool is up it
-//! edits one build (`session.rs`) with its own Ctrl+Z, and shows it as a live preview. Putting the
+//! edits one build (`session.rs`) with its own Ctrl+Z, and shows it as a live preview: a quick one at
+//! once, then, left alone a moment, the object exactly as it will be made (`look.rs`). Putting the
 //! tool away, by any route, builds the shapes into the object off the interface thread and commits one
-//! scene step (`bake.rs`). The tool remembers which meshes it built from which shapes (`memory.rs`), so
+//! scene step (`bake.rs`); a preview that is already the object is simply handed over. The tool remembers which meshes it built from which shapes (`memory.rs`), so
 //! the scene's own undo and redo give back the shapes that go with the mesh they give back, and a
 //! mesh that has been sculpted since is noticed and not overwritten until a shape is changed.
 //!
@@ -405,11 +406,19 @@ impl ShapesTool {
         let stands_in = self.session.needs_bake() || building || (self.session.object().is_none() && !self.session.shapes.is_empty());
         let matrix = self.space.matrix();
         if stands_in {
-            self.look.refresh(&self.session.shapes.build, moving);
+            let before = self.look.preview.version();
+            self.look.refresh(&self.session.shapes.build, self.session.shapes.detail, moving);
+            if self.look.preview.version() != before {
+                // The panel says what the view shows: it is drawn again now that this has changed.
+                cx.repaint();
+            }
             draw.instances(&self.look.preview, Style::solid(CLAY).in_picture(), &[matrix]);
             if let Some(object) = self.session.object() {
                 draw.hide(object);
             }
+        } else {
+            // The object itself shows these shapes: there is nothing to preview.
+            self.look.stop();
         }
         if !cx.clean_view {
             self.look.draw_ghosts(draw, &self.session.shapes.build, &self.session.group(), matrix);
@@ -417,7 +426,8 @@ impl ShapesTool {
                 self.look.draw_placing(draw, kind, centre, radius, turn, matrix);
             }
         }
-        if moving {
+        // A preview on its way is taken in on a later frame.
+        if moving || self.look.busy() {
             cx.repaint();
         }
     }
@@ -468,6 +478,8 @@ impl Tool for ShapesTool {
 
     fn leave(&mut self, cx: &mut Ctx) {
         self.close_session(cx);
+        // The preview's mesh is let go of: it can be as large as the object.
+        self.look.invalidate();
         self.gizmo_target = None;
         self.placing_at = None;
     }

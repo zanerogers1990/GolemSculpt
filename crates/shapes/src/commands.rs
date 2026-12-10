@@ -141,7 +141,7 @@ const SET_GROUP_SETTINGS: [Setting; GROUP_SHARED + 1] = {
 pub(crate) static COMMANDS: [CommandInfo; 18] = [
     CommandInfo::new(
         "list",
-        "Answer every shape of the object being built (number, name, kind, mode, position, size, rotation, blend, the group it is in...), every group of shapes (number, name, how it joins the rest, which shapes are in it), which is selected, the mirror and detail settings, the saved parts, and which object it is.",
+        "Answer every shape of the object being built (number, name, kind, mode, position, size, rotation, blend, the group it is in...), every group of shapes (number, name, how it joins the rest, which shapes are in it), which is selected, the mirror and detail settings, the saved parts, and which object it is. preview is \"finished\" once the view shows the object exactly as done will make it (a moment after the last change) and \"quick\" while it still shows a quick draft; triangles is how many the object will have (exact when preview is finished, an estimate otherwise).",
         &[],
     ),
     CommandInfo::new(
@@ -784,6 +784,13 @@ impl ShapesTool {
             .map(|i| shape_report(shapes, i, self.space.piece_to_world(&shapes.build.pieces[i]), self.session.selected == Some(i), &self.space))
             .collect();
         let mirror = shapes.build.mirror;
+        // What the view shows of the build: the object as it will be made, or a quick draft of it
+        // (for a moment after each change, and on a build nothing has been drawn of yet).
+        let triangles = self.look.triangles(&shapes.build, shapes.detail);
+        let preview = match triangles {
+            Some((_, true)) => "finished",
+            _ => "quick",
+        };
         report(&[
             ("object", self.editing_name(cx).as_deref().map_or(Saved::Null, Saved::from)),
             ("shapes", Saved::List(list)),
@@ -794,6 +801,8 @@ impl ShapesTool {
             ("mirror_y", mirror[1].into()),
             ("mirror_z", mirror[2].into()),
             ("detail", shapes.detail.into()),
+            ("preview", preview.into()),
+            ("triangles", triangles.map_or(Saved::Null, |(n, _)| Saved::from(n as i32))),
             ("radial_count", (shapes.build.radial.count as i32).into()),
             ("radial_axis", ["X", "Y", "Z"][shapes.build.radial.axis.min(2) as usize].into()),
             ("fixed_edges", shapes.fixed_edges.into()),
