@@ -115,6 +115,8 @@ override PT_FINISH: u32 = 0u;
 override PT_GLOW: bool = false;
 // Glowing triangles picked as lights (`pt_glow_direct`); only with PT_GLOW.
 override PT_GLOW_LIGHTS: bool = false;
+// Fog round the model (look.fog).
+override PT_FOG: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -134,7 +136,7 @@ var<private> pt_dim: u32;
 
 // How many dimensions each bounce may use: more than any uses (3 lights,
 // a glowing triangle and a point on it, a lobe, a direction, an ending), so one bounce's never take another's.
-const PT_DIMS_PER_BOUNCE: u32 = 20u;
+const PT_DIMS_PER_BOUNCE: u32 = 24u;
 
 // The least roughness (GGX alpha) of a highlight seen past a matte bounce.
 const PT_SOFTEN: f32 = 0.3;
@@ -880,6 +882,10 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
         if (facing) {
             lit = pt_visibility(start, l, far);
         }
+        // Less of it gets through the fog.
+        if (PT_FOG) {
+            strength *= pt_fog_through(start, l, far);
+        }
         if (nl > 0.0 && facing) {
             // A shadow as dark as the lighting's Shadow strength makes it,
             // as the viewport has it: a studio's bounce cards lift it.
@@ -892,6 +898,9 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             // plain one.
             let wrapped = saturate((nl + b.wrap) / (1.0 + b.wrap));
             var given = look.light_color[i].rgb;
+            if (PT_FOG) {
+                given *= pt_fog_through(start, l, far);
+            }
             if (softbox) {
                 let c = look.light_pos[i].xyz - at;
                 given *= look.light_up[i].w / max(dot(c, c), 1e-12);
@@ -957,6 +966,164 @@ fn pt_floor_dark(at: vec3<f32>) -> vec3<f32> {
     }
     let open = pt_visibility(start, pt_cosine(up, pt_random2()), pt.params.w);
     return saturate(1.0 - lit * open) * floor_fade(at);
+}
+
+// ---- fog ----------------------------------------------------------------------
+//
+// A bell of fog round the model (look.fog): thickest at its middle, thinning
+// smoothly out (a Gaussian, so it has no edge to see). Along a straight line
+// how much it holds comes out exactly, with the error function, so where a
+// ray scatters in it is picked as often as light would, with no stepping,
+// and how much light gets through it is exact too. Where a ray scatters,
+// the fog is lit straight from each light, unless the model is in the way:
+// its shadow cuts the lit haze into beams. Then the ray goes on in a new
+// direction, picked as the fog scatters light (Henyey and Greenstein's
+// phase, brighter toward a light behind it).
+
+// erf(x), to within 1.5e-7 (Abramowitz and Stegun 7.1.26).
+fn pt_erf(x: f32) -> f32 {
+    let a = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let p = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    return sign(x) * (1.0 - p * exp(-a * a));
+}
+
+// The x whose erf is `y` (Giles, single precision).
+fn pt_erfinv(y: f32) -> f32 {
+    var w = -log(max((1.0 - y) * (1.0 + y), 1e-30));
+    var p: f32;
+    if (w < 5.0) {
+        w -= 2.5;
+        p = 2.81022636e-08;
+        p = 3.43273939e-07 + p * w;
+        p = -3.5233877e-06 + p * w;
+        p = -4.39150654e-06 + p * w;
+        p = 0.00021858087 + p * w;
+        p = -0.00125372503 + p * w;
+        p = -0.00417768164 + p * w;
+        p = 0.246640727 + p * w;
+        p = 1.50140941 + p * w;
+    } else {
+        w = sqrt(w) - 3.0;
+        p = -0.000200214257;
+        p = 0.000100950558 + p * w;
+        p = 0.00134934322 + p * w;
+        p = -0.00367342844 + p * w;
+        p = 0.00573950773 + p * w;
+        p = -0.0076224613 + p * w;
+        p = 0.00943887047 + p * w;
+        p = 1.00167406 + p * w;
+        p = 2.83297682 + p * w;
+    }
+    return p * y;
+}
+
+// The fog along the line from `o` along `d` (of unit length): where along it
+// it is thickest (`middle`), how fast it thins (`scale`, the bell's spread
+// times the square root of 2) and how much it holds, so that between `a`
+// and `b` there is amount * (erf((b - middle) / scale) - erf((a - middle) / scale)).
+struct PtFogLine {
+    middle: f32,
+    scale: f32,
+    amount: f32,
+};
+
+fn pt_fog_line(o: vec3<f32>, d: vec3<f32>) -> PtFogLine {
+    let c = look.fog_at.xyz - o;
+    let middle = dot(c, d);
+    let off = max(dot(c, c) - middle * middle, 0.0);
+    let s = look.fog.y;
+    var line: PtFogLine;
+    line.middle = middle;
+    line.scale = s * 1.41421356;
+    line.amount = look.fog.x * exp(-off / (2.0 * s * s)) * s * 1.25331414;
+    return line;
+}
+
+// How much of the light from `far` along `d` gets through the fog to `o`.
+fn pt_fog_through(o: vec3<f32>, d: vec3<f32>, far: f32) -> f32 {
+    let line = pt_fog_line(o, d);
+    let depth = line.amount * (pt_erf((far - line.middle) / line.scale) - pt_erf(-line.middle / line.scale));
+    return exp(-max(depth, 0.0));
+}
+
+// Where along `d` from `o` a ray scatters in the fog, by `u` in 0..1, as
+// often as light would there; below 0 when it gets `far` without.
+fn pt_fog_flight(o: vec3<f32>, d: vec3<f32>, far: f32, u: f32) -> f32 {
+    let line = pt_fog_line(o, d);
+    if (line.amount <= 1e-12) {
+        return -1.0;
+    }
+    let near_end = pt_erf(-line.middle / line.scale);
+    let to = pt_erf((far - line.middle) / line.scale);
+    let goal = -log(max(1.0 - u, 1e-30));
+    if (line.amount * (to - near_end) <= goal) {
+        return -1.0;
+    }
+    let z = clamp(near_end + goal / line.amount, -0.9999999, 0.9999999);
+    return clamp(line.middle + line.scale * pt_erfinv(z), 1e-6, far);
+}
+
+// How much of the light going along `a` the fog scatters along `b` (the
+// cosine between them `c`), per unit of solid angle; also how likely
+// `pt_fog_turn` picks `b`.
+fn pt_phase(c: f32) -> f32 {
+    let g = look.fog.z;
+    let d = max(1.0 + g * g - 2.0 * g * c, 1e-6);
+    return (1.0 - g * g) / (4.0 * PT_PI * d * sqrt(d));
+}
+
+// A new direction for a ray going along `dir` that scatters in the fog.
+fn pt_fog_turn(dir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
+    let g = look.fog.z;
+    var c = 1.0 - 2.0 * u.x;
+    if (abs(g) > 1e-3) {
+        let q = (1.0 - g * g) / (1.0 + g - 2.0 * g * u.x);
+        c = clamp((1.0 + g * g - q * q) / (2.0 * g), -1.0, 1.0);
+    }
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let turn = TAU * u.y;
+    let f = pt_frame(dir);
+    return normalize(dir * c + f[0] * (s * cos(turn)) + f[1] * (s * sin(turn)));
+}
+
+// The light the fog at `at` scatters back along a ray that came along
+// `dir`, straight from every light, through the fog and past the model.
+fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    let count = light_count();
+    for (var i = 0; i < count; i++) {
+        var l: vec3<f32>;
+        var far: f32;
+        var strength: vec3<f32>;
+        var weight = 1.0;
+        if (pt_is_softbox(i)) {
+            let u = pt_random2();
+            let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
+                + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
+            let to = q - at;
+            let d = length(to);
+            l = to / max(d, 1e-9);
+            far = d * 0.999;
+            let facing = -dot(l, pt_softbox_facing(i));
+            if (facing <= 0.0) {
+                continue;
+            }
+            let pdf = pt_softbox_pdf(i, d, facing);
+            strength = pt_softbox_radiance(i) / pdf;
+            weight = pt_mis(pdf, pt_phase(dot(dir, l)));
+        } else {
+            l = pt_distant_toward(i);
+            far = pt.params.w;
+            strength = look.light_color[i].rgb * PT_PI;
+        }
+        let lit = pt_visibility(at, l, far);
+        if (pt_max3(lit) <= 0.0) {
+            continue;
+        }
+        sum += strength * lit * (pt_phase(dot(dir, l)) * weight * pt_fog_through(at, l, far));
+    }
+    return sum;
 }
 
 // ---- glowing triangles as lights ----------------------------------------------
@@ -1312,7 +1479,16 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var bounce = 0u; bounce <= most; bounce++) {
         pt_bounce_dims(bounce);
         let h = pt_meet(origin, dir, reach);
-        let far = select(reach, h.t, h.kind != 0u);
+        var far = select(reach, h.t, h.kind != 0u);
+        // Where the ray scatters in the fog first, if it does (not inside
+        // resin): nothing past there counts.
+        var fog_t = -1.0;
+        if (PT_FOG && !inside) {
+            fog_t = pt_fog_flight(origin, dir, far, pt_random());
+            if (fog_t > 0.0) {
+                far = fog_t;
+            }
+        }
         // The light straight from the softboxes, for a ray a surface sent
         // out: the camera does not see the lights themselves.
         if (!seen) {
@@ -1335,6 +1511,38 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
                     light += add;
                 }
             }
+        }
+        if (fog_t > 0.0) {
+            // Scattered by the fog: lit there straight from the lights,
+            // then on in a new direction.
+            let at = origin + dir * fog_t;
+            width += spread * fog_t;
+            if (bounce == 0u) {
+                alpha = 1.0;
+                guide = PtGuide(look.fog_color.rgb, -dir, fog_t);
+            }
+            carried *= look.fog_color.rgb;
+            var add = carried * pt_fog_direct(at, dir);
+            if (clamp_indirect > 0.0 && bounce > 0u) {
+                add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+            }
+            light += add;
+            let next = pt_fog_turn(dir, pt_random2());
+            picked_pdf = pt_phase(dot(dir, next));
+            origin = at;
+            dir = next;
+            seen = false;
+            matte = true;
+            least_a = max(least_a, PT_SOFTEN);
+            spread = max(spread, 0.3);
+            if (bounce >= PT_ROULETTE_FROM) {
+                let keep = clamp(pt_max3(carried), 0.05, 0.95);
+                if (pt_random() > keep) {
+                    break;
+                }
+                carried /= keep;
+            }
+            continue;
         }
         if (inside && h.kind != 0u) {
             // Tinted by the resin crossed: Beer and Lambert.

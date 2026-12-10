@@ -213,6 +213,7 @@ impl Running {
                       "ambient": hdri.ambient, "reflection": hdri.reflection },
             "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
             "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
+            "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color) },
         })
     }
 
@@ -489,6 +490,7 @@ impl Running {
     fn environment_call(&mut self, args: &Value) -> Result<String, String> {
         let background = colour(args, "background")?;
         let top = colour(args, "background_top")?;
+        let fog_colour = colour(args, "fog_colour")?;
         let mut said = Vec::new();
         if flag(args, "clear_hdri") == Some(true) {
             self.act(Action::ClearHdri);
@@ -551,6 +553,18 @@ impl Running {
         }
         if let Some(v) = between(args, "floor_blur", 0.0, 1.0) {
             o.look.floor.roughness = v;
+        }
+        if let Some(v) = between(args, "fog", 0.0, 1.0) {
+            o.look.fog = v;
+        }
+        if let Some(v) = between(args, "fog_spread", 0.25, 6.0) {
+            o.look.fog_spread = v;
+        }
+        if let Some(v) = between(args, "fog_toward_lights", 0.0, 0.95) {
+            o.look.fog_toward = v;
+        }
+        if let Some(c) = fog_colour {
+            o.look.fog_color = c;
         }
         self.redraw = true;
         Ok(json!({ "notes": said, "environment": self.environment_state() }).to_string())

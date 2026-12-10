@@ -178,18 +178,24 @@ struct ObjectRef {
 }
 
 /// Which build of the pass a picture needs: its finish and whether the glow
-/// is on are fixed in each (`PT_FINISH`, `PT_GLOW` in path.wgsl), so the
+/// and the fog are on are fixed in each (`PT_FINISH`, `PT_GLOW`, `PT_FOG` in
+/// path.wgsl), so the
 /// card's compiler leaves out the code of every other finish. A pass with
 /// less to hold runs more pixels side by side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
     pub finish: u32,
     pub glow: bool,
+    pub fog: bool,
 }
 
 impl Variant {
     pub fn of(look: &crate::look::LookUniform) -> Variant {
-        Variant { finish: look.matcap_params[2].round().max(0.0) as u32, glow: look.glow.v[2][0] > 0.5 }
+        Variant {
+            finish: look.matcap_params[2].round().max(0.0) as u32,
+            glow: look.glow.v[2][0] > 0.5,
+            fog: look.fog[3] > 0.5 && look.fog[0] > 0.0,
+        }
     }
 }
 
@@ -393,6 +399,7 @@ impl Path {
             ("PT_FINISH", variant.finish as f64),
             ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 }),
             ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
+            ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
         ];
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -904,12 +911,13 @@ mod tests {
         }))
         .expect("device");
         let mut path = Path::new(&device).expect("the path tracing pass was refused");
-        // Every finish (resin is 6), with the glow and without.
+        // Every finish (resin is 6), with the glow and without, with fog
+        // and without.
         for finish in 0..=6 {
-            for glow in [false, true] {
+            for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
                 let started = std::time::Instant::now();
-                assert!(path.ready(&device, Variant { finish, glow }), "finish {finish}, glow {glow} refused");
-                println!("finish {finish}, glow {glow}: made in {:.0?}", started.elapsed());
+                assert!(path.ready(&device, Variant { finish, glow, fog }), "finish {finish}, glow {glow}, fog {fog} refused");
+                println!("finish {finish}, glow {glow}, fog {fog}: made in {:.0?}", started.elapsed());
             }
         }
     }

@@ -207,6 +207,24 @@ The idea: the glowing parts would light the rest of the model the way softboxes 
 - **Fixed along the way**: a still render with a moving glow (every preset moves) restarted its samples every frame, so a Path Traced render stopped at about 33 samples whatever was asked. The app's clock is now held at the moment Render was pressed while the samples are drawn (`Running::held_time`).
 - `--look glow=<preset>,glowspeed=0` (after the glow, which sets its own speed) holds a glow still, for comparing scripted pictures.
 
+### Stage 2d: fog and light shafts
+
+Zane said "start fog" on 2026-12-09. Fog is a Look setting under Lighting: Fog, Spread, Glow Toward Lights, Fog Colour (`Look::fog`, `fog_spread`, `fog_toward`, `fog_color`; `fog`, `fog_at`, `fog_color` in the look uniform). Only Path Traced renders show it, and the panel says so. The pass has a build with fog and one without (`PT_FOG`), so with fog off nothing changes.
+
+- **The fog**: a Gaussian bell round the middle of the scene, as wide as its half diagonal times Spread, so it has no edge to see.
+  - Its density is set so a line through the middle loses 2.0 x Fog² (optical depth). The square gives the slider room at the low end, where haze is: 0.2-0.4 is a haze, 1 is thick.
+  - Along a ray, the amount of fog comes out exactly with erf. Where a ray scatters is sampled by inverting it (`pt_fog_flight`, with erfinv), with no ray marching. How much gets through (`pt_fog_through`) is exact too.
+- **Lighting it**: where a ray scatters, every light is sampled. The phase is Henyey-Greenstein, with g = Glow Toward Lights, 0.5 by default. A shadow ray finds the model in the way, and that shadow cuts the haze into beams. Softboxes are MIS-weighted against the phase. The ray then goes on in a direction picked by the phase; that pick is the `picked_pdf` a softbox hit is weighed by. Rays that leave see the smoothed sky, as after a matte bounce.
+- **The model in fog**: the light reaching surfaces is thinned by the fog on the way (`pt_direct`). The camera sees the model fade into the fog by the free-flight sampling itself.
+- **Alpha and the denoiser**: a camera ray that scatters counts as covered (alpha 1). Its guide is the fog colour, facing the camera.
+- **Seeing beams**: the model has to stand between the camera and a light. With Dramatic, turning the rig (Light Rotation) about 90 degrees on oni at 25,10 puts the key above and behind, and the horns' shadows cast beams. On spikecraw, the comb of ribs throws striped beams.
+- **Speed**: at 512 samples, with the Intel denoiser, oni with fog renders clean in about 1.9 s.
+- **Not done**:
+  - Glow lighting the fog straight. The glow reaches it only by bounces, so there is no halo round glowing lines; Bloom gives one.
+  - A viewport preview of the fog.
+  - Fog low by the floor (height falloff).
+- `--look fog=0.35,fogtoward=0.8,fogspread=1,fogcolor=0.95` for scripted pictures. The agent's `environment` command takes `fog`, `fog_spread`, `fog_toward_lights`, `fog_colour`.
+
 ### Stage 3: subsurface scattering and plastic
 
 A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.

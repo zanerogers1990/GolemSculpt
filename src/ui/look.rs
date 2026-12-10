@@ -469,6 +469,26 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
                 theme::slider(ui, "Blur", &mut floor.roughness, 0.0..=1.0, two);
             }
         }
+        theme::heading(ui, "Fog");
+        tip(
+            theme::slider(ui, "Fog", &mut look.fog, 0.0..=1.0, percent),
+            tips,
+            "Haze round the model, lit by the lights. The model's shadow cuts it into beams of light: put a light behind the model to see them. Shows in Path Traced renders.",
+        );
+        if look.fog > 0.0 {
+            tip(
+                theme::slider(ui, "Spread", &mut look.fog_spread, 0.25..=6.0, two),
+                tips,
+                "How far the fog reaches round the model, in model sizes. It thins out smoothly toward its edge.",
+            );
+            tip(
+                theme::slider(ui, "Glow Toward Lights", &mut look.fog_toward, 0.0..=0.95, percent),
+                tips,
+                "How much brighter the fog looks toward a light than away from it. High makes a bright halo and strong beams round a light behind the model.",
+            );
+            color_row(ui, "Fog Colour", &mut look.fog_color);
+            theme::hint(ui, "Fog shows in Render Picture with Path Traced lighting.");
+        }
         theme::heading(ui, "Bloom");
         theme::checkbox(ui, &mut look.bloom, "Enabled", ACCENT());
         if look.bloom {

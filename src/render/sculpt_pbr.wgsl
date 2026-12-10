@@ -104,6 +104,12 @@ struct Look {
     // (0 none), w which way the grooves run (0 along the shape, 1 straight
     // up the object, 2 round it)
     layers: vec4<f32>,
+    // The fog (Path Traced; look.rs `LookUniform::fog`): x how thick at its
+    // middle, y how far it reaches, z how strongly it scatters forward, w 1
+    // while it is on; its middle (xyz); its colour (rgb).
+    fog: vec4<f32>,
+    fog_at: vec4<f32>,
+    fog_color: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;

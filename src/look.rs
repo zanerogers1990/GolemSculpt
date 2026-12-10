@@ -1483,6 +1483,22 @@ pub struct Look {
     /// Which way the grooves run.
     #[serde(default)]
     pub brushed_way: BrushedWay,
+    /// Fog round the model, lit by the lights, which the model's shadows
+    /// cut into beams (Path Traced renders): 0 none, 1 thick.
+    #[serde(default)]
+    pub fog: f32,
+    /// How far the fog reaches round the model, in its own sizes: it thins
+    /// out smoothly from the middle.
+    #[serde(default = "fog_spread")]
+    pub fog_spread: f32,
+    /// How much brighter the fog is looking toward a light than away from
+    /// it: 0 the same every way, near 1 a bright haze round a light behind
+    /// the model, as real haze has.
+    #[serde(default = "fog_toward")]
+    pub fog_toward: f32,
+    /// The fog's colour: what it gives back of the light it scatters.
+    #[serde(default = "fog_color")]
+    pub fog_color: Rgb,
 }
 
 /// Which way a brushed surface's grooves run.
@@ -1529,6 +1545,26 @@ fn one() -> f32 {
 fn lacquer_gloss() -> f32 {
     0.9
 }
+
+fn fog_spread() -> f32 {
+    1.0
+}
+
+fn fog_toward() -> f32 {
+    0.5
+}
+
+/// A light grey (as the colour picker shows it): the fog gives back nine
+/// tenths of what it scatters.
+fn fog_color() -> Rgb {
+    [0.95, 0.95, 0.95]
+}
+
+/// How thick the thickest fog is: the light lost on the way through its
+/// middle, as an optical depth (e to the minus this gets through). The
+/// slider gives this times its square, so the low end, where a haze is, has
+/// room.
+const FOG_DEPTH: f32 = 2.0;
 
 fn yes() -> bool {
     true
@@ -1647,6 +1683,10 @@ impl Default for Look {
             lacquer_gloss: lacquer_gloss(),
             brushed: 0.0,
             brushed_way: BrushedWay::FollowsShape,
+            fog: 0.0,
+            fog_spread: fog_spread(),
+            fog_toward: fog_toward(),
+            fog_color: fog_color(),
         }
     }
 }
@@ -1802,6 +1842,14 @@ pub struct LookUniform {
     /// (0 none), w which way the grooves run (0 along the shape, 1 straight
     /// up the object, 2 round it).
     pub layers: [f32; 4],
+    /// The fog (Path Traced): x how thick at its middle (per world unit; 0
+    /// for none), y how far it reaches (the spread of its bell, in world
+    /// units), z how strongly it scatters forward (Henyey and Greenstein's
+    /// g), w 1 while it is on.
+    pub fog: [f32; 4],
+    /// Its middle (xyz), and its colour (`fog_color`, rgb).
+    pub fog_at: [f32; 4],
+    pub fog_color: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2176,6 +2224,21 @@ impl Look {
             };
             u.layers = [clamp01(self.lacquer), clamp01(self.lacquer_gloss), clamp01(self.brushed), way];
         }
+        if self.fog > 0.0 && f.scene_min.is_finite() && f.scene_max.is_finite() {
+            // A bell of fog round the middle of everything shown, as wide as
+            // the scene times the spread; its density set so a line through
+            // its middle loses `FOG_DEPTH` times the amount squared.
+            let (min, max) = (f.scene_min, f.scene_max);
+            let middle = (min + max) * 0.5;
+            let radius = ((max - min).length() * 0.5).max(1e-3);
+            let spread = radius * self.fog_spread.clamp(0.25, 6.0);
+            let amount = clamp01(self.fog);
+            let density = amount * amount * FOG_DEPTH / (spread * (std::f32::consts::TAU).sqrt());
+            u.fog = [density, spread, self.fog_toward.clamp(0.0, 0.95), 1.0];
+            u.fog_at = [middle.x, middle.y, middle.z, 0.0];
+            let c = linear(self.fog_color.map(clamp01));
+            u.fog_color = [c[0], c[1], c[2], 0.0];
+        }
         if self.glow.on {
             u.glow = self.pack_glow(self.size_of(self.glow.reference, f));
         }
@@ -2441,6 +2504,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// `backdrop` (a grey, 0 black to 1 white); `grain`, `sharpen` (0 to 1);
 /// `lacquer`, `lacquergloss`, `brushed` (0 to 1) and `brushedway`
 /// (follow_shape, straight, around);
+/// `fog`, `fogtoward` (0 to 1), `fogspread` (model sizes) and `fogcolor`
+/// (a grey, 0 to 1);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -2491,6 +2556,10 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "lacquer" => look.lacquer = number.unwrap_or(0.0).clamp(0.0, 1.0),
             "lacquergloss" => look.lacquer_gloss = number.unwrap_or(0.9).clamp(0.0, 1.0),
             "brushed" => look.brushed = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "fog" => look.fog = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "fogspread" => look.fog_spread = number.unwrap_or(1.0).clamp(0.25, 6.0),
+            "fogtoward" => look.fog_toward = number.unwrap_or(0.5).clamp(0.0, 0.95),
+            "fogcolor" => look.fog_color = [number.unwrap_or(0.95).clamp(0.0, 1.0); 3],
             "brushedway" => {
                 if let Some(way) = BrushedWay::ALL.into_iter().find(|w| w.key() == value) {
                     look.brushed_way = way;
@@ -2621,6 +2690,38 @@ mod tests {
         assert_eq!(u.floor[1], -0.25, "under the lowest point");
         assert_eq!([u.floor_more[0], u.floor_more[1]], [1.0, 0.0], "centred under the scene");
         assert!(u.floor[2] >= 4.0 * 1.5, "reaching well past the scene before it fades out");
+    }
+
+    #[test]
+    fn fog_sits_round_the_scene_and_is_off_in_a_file_from_before() {
+        let mut look: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "shadows": true })).unwrap();
+        assert_eq!(look.fog, 0.0);
+        assert_eq!((look.fog_spread, look.fog_toward), (fog_spread(), fog_toward()));
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            scene_min: Vec3::new(-1.0, 0.0, -2.0),
+            scene_max: Vec3::new(3.0, 4.0, 2.0),
+            model_size: 4.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        assert_eq!(look.uniform(&frame).fog, [0.0; 4], "off: the tracer's build without fog");
+        look.fog = 0.5;
+        let u = look.uniform(&frame);
+        assert_eq!(u.fog[3], 1.0);
+        assert_eq!(&u.fog_at[..3], &[1.0, 2.0, 0.0], "round the middle of the scene");
+        // A line through the middle holds the bell's whole: density times
+        // its spread times the square root of two pi.
+        let depth = u.fog[0] * u.fog[1] * std::f32::consts::TAU.sqrt();
+        assert!((depth - FOG_DEPTH * 0.25).abs() < 1e-4, "{depth}");
+        assert!((u.fog[1] - 48f32.sqrt() * 0.5 * fog_spread()).abs() < 1e-4, "the scene's half diagonal times the spread");
+        assert!(u.fog_color[0] < look.fog_color[0], "the colour picker's grey, made linear");
     }
 
     #[test]
