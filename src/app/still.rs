@@ -32,6 +32,24 @@ const CLEAN_DENOISED: f32 = 0.07;
 const CLEAN_UNDER: f32 = 0.5;
 const CLEAN_RAW: f32 = 0.02;
 const CLEAN_SHARE: f32 = 0.008;
+/// A plain area (one flat face of one colour, or none: open fog, a bare
+/// floor) of a picture bound for Intel's denoiser is also clean once the
+/// denoised picture has settled there (render/path/settle.rs): no further
+/// than `CLEAN_CALM` from where it is going, measured as the grain is, with
+/// all but that share of its pixels less unsure than `CLEAN_CEILING` (twice
+/// the allowance: a quarter of the samples at the least), past which a
+/// denoiser has too little to go on. The denoised picture is looked at in
+/// parts of an area `CLEAN_PART` pixels a side, the worst standing for the
+/// area, and compared `CLEAN_LOOKS` times before it is trusted.
+/// `CLEAN_TURN` and `CLEAN_TINT` are how far the normal's parts and the
+/// colour's may range over an area that counts as plain. All tuned on oni
+/// against 16,384-sample renders (docs/renderer-plan.md, Phase 5 stage 2q).
+const CLEAN_CALM: f32 = 0.03;
+const CLEAN_CEILING: f32 = 0.14;
+const CLEAN_PART: u32 = 4;
+const CLEAN_LOOKS: u32 = 3;
+const CLEAN_TURN: f32 = 0.12;
+const CLEAN_TINT: f32 = 0.06;
 
 /// How unsure a pixel may still be for its area to be found clean: with a
 /// denoiser to come (Intel's or the built-in one) or none, and with light
@@ -85,6 +103,9 @@ pub(super) struct StillRun {
     pace: Pace,
     clean: Option<f32>,
     taken: Option<crate::render::SamplesTaken>,
+    /// How many looks Stop When Clean took at the picture, and how long they
+    /// took in all (each waits for the graphics card).
+    looks: (u32, Duration),
     /// Where a picture of how many samples each area took goes
     /// (`sample_map`), if one was asked for, and the areas' counts for it.
     map: Option<PathBuf>,
@@ -243,6 +264,7 @@ impl Running {
             pace: Pace::new(),
             clean: None,
             taken: None,
+            looks: (0, Duration::ZERO),
             map: None,
             areas: None,
             denoising: None,
@@ -361,8 +383,12 @@ impl Running {
                         (Some(at), Some(_)) => format!(" Its sample map is {}.", at.display()),
                         _ => String::new(),
                     };
+                    let looks = match run.looks {
+                        (0, _) => String::new(),
+                        (n, took) => format!(" Stop When Clean looked at the picture {n} times, {:.0} ms in all.", took.as_secs_f64() * 1e3),
+                    };
                     if let Some(reply) = &run.reply {
-                        Reply::answer(reply, Ok(format!("{} The file is {}.{map}", still.status, run.path.display())));
+                        Reply::answer(reply, Ok(format!("{} The file is {}.{map}{looks}", still.status, run.path.display())));
                     }
                     if self.args.render_picture.is_some() {
                         let seconds = run.started.elapsed().as_secs_f32();
@@ -443,8 +469,7 @@ impl Running {
             // as the last goes in).
             if measured && !done && run.shown >= run.next_check {
                 let limit = clean_limit(run.denoise, run.for_intel(), self.doc.opts.look.translucent());
-                if let Some(left) = self.renderer.path_noise(&self.gpu, run.target.size, run.shown, limit, CLEAN_SHARE)
-                {
+                if let Some(left) = self.clean_look(&mut run, limit) {
                     run.clean = Some(1.0 - left.open as f32 / left.areas.max(1) as f32);
                     if left.open == 0 {
                         run.samples = run.samples.min(run.shown + 1);
@@ -497,6 +522,36 @@ impl Running {
             self.save_still(&mut run);
         }
         self.still = Some(run);
+    }
+
+    /// One look of Stop When Clean at `run`'s picture as it stands: the
+    /// areas that are clean take no more samples. A picture is judged by its
+    /// grain against `limit`; one bound for Intel's denoiser also, where it
+    /// is plain, by whether the denoised picture has settled
+    /// (render/path/settle.rs).
+    fn clean_look(&mut self, run: &mut StillRun, limit: f32) -> Option<crate::render::NoiseLeft> {
+        let started = Instant::now();
+        let (size, shown) = (run.target.size, run.shown);
+        let by_picture = if run.denoise && run.for_intel() {
+            let judge = crate::render::Judge {
+                limit,
+                share: CLEAN_SHARE,
+                ceiling: CLEAN_CEILING,
+                calm: CLEAN_CALM,
+                part: CLEAN_PART,
+                looks: CLEAN_LOOKS,
+                turn: CLEAN_TURN,
+                tint: CLEAN_TINT,
+            };
+            self.renderer.path_settled(&self.gpu, size, shown, judge).map(|(left, _)| left)
+        } else {
+            None
+        };
+        // By the grain alone where the denoised picture is not looked at,
+        // or the card refused that look.
+        let left = by_picture.or_else(|| self.renderer.path_noise(&self.gpu, size, shown, limit, CLEAN_SHARE));
+        run.looks = (run.looks.0 + 1, run.looks.1 + started.elapsed());
+        left
     }
 
     /// Reads the finished picture back and writes its PNG on a worker thread.
@@ -771,6 +826,18 @@ mod tests {
         assert_eq!(clean_limit(true, true, true), CLEAN_DENOISED);
         let under = clean_limit(true, false, true);
         assert!(under < CLEAN_DENOISED && under > CLEAN_RAW);
+    }
+
+    /// A plain area's denoised picture is trusted past the allowance for
+    /// grain, or that rule would close nothing the grain does not; but no
+    /// further than twice it (a quarter of the samples), and only after it
+    /// has been compared more than once.
+    #[test]
+    fn the_denoised_picture_is_trusted_a_little_past_the_grain() {
+        let (ceiling, allowance) = (CLEAN_CEILING, CLEAN_DENOISED);
+        assert!(ceiling > allowance && ceiling <= 2.0 * allowance + 1e-6);
+        let (looks, part) = (CLEAN_LOOKS, CLEAN_PART);
+        assert!(looks >= 2 && (1..=16).contains(&part));
     }
     use crate::render::SamplesTaken;
 

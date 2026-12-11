@@ -30,6 +30,8 @@ use super::{DrawItem, Gpu, HDR_FORMAT, MeshBuffers};
 
 mod reach;
 pub use reach::GlowReach;
+mod settle;
+pub use settle::Judge;
 
 /// The most times a path bounces before it ends; most end sooner (they
 /// leave the scene, or carry too little light to go on).
@@ -477,6 +479,9 @@ pub struct Path {
     denoise: super::denoise::Denoise,
     /// What measures how much noise is left (`noise`), made the first time.
     noise: Option<Noise>,
+    /// Stop When Clean's look at the denoised picture (path/settle.rs), made
+    /// the first time a picture bound for the denoiser is measured.
+    settle: Option<settle::Settle>,
     /// How much of the scene its glows cover, told ahead of a picture with a
     /// glow painted on (path/reach.rs).
     reach: reach::Reach,
@@ -740,6 +745,7 @@ impl Path {
             areas: None,
             denoise: super::denoise::Denoise::new(device),
             noise: None,
+            settle: None,
             reach: Default::default(),
         })
     }
@@ -1336,6 +1342,9 @@ impl Path {
         self.sums = None;
         self.areas = None;
         self.denoise.release();
+        if let Some(settle) = &mut self.settle {
+            settle.release();
+        }
     }
 }
 

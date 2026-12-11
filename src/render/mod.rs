@@ -32,6 +32,7 @@ pub mod oidn;
 mod path;
 pub use path::{AREA, NoiseLeft, SamplesTaken, areas_in, taken as samples_taken};
 pub use path::GlowReach;
+pub use path::Judge;
 
 /// The fewest samples a path-traced render is denoised from.
 pub const DENOISE_LEAST_SAMPLES: u32 = denoise::LEAST_SAMPLES;
@@ -1155,6 +1156,14 @@ impl Renderer {
     /// (path.rs's `noise`), when its samples were summed.
     pub fn path_noise(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, limit: f32, share: f32) -> Option<NoiseLeft> {
         self.path.as_mut()?.noise(gpu, size, samples, limit, share)
+    }
+
+    /// `path_noise` for a picture bound for the denoiser: an area is clean
+    /// by its grain, or once the denoised picture has settled there
+    /// (path/settle.rs's `settled`). With what is left, how many areas this
+    /// look found clean by the denoised picture alone.
+    pub fn path_settled(&mut self, gpu: &Gpu, size: (u32, u32), samples: u32, judge: Judge) -> Option<(NoiseLeft, u32)> {
+        self.path.as_mut()?.settled(gpu, size, samples, judge)
     }
 
     /// Each area's count for that picture (path.rs's `areas`: 0 for one

@@ -436,7 +436,7 @@ pub fn card(ui: &mut egui::Ui, doc: &mut Doc) {
                 if s.lighting() == Lighting::PathTraced {
                     tip(
                         theme::checkbox(ui, &mut s.stop_clean, "Stop When Clean", ACCENT()),
-                        "Works through the picture area by area: each part stops taking samples as soon as it is clean enough, and the time goes to the parts that still need it. The samples above become the most any part takes. Simple parts finish in a fraction of the time; hard ones (glass, fog, dark corners) keep going.",
+                        "Works through the picture area by area: each part stops taking samples as soon as it is clean enough, and the time goes to the parts that still need it. The samples above become the most any part takes. Simple parts finish in a fraction of the time; hard ones (glass, fog over detail, dark corners) keep going. With Intel's denoiser, open fog and other plain parts also stop once their denoised picture has stopped changing.",
                     );
                     tip(
                         theme::checkbox(ui, &mut s.denoise, "Denoise", ACCENT()),

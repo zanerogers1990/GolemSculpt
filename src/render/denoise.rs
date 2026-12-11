@@ -189,6 +189,23 @@ impl Denoise {
         samples: u32,
         target: &wgpu::TextureView,
     ) {
+        self.filter(gpu, encoder, sums, areas, size, samples);
+        self.write_out(&gpu.device, encoder, target);
+    }
+
+    /// `run` without its last step: the denoised light is left in the
+    /// filter's own buffer (`finished`) and no picture is written. For Stop
+    /// When Clean's looks at the picture as the denoiser has it
+    /// (path/settle.rs).
+    pub fn filter(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        sums: &wgpu::Buffer,
+        areas: &wgpu::Buffer,
+        size: (u32, u32),
+        samples: u32,
+    ) {
         let device = &gpu.device;
         self.ensure(device, size);
         let buffers = self.buffers.as_ref().unwrap();
@@ -231,7 +248,11 @@ impl Denoise {
             pass.set_bind_group(0, &group(&self.params[0], src, dst), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
         }
-        self.write_out(device, encoder, target);
+    }
+
+    /// The denoised light `filter` left: sixteen bytes a pixel, row by row.
+    pub fn finished(&self) -> Option<&wgpu::Buffer> {
+        self.buffers.as_ref().map(|b| &b.ping[(PASSES + 1) % 2])
     }
 
     /// Puts `light` (three floats a pixel, a picture of `size`), denoised
@@ -264,7 +285,7 @@ impl Denoise {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: bytes.max(PIXEL),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             })
         };
