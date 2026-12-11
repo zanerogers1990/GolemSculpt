@@ -57,6 +57,7 @@ mod hover;
 pub(crate) mod keys;
 mod layers;
 mod levels;
+mod lights;
 mod live_copies;
 mod mask_gestures;
 mod mask_shape;
@@ -1088,6 +1089,8 @@ impl Running {
             MouseButton::Left | MouseButton::Right if self.doc.opts.clean_view || self.decimate.previewing() => {
                 if button == MouseButton::Left { Drag::Orbit } else { Drag::Ui }
             }
+            // A click the Lighting card armed, to aim a light of the user's (app/lights.rs).
+            MouseButton::Left if self.light_aim_takes_press() => self.light_aim_pressed(),
             // A click for the Face Groups card: Ctrl + Shift + click on a group, or one the card armed.
             MouseButton::Left if self.groups_takes_press() => self.groups_pressed(),
             MouseButton::Left | MouseButton::Right if self.tools_active() => self.tools_pressed(button, pressure),
@@ -2095,6 +2098,9 @@ impl Running {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let time = self.time();
         let mut actions = Vec::new();
+        // A screenshot leaves the dots of My Lights out unless it asked for
+        // them, and a stroke on the model puts them out of the brush's way (ui/lights.rs).
+        self.lights_frame();
         let (doc, ui_state) = (&mut self.doc, &mut self.ui);
         let output = self.egui_ctx.run_ui(raw_input, |ui| {
             actions = ui::build(ui, doc, ui_state, &cursor, time);
@@ -2464,7 +2470,7 @@ fn install(scene: &mut Scene, slot: &mut Mesh, saved: io::SavedScene) -> io::Det
 /// named `\\.\DISPLAY<number>`, or elsewhere the `number`th the system
 /// lists. `None` if there is no such monitor, and the window opens where the
 /// system puts it.
-fn monitor_numbered(event_loop: &ActiveEventLoop, number: u32) -> Option<winit::monitor::MonitorHandle> {
+pub(crate) fn monitor_numbered(event_loop: &ActiveEventLoop, number: u32) -> Option<winit::monitor::MonitorHandle> {
     let named = format!("DISPLAY{number}");
     let by_name = event_loop.available_monitors().find(|m| m.name().is_some_and(|name| name.ends_with(&named)));
     by_name.or_else(|| event_loop.available_monitors().nth((number as usize).checked_sub(1)?))

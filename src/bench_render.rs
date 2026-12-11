@@ -64,10 +64,14 @@ fn with_gpu(work: impl FnOnce(&Gpu)) -> Result<(), String> {
     impl<F: FnOnce(&Gpu)> ApplicationHandler for Host<F> {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
             let Some(work) = self.work.take() else { return };
-            let attrs = Window::default_attributes()
+            let mut attrs = Window::default_attributes()
                 .with_title("GolemSculpt render bench")
                 .with_inner_size(winit::dpi::PhysicalSize::new(480, 270))
                 .with_active(false);
+            // On the monitor asked for (`--monitor 2`), as the app's own window is.
+            if let Some(monitor) = monitor_asked().and_then(|n| crate::app::monitor_numbered(event_loop, n)) {
+                attrs = attrs.with_position(monitor.position());
+            }
             match event_loop.create_window(attrs) {
                 Ok(window) => match pollster::block_on(Gpu::new(Arc::new(window))) {
                     Ok(gpu) => work(&gpu),
@@ -84,6 +88,12 @@ fn with_gpu(work: impl FnOnce(&Gpu)) -> Result<(), String> {
     let mut host = Host { work: Some(work), error: None };
     event_loop.run_app(&mut host).map_err(|e| e.to_string())?;
     host.error.map_or(Ok(()), Err)
+}
+
+/// The monitor this run was asked to open on (`--monitor <number>`), if any.
+fn monitor_asked() -> Option<u32> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter().position(|a| a == "--monitor").and_then(|i| args.get(i + 1)?.parse().ok())
 }
 
 fn srgb_to_linear(c: [f32; 3]) -> [f32; 3] {
@@ -319,6 +329,14 @@ const LOOKS: [(&str, &str); 10] = [
     ("lit fog", "matcap=off,fog=0.5,mistheight=0.4"),
 ];
 
+/// More looks to time after those, for a measurement of the moment:
+/// `SCULPT_BENCH_LOOKS` as `name:spec;name:spec`, each spec as `--look`
+/// takes it (`lit 8 lights:matcap=off,mylights=8`).
+fn more_looks() -> Vec<(String, String)> {
+    let given = std::env::var("SCULPT_BENCH_LOOKS").unwrap_or_default();
+    given.split(';').filter_map(|one| one.split_once(':')).map(|(name, spec)| (name.trim().to_owned(), spec.trim().to_owned())).collect()
+}
+
 /// The usual options with refining off: a picture is drawn once, as in a
 /// build from before there was refining. A spec's `refine` turns it on.
 fn unrefined() -> Options {
@@ -373,6 +391,9 @@ pub fn run(sizes: &[usize]) {
             };
             for (name, spec) in LOOKS {
                 row(&mut stage, name, spec, &[Motion::Orbit, Motion::Cursor]);
+            }
+            for (name, spec) in more_looks() {
+                row(&mut stage, &name, &spec, &[Motion::Orbit, Motion::Cursor]);
             }
             // Half the model off the left edge of the screen.
             let mut half = Stage::new(gpu, BENCH_SIZE);
@@ -482,9 +503,14 @@ type Cell = (usize, String, String);
 /// Runs `exe --bench-render sizes` and reads its `RESULT` lines.
 fn bench_of(exe: &Path, sizes: &[usize]) -> BTreeMap<Cell, f64> {
     let mut out = BTreeMap::new();
+    // On the monitor this run is on; and what it prints comes back here, not
+    // into the file this run's own output goes to (`SCULPT_OUT`, main.rs).
+    let monitor = monitor_asked().map(|n| ["--monitor".to_string(), n.to_string()]);
     let run = std::process::Command::new(exe)
+        .args(monitor.iter().flatten())
         .arg("--bench-render")
         .args(sizes.iter().map(|n| n.to_string()))
+        .env_remove("SCULPT_OUT")
         .output();
     let Ok(run) = run else {
         eprintln!("could not run {}", exe.display());

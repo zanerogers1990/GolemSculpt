@@ -27,10 +27,11 @@ struct FogView {
     // Each light: toward it (xyz, w 0) or, for a softbox, where it is (xyz,
     // w 1); the light it gives the fog (rgb, as the path tracer has it,
     // dimmed by the fog on the way: colour times pi, or a softbox's radiance
-    // times its area); and a softbox's facing (xyz) and area (w).
-    light_dir: array<vec4<f32>, 5>,
-    light_given: array<vec4<f32>, 5>,
-    light_face: array<vec4<f32>, 5>,
+    // times its area); and a softbox's facing (xyz) and area (w). As many
+    // as the look can hold (look.rs MAX_LIGHTS; fog.rs has a test on it).
+    light_dir: array<vec4<f32>, 8>,
+    light_given: array<vec4<f32>, 8>,
+    light_face: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> fv: FogView;

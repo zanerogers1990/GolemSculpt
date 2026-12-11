@@ -208,7 +208,8 @@ fn ray_meet(start: vec3<f32>, dir: vec3<f32>, far: f32, pixel: vec2<u32>, dim: u
 
 // Toward light `i` from `at`, through a point of it picked by `u`: over a
 // softbox's face, or over the disc a light far away covers (as wide as the
-// key's own size). The direction, and how far the ray may go.
+// light's own size; a preset's are all the key's). The direction, and how
+// far the ray may go.
 fn light_toward(i: i32, at: vec3<f32>, u: vec2<f32>) -> vec4<f32> {
     if (look.light_pos[i].w > 0.5) {
         let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
@@ -218,7 +219,7 @@ fn light_toward(i: i32, at: vec3<f32>, u: vec2<f32>) -> vec4<f32> {
         return vec4<f32>(to / max(d, 1e-9), d * 0.999);
     }
     let l = look.light_dir[i].xyz;
-    let r = sqrt(u.x) * look.shadow_soft.z;
+    let r = sqrt(u.x) * look.light_dir[i].w;
     let turn = TAU * u.y;
     let f = ray_frame(l);
     return vec4<f32>(normalize(l + f[0] * (r * cos(turn)) + f[1] * (r * sin(turn))), trace.params.z);
@@ -319,7 +320,7 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3<u32>) {
     let drawn = textureLoad(gbuf, vec2<i32>(pixel), 0);
     if (drawn.w <= 0.0) {
         // No surface: the shading keeps its own light here.
-        textureStore(out_lights, pixel, vec4<f32>(1.0));
+        textureStore(out_lights, pixel, select(vec4<f32>(1.0), vec4<f32>(ray_reach_pair(1.0, 1.0)), light_count() > 5));
         textureStore(out_diffuse, pixel, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         textureStore(out_specular, pixel, vec4<f32>(0.0, 0.0, 0.0, -1.0));
         textureStore(out_through, pixel, vec4<f32>(0.0, 0.0, 0.0, -1.0));
@@ -351,7 +352,7 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // Each light: rays to points of it. One that the surface faces away
     // from gives it no light either way.
-    var reaches = array<f32, 5>(1.0, 1.0, 1.0, 1.0, 1.0);
+    var reaches = array<f32, 8>(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
     let count = light_count();
     for (var i = 0; i < count; i++) {
         var clear = 0.0;
@@ -363,7 +364,15 @@ fn cs_trace(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         reaches[i] = clear / f32(LIGHT_RAYS);
     }
-    textureStore(out_lights, pixel, vec4<f32>(reaches[0], reaches[1], reaches[2], reaches[3]));
+    if (count > 5) {
+        // More than five lights (the user's own): two to a channel, as
+        // `ray_reach` (sculpt_pbr.wgsl) takes them apart again.
+        textureStore(out_lights, pixel, vec4<f32>(
+            ray_reach_pair(reaches[0], reaches[4]), ray_reach_pair(reaches[1], reaches[5]),
+            ray_reach_pair(reaches[2], reaches[6]), ray_reach_pair(reaches[3], reaches[7])));
+    } else {
+        textureStore(out_lights, pixel, vec4<f32>(reaches[0], reaches[1], reaches[2], reaches[3]));
+    }
 
     // The sky, or what hides it.
     var diffuse = vec3<f32>(0.0);

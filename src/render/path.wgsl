@@ -848,6 +848,7 @@ fn pt_surface(h: PtHit, v: vec3<f32>, pixel: vec2<u32>, width: f32) -> Surface {
     s.shadow = 1.0;
     s.contact = vec4<f32>(1.0);
     s.contact_last = 1.0;
+    s.contact_more = vec3<f32>(1.0);
     s.ao = 1.0;
     s.ao_direct = 1.0;
     s.bent = h.smooth_n;
@@ -1070,11 +1071,11 @@ fn pt_background(dir_in: vec3<f32>, ndc: vec2<f32>) -> vec3<f32> {
 }
 
 // Toward light `i` (a distant one) from `at`, through a point of the disc it
-// covers, as wide as the key's own size.
+// covers, as wide as the light's own size (a preset's are all the key's).
 fn pt_distant_toward(i: i32) -> vec3<f32> {
     let l = look.light_dir[i].xyz;
     let u = pt_random2();
-    let r = sqrt(u.x) * look.shadow_soft.z;
+    let r = sqrt(u.x) * look.light_dir[i].w;
     let turn = TAU * u.y;
     let f = pt_frame(l);
     return normalize(l + f[0] * (r * cos(turn)) + f[1] * (r * sin(turn)));

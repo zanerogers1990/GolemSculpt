@@ -15,6 +15,9 @@ use glam::{Mat4, Vec3};
 
 pub type Rgb = [f32; 3];
 
+/// Lights the user places, in place of a preset's.
+pub mod lights;
+
 fn lin1(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }
@@ -1810,6 +1813,10 @@ pub struct Look {
     /// itself looks stays.
     #[serde(default = "one")]
     pub glow_cast: f32,
+    /// My Lights: lights the user places, in place of the preset's
+    /// (look/lights.rs).
+    #[serde(default)]
+    pub own: lights::OwnLights,
 }
 
 /// A translucent material ready made: the plain finish in its colour and
@@ -2165,6 +2172,7 @@ impl Default for Look {
             translucency_depth: translucency_depth(),
             translucency_colour: translucency_colour(),
             glow_cast: 1.0,
+            own: lights::OwnLights::default(),
         }
     }
 }
@@ -2233,6 +2241,7 @@ impl Look {
     /// lights where they are on screen right then. Only the heading is kept:
     /// a world rig stays level whatever angle it was unlocked at.
     pub fn track_camera(&mut self, cam_forward: Vec3, cam_up: Vec3) {
+        self.own.seen = Some((cam_forward, cam_up));
         self.hdri.settle_aim(cam_forward, cam_forward.cross(cam_up));
         if !self.follow_camera {
             return;
@@ -2248,7 +2257,8 @@ impl Look {
 
 // ---- shader inputs ---------------------------------------------------------
 
-pub const MAX_LIGHTS: usize = 5;
+/// A preset has five lights at most; the user's own (look/lights.rs) may be eight.
+pub const MAX_LIGHTS: usize = 8;
 
 /// Material, lighting and environment inputs of the viewport shader; mirrors
 /// `Look` in sculpt_pbr.wgsl. Every member is four floats wide so the two
@@ -2256,7 +2266,9 @@ pub const MAX_LIGHTS: usize = 5;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct LookUniform {
-    /// World direction toward each light.
+    /// World direction toward each light; w the tangent of half the angle
+    /// it covers as a light far away (how wide the disc is its rays are
+    /// sent to: its own size, which softens its shadow).
     pub light_dir: [[f32; 4]; MAX_LIGHTS],
     pub light_color: [[f32; 4]; MAX_LIGHTS],
     /// x count, y shadows on, z shadow strength, w time in seconds
@@ -2655,6 +2667,10 @@ impl Look {
         let softness = self.shadow_softness.clamp(0.0, 4.0);
         let light_tan = (preset.light_size.to_radians() * 0.5 * softness).tan();
         u.shadow_soft = [fit.side, fit.depth, light_tan, 1.0];
+        // Each light's own size as a light far away: a preset's are all the key's.
+        for dir in &mut u.light_dir[..count] {
+            dir[3] = light_tan;
+        }
 
         // Ambient and reflection: the HDRI's when one is on, otherwise the
         // preset's sky / equator / ground, scaled in linear space so
@@ -2767,6 +2783,10 @@ impl Look {
             u.glow = self.pack_glow(self.size_of(self.glow.reference, f));
         }
         u.glow_light = [self.glow_cast.clamp(0.0, GLOW_CAST_MOST), 0.0, 0.0, 0.0];
+        // The user's own lights in place of the preset's (look/lights.rs).
+        if self.own.on {
+            self.own_uniform(&mut u, f);
+        }
         u
     }
 
@@ -3054,6 +3074,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// (a grey, 0 to 1) and `mistheight` (0 a low mist to 1 the whole scene); `oil`, `oilcolour`, `oilswirl` (0 to 1);
 /// `translucency`, `translucencydepth` (0 to 1) and `translucent` (skin, wax,
 /// jade or marble: the whole ready-made material);
+/// `mylights` (how many lights of the user's own, up to 8, in place of the
+/// preset's: the preset's as they stand, more added or the last left out);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -3140,6 +3162,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                     look.lighting = i;
                 }
             }
+            "mylights" => look.own_lights_of(number.map_or(3, |n| n.max(0.0) as usize)),
             "glowspeed" => look.glow.speed = number.unwrap_or(1.0),
             "glowcast" => look.glow_cast = number.unwrap_or(1.0).clamp(0.0, GLOW_CAST_MOST),
             "glow" => match GLOWS.iter().position(|p| p.id == value) {

@@ -15,7 +15,7 @@
 use glam::{Mat4, Vec3};
 
 use super::Gpu;
-use crate::look::LookUniform;
+use crate::look::{LookUniform, MAX_LIGHTS};
 
 /// Where the background is, for the preview: as far as the path tracer's
 /// rays go.
@@ -216,9 +216,9 @@ pub struct ViewUniform {
     floor: [f32; 4],
     floor_more: [f32; 4],
     sky: [f32; 4],
-    light_dir: [[f32; 4]; 5],
-    light_given: [[f32; 4]; 5],
-    light_face: [[f32; 4]; 5],
+    light_dir: [[f32; 4]; MAX_LIGHTS],
+    light_given: [[f32; 4]; MAX_LIGHTS],
+    light_face: [[f32; 4]; MAX_LIGHTS],
 }
 
 /// What the preview of `look`'s fog needs for the view `view_proj`, or None
@@ -247,10 +247,10 @@ pub fn view_uniform(look: &LookUniform, view_proj: &[[f32; 4]; 4]) -> Option<Vie
     if shape.at[3] > 0.0 {
         lit_at.y = lit_at.y.min(shape.level + 0.5 / shape.at[3]);
     }
-    let count = (look.light_params[0] as usize).clamp(0, 5);
-    let mut light_dir = [[0.0; 4]; 5];
-    let mut light_given = [[0.0; 4]; 5];
-    let mut light_face = [[0.0; 4]; 5];
+    let count = (look.light_params[0] as usize).clamp(0, MAX_LIGHTS);
+    let mut light_dir = [[0.0; 4]; MAX_LIGHTS];
+    let mut light_given = [[0.0; 4]; MAX_LIGHTS];
+    let mut light_face = [[0.0; 4]; MAX_LIGHTS];
     for i in 0..count {
         let l = Vec3::from_slice(&look.light_dir[i][..3]).normalize_or_zero();
         let through = (-depth(lit_at, l, FAR, &shape)).exp();
@@ -578,5 +578,25 @@ mod tests {
     #[test]
     fn shaders_are_valid() {
         crate::render::paint::validate(&view_source()).unwrap();
+    }
+
+    /// The preview lights the fog with every light the look can hold (My
+    /// Lights has up to eight), and its shader's lists are as long as the
+    /// uniform's, or the two would not line up on the card.
+    #[test]
+    fn the_preview_takes_every_light_the_look_can_hold() {
+        let lists = format!("array<vec4<f32>, {MAX_LIGHTS}>");
+        assert_eq!(view_source().matches(&lists).count(), 3, "fog_view.wgsl's light lists");
+
+        let mut look = <LookUniform as bytemuck::Zeroable>::zeroed();
+        look.fog = [0.1, 2.0, 0.5, 1.0];
+        look.light_params[0] = MAX_LIGHTS as f32;
+        for i in 0..MAX_LIGHTS {
+            look.light_dir[i] = [0.0, 1.0, 0.0, 0.0];
+            look.light_color[i] = [1.0, 1.0, 1.0, 0.0];
+        }
+        let u = view_uniform(&look, &Mat4::IDENTITY.to_cols_array_2d()).unwrap();
+        assert_eq!(u.floor[3] as usize, MAX_LIGHTS);
+        assert!(u.light_given[MAX_LIGHTS - 1][0] > 0.0);
     }
 }

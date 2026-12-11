@@ -176,6 +176,8 @@ impl Running {
             "finish" => self.finish_call(args),
             "finishadjust" => self.finish_adjust_call(args),
             "lighting" => self.lighting_call(args),
+            // My Lights: the user's own lights (app/bridge/lights.rs).
+            "lights" | "addlight" | "changelight" | "removelight" => return self.lights_command(name, args),
             "environment" => self.environment_call(args),
             "effects" => self.effects_call(args),
             // Answered when the picture is written, from the request loop (`render_request`).
@@ -230,6 +232,8 @@ impl Running {
             "light_size": look.shadow_softness, "softboxes": look.softboxes, "ambient_occlusion": look.ambient_occlusion,
             "contact_shadows": look.contact_shadows, "steady": self.doc.opts.quality.steady,
             "matcap_on": self.doc.opts.matcap_on,
+            // The user's own lights, and whether they are the ones in use (app/bridge/lights.rs).
+            "my_lights": self.lights_state(),
         })
     }
 
