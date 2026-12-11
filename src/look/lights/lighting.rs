@@ -19,16 +19,22 @@
 //!   when it changed them, which it can only while the user's lights light
 //!   the model ([`Lighting::step_to`]); any other step leaves them as they are.
 //!
+//! - Sun & Sky's own settings (`Look::sky`: whether daylight lights the
+//!   model, Time of Day, Sun Direction, Haze, Show the Sky Behind, Add My
+//!   Lights). Its Brightness and Shadows are the Look's own, as above, and a
+//!   step keeps them when it changed them while the sun lit the model.
+//!
 //! Another kind of lighting with settings of its own is one more field of
 //! [`Lighting`], and a line for it in each of [`Lighting::of`], `put`,
 //! `same_own` and [`Lighting::is`] (and in `change`, for what its step is
-//! called).
+//! called), as Sun & Sky's are.
 //!
 //! Numbers are compared by their bits, not as numbers: a number that is not
 //! one (from a file written by hand) is then the same as itself, and the
 //! watch that makes the steps (app/lights/undo.rs) does not take it for a
 //! change at every frame.
 
+use super::super::sky::SkySettings;
 use super::super::Look;
 use super::OwnLight;
 
@@ -68,6 +74,8 @@ pub struct Lighting {
     pub shadow: usize,
     /// The light Put Back would bring back, and where.
     pub removed: Option<(usize, OwnLight)>,
+    /// Sun & Sky's own settings (`Look::sky`).
+    pub sky: SkySettings,
     /// What is set for all the lights. `None` in a step that did not change
     /// it: stepping across that step leaves it as it is.
     pub all: Option<All>,
@@ -105,6 +113,17 @@ fn same_removed(a: &Option<(usize, OwnLight)>, b: &Option<(usize, OwnLight)>) ->
         (None, None) => true,
         _ => false,
     }
+}
+
+/// Sun & Sky's switches: what a button changes, not a slider.
+fn sky_switches(sky: &SkySettings) -> (bool, bool, bool) {
+    (sky.on, sky.behind, sky.with_my_lights)
+}
+
+/// Whether Sun & Sky is set the same in both, its numbers compared as bits.
+fn same_sky(a: &SkySettings, b: &SkySettings) -> bool {
+    sky_switches(a) == sky_switches(b)
+        && [a.time, a.direction, a.haze].map(f32::to_bits) == [b.time, b.direction, b.haze].map(f32::to_bits)
 }
 
 /// Whether `copy` is `of` as Copy makes one (`Look::copy_own_light`): its
@@ -150,6 +169,7 @@ impl Lighting {
             around: own.around,
             shadow: own.shadow,
             removed: own.removed.clone(),
+            sky: look.sky.clone(),
             all: Some(All::of(look)),
         }
     }
@@ -165,17 +185,19 @@ impl Lighting {
             && self.around.to_bits() == own.around.to_bits()
             && self.shadow == own.shadow
             && same_removed(&self.removed, &own.removed)
+            && same_sky(&self.sky, &look.sky)
             && self.all == Some(All::of(look))
     }
 
     /// Takes on what has moved in `look` without anyone changing the lights,
     /// so that no step is made of it and a later step does not find it
     /// changed. It is asked every frame.
-    /// - While a preset lights the model, what is set for all the lights is
-    ///   a preset's setting, and no step keeps it.
+    /// - While a preset lights the model (not the user's lights, nor the
+    ///   sun), what is set for all the lights is a preset's setting, and no
+    ///   step keeps it.
     /// - A colour that moved by a rounding ([`DRIFT`]).
     pub fn keep_up(&mut self, look: &Look) {
-        if !self.mine && !look.own.on {
+        if !self.mine && !look.own.on && !self.sky.on && !look.sky.on {
             self.all = Some(All::of(look));
         }
         if self.lights.len() == look.own.lights.len() {
@@ -217,6 +239,7 @@ impl Lighting {
         own.around = self.around;
         own.shadow = self.shadow;
         own.removed.clone_from(&self.removed);
+        look.sky.clone_from(&self.sky);
         if let Some(all) = self.all {
             (look.brightness, look.rotation, look.shadows, look.softboxes) =
                 (all.brightness, all.rotation, all.shadows, all.softboxes);
@@ -224,7 +247,7 @@ impl Lighting {
     }
 
     /// Whether the user's own lights, and everything set for them alone, are
-    /// the same in both.
+    /// the same in both, and Sun & Sky's own settings with them.
     fn same_own(&self, other: &Lighting) -> bool {
         self.mine == other.mine
             && same_list(&self.lights, &other.lights)
@@ -232,16 +255,17 @@ impl Lighting {
             && self.around.to_bits() == other.around.to_bits()
             && self.shadow == other.shadow
             && same_removed(&self.removed, &other.removed)
+            && same_sky(&self.sky, &other.sky)
     }
 
     /// What an undo step keeps of this lighting when it has become `now`:
     /// this, with what is set for all the lights only if that changed while
-    /// the user's lights lit the model on one side or the other. `None` when
+    /// the user's lights, or the sun, lit the model on one side or the other. `None` when
     /// there is no step to make: nothing changed, or only what the presets
     /// share did while a preset lit the model, which is a preset's setting
     /// like its others and has no undo.
     pub fn step_to(&self, now: &Lighting) -> Option<Lighting> {
-        let all = (self.mine || now.mine) && self.all != now.all;
+        let all = (self.mine || now.mine || self.sky.on || now.sky.on) && self.all != now.all;
         if self.same_own(now) && !all {
             return None;
         }
@@ -262,6 +286,7 @@ impl Lighting {
             && self.follow_camera == now.follow_camera
             && self.shadow == now.shadow
             && same_removed(&self.removed, &now.removed)
+            && sky_switches(&self.sky) == sky_switches(&now.sky)
             && switches(&self.all) == switches(&now.all)
     }
 
@@ -305,6 +330,10 @@ impl Lighting {
     /// `now` is called in Undo's toast and the History list: "Move Light",
     /// "Add Light", "Light Brightness". `look` is the look `now` was read of.
     pub fn change(&self, now: &Lighting, look: &Look) -> String {
+        // Sun & Sky switched on, or off again for the user's lights or a preset's.
+        if self.sky.on != now.sky.on {
+            return if now.sky.on { "Use Sun & Sky" } else if now.mine { "Use My Lights" } else { "Use Preset Lights" }.to_owned();
+        }
         let (was, is) = (&self.lights, &now.lights);
         let list_same = same_list(was, is);
         // The switch between a preset's lights and the user's. The first
@@ -343,6 +372,14 @@ impl Lighting {
             ];
             said.extend(all.iter().filter(|(changed, _)| *changed).map(|(_, name)| *name));
         }
+        let sky = [
+            (self.sky.time.to_bits() != now.sky.time.to_bits(), "Time of Day"),
+            (self.sky.direction.to_bits() != now.sky.direction.to_bits(), "Sun Direction"),
+            (self.sky.haze.to_bits() != now.sky.haze.to_bits(), "Haze"),
+            (self.sky.behind != now.sky.behind, "Show the Sky Behind"),
+            (self.sky.with_my_lights != now.sky.with_my_lights, "Add My Lights"),
+        ];
+        said.extend(sky.iter().filter(|(changed, _)| *changed).map(|(_, name)| *name));
         match said[..] {
             [one] => one.to_owned(),
             _ => "Change Lights".to_owned(),
@@ -765,5 +802,68 @@ mod tests {
         look.own.remove(0);
         let bytes = Lighting::of(&look).bytes();
         assert!(bytes > std::mem::size_of::<Lighting>() && bytes < 2048, "{bytes} bytes for eight lights");
+    }
+
+    /// A look the sun lights: Sun & Sky switched on after the user's lights.
+    fn sunlit() -> Look {
+        let mut look = lit();
+        look.sky.on = true;
+        look.use_own_lights(false);
+        look
+    }
+
+    #[test]
+    fn sun_and_sky_is_undone_with_the_lights_to_the_last_bit() {
+        let mut look = lit();
+        let was = Lighting::of(&look);
+        let lit_before = uniform(&look);
+
+        // Daylight switched on in place of the user's lights: one step, by its own name.
+        let (mut on, name) = step(&mut look, |look| {
+            look.sky.on = true;
+            look.use_own_lights(false);
+        });
+        assert_eq!(name, "Use Sun & Sky");
+        assert_ne!(uniform(&look), lit_before);
+        let daylight = Lighting::of(&look);
+
+        // Its sliders and switches, each a step with a plain name.
+        let mut tried = sunlit();
+        assert_eq!(name_of(&mut tried, |look| look.sky.time = 16.5), "Time of Day");
+        assert_eq!(name_of(&mut tried, |look| look.sky.direction = 120.0), "Sun Direction");
+        assert_eq!(name_of(&mut tried, |look| look.sky.haze = 0.8), "Haze");
+        assert_eq!(name_of(&mut tried, |look| look.sky.behind = !look.sky.behind), "Show the Sky Behind");
+        assert_eq!(name_of(&mut tried, |look| look.sky.with_my_lights = true), "Add My Lights");
+        // Its Brightness is the Look's own, kept by the step because the sun lit the model.
+        let (bright, name) = step(&mut tried, |look| look.brightness = 1.75);
+        assert_eq!(name, "Lights Brightness");
+        assert!(bright.all.is_some());
+
+        // A slider changes numbers only (it waits out a double tap); a switch does not.
+        let mut slid = sunlit();
+        slid.sky.haze = 0.6;
+        assert!(daylight.only_numbers_differ(&Lighting::of(&slid)));
+        let mut switched = sunlit();
+        switched.sky.behind = !switched.sky.behind;
+        assert!(!daylight.only_numbers_differ(&Lighting::of(&switched)));
+        assert!(daylight.is(&look) && !daylight.is(&slid) && !daylight.is(&switched));
+
+        // A change to the sun, then Undo twice: the sun as it was, then the user's lights again.
+        let lit_daylight = uniform(&look);
+        let (mut moved, _) = step(&mut look, |look| {
+            look.sky.time = 17.25;
+            look.sky.direction = -135.0;
+        });
+        assert_ne!(uniform(&look), lit_daylight);
+        moved.swap(&mut look);
+        assert_eq!((Lighting::of(&look), uniform(&look)), (daylight.clone(), lit_daylight.clone()));
+        on.swap(&mut look);
+        assert_eq!((Lighting::of(&look), uniform(&look)), (was, lit_before));
+        // Redo brings the daylight back.
+        on.swap(&mut look);
+        assert_eq!((Lighting::of(&look), uniform(&look)), (daylight, lit_daylight));
+
+        // Switched off for a preset's lights: named for what lights the model now.
+        assert_eq!(name_of(&mut look, |look| look.sky.on = false), "Use Preset Lights");
     }
 }

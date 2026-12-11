@@ -18,7 +18,9 @@ pub static COMMANDS: &[Command] = &[Command {
             gives the soft light from round about, what the model reflects, and the backdrop; it stands in for an \
             HDRI while on, and the HDRI comes back as it was when it goes off. Fog is lit by the sun too. With no \
             settings, says how it is set: the time and how high the sun stands, where it comes from, its size and \
-            light. Only what is given changes; a number outside its range is brought into it, and the reply says so.",
+            light. Only what is given changes; a number outside its range is brought into it, and the reply says so. \
+            Every change is one undo step, named for what it was (the answer says so): undo puts the daylight, or \
+            the lights there were before it, back as they were.",
     settings: &[
         flag("on", "Light the model with daylight (true), or go back to the preset's lights or your own (false)."),
         number(

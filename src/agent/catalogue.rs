@@ -105,7 +105,7 @@ static BASE: &[Command] = &[
     Command {
         name: "undo",
         area: "history",
-        about: "Undo the last step: of the model, the objects, or your own lights (My Lights). The answer names the step, \
+        about: "Undo the last step: of the model, the objects, your own lights (My Lights) or Sun & Sky. The answer names the step, \
                 and get_state's undo_next names the one that would be next. The user may be working in the same window: \
                 undo only steps you made yourself.",
         settings: &[],
