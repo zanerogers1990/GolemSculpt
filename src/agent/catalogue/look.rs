@@ -43,7 +43,11 @@ pub static COMMANDS: &[Command] = &[
         name: "look_info",
         area: "look",
         about: "What the look is now (finish and its preset, lighting, environment, effects, matcap) and what can \
-                be chosen: the matcaps, the preset names of each finish and of the glow, the lighting presets.",
+                be chosen: the matcaps, the preset names of each finish and of the glow, the lighting presets. \
+                finish.glow.painted says how a glow painted on as a material fared in the last path-traced picture: \
+                \"small\" (a small part of the scene: aimed at as a light), \"wide\" (spread over much of it: left to \
+                the bounces, which light as well for less) or \"none\" (nothing painted glows in the picture); \
+                painted_check_ms is how long finding that out took the last time the paint, the objects or the glow changed.",
         settings: &[],
     },
     Command {

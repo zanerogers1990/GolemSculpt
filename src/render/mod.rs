@@ -31,6 +31,7 @@ mod denoise;
 pub mod oidn;
 mod path;
 pub use path::{AREA, NoiseLeft, SamplesTaken, areas_in, taken as samples_taken};
+pub use path::GlowReach;
 
 /// The fewest samples a path-traced render is denoised from.
 pub const DENOISE_LEAST_SAMPLES: u32 = denoise::LEAST_SAMPLES;
@@ -552,6 +553,9 @@ pub struct Renderer {
     pub burst_to: u32,
     /// Whether the last draw's picture was path traced.
     path_drew: bool,
+    /// How much of that picture a glow painted on covered (path/reach.rs),
+    /// if it had one that casts light.
+    painted_glow: Option<path::GlowReach>,
     /// The ray pass, made the first time a render asks for it, and whether
     /// that was tried (a card refusing its shader is not asked again).
     rays: Option<ray::Rays>,
@@ -923,6 +927,7 @@ impl Renderer {
             burst: 1,
             burst_to: 0,
             path_drew: false,
+            painted_glow: None,
             rays: None,
             rays_tried: false,
             path: None,
@@ -1128,6 +1133,21 @@ impl Renderer {
     /// on a card that can, with something in the picture to trace.
     pub fn path_drew(&self) -> bool {
         self.path_drew
+    }
+
+    /// How much of the last path-traced picture a glow painted on covered,
+    /// if it had one that casts light: none of it (nothing glows where the
+    /// picture shows it), a small part (surfaces and the fog aim at it), or
+    /// much of it (left to the bounces). Settles which build of the pass the
+    /// picture takes (path/reach.rs).
+    pub fn painted_glow(&self) -> Option<path::GlowReach> {
+        self.painted_glow
+    }
+
+    /// How long telling that took the last time it had to be told (the
+    /// table of glowing triangles made, and the wait for the card).
+    pub fn painted_glow_took(&self) -> Option<std::time::Duration> {
+        self.path.as_ref()?.glow_reach_took()
     }
 
     /// Looks at the noise left in the path-traced picture of `size` and
@@ -1410,6 +1430,31 @@ impl Renderer {
             variant.lights = true;
             variant.near = true;
         }
+        // Whether it is a small part is told on the card, from the table of
+        // glowing triangles (path/reach.rs): a wide glow, or none after all,
+        // takes the build without the aiming, which draws the same picture
+        // sooner. Known from the picture before unless something the table
+        // is made from has changed; then it is told just ahead of the first
+        // sample (below), which goes alone.
+        let painted_glow = variant.near;
+        let mut glow_reach = None;
+        let mut settle_glow = false;
+        if painted_glow && traced && self.path_traced && self.ensure_path(gpu) {
+            let tracer = self.path.as_mut().unwrap();
+            let uploads = self.uploads.count();
+            let palette = self.painted.stamp.count();
+            if tracer.prepare_ahead(gpu, encoder, &self.meshes, items, &painted, uploads, &look.glow, palette) {
+                glow_reach = tracer.glow_reach(variant);
+                match glow_reach {
+                    Some(reach) => variant = tracer.build_for(reach, variant, look.floor[0] > 0.5, self.picture),
+                    None => (settle_glow, variant.burst) = (true, false),
+                }
+            }
+        }
+        // (The first sample of a picture whose reach is yet to be told takes
+        // one sample, by the build settled on then: several to a pass again
+        // from the next.)
+        let burst_asked = self.burst > 1;
         // Several samples to a pass need the pass's own build for it
         // (`PT_BURST`); should the card refuse that one, the picture goes
         // on a sample to a pass.
@@ -1424,7 +1469,7 @@ impl Renderer {
         let path = traced
             && self.path_traced
             && self.ensure_path(gpu)
-            && self.path.as_mut().unwrap().ready(&gpu.device, variant, || self.painted.path_part())
+            && (settle_glow || self.path.as_mut().unwrap().ready(&gpu.device, variant, || self.painted.path_part()))
             && self.path.as_mut().unwrap().prepare(
                 gpu,
                 encoder,
@@ -1827,9 +1872,30 @@ impl Renderer {
             let params =
                 path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights, burst, shift);
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
+                if settle_glow {
+                    // The painted glow's reach, told now that everything the
+                    // table is made from is with the card, and the build it
+                    // asks for (untold, the one that aims, as it used to be).
+                    let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
+                    glow_reach = tracer.settle_glow(gpu, &inputs, scene, &params, variant, paint, || self.painted.path_part());
+                    variant.burst = burst_asked;
+                    if let Some(reach) = glow_reach {
+                        variant = tracer.build_for(reach, variant, floor, self.picture);
+                    }
+                    // The build for several samples to a pass serves for one
+                    // (the pass is told how many), so no other is made for
+                    // this sample; refused, the plain one.
+                    if !tracer.ready(&gpu.device, variant, || self.painted.path_part()) {
+                        variant.burst = false;
+                        if !tracer.ready(&gpu.device, variant, || self.painted.path_part()) {
+                            log::warn!("the path tracing pass for {variant:?} was refused: this picture is not drawn");
+                        }
+                    }
+                }
                 let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
                 tracer.trace(gpu, encoder, &inputs, scene, &params, out, size, variant, paint);
             }
+            self.painted_glow = glow_reach.filter(|_| painted_glow);
         }
         // The overlays (wireframe, group colours, a pulse, reference
         // pictures) are hidden by the model through the viewport pass's

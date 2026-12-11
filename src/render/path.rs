@@ -28,6 +28,9 @@ use bytemuck::{Pod, Zeroable};
 
 use super::{DrawItem, Gpu, HDR_FORMAT, MeshBuffers};
 
+mod reach;
+pub use reach::GlowReach;
+
 /// The most times a path bounces before it ends; most end sooner (they
 /// leave the scene, or carry too little light to go on).
 pub const MOST_BOUNCES: u32 = 8;
@@ -474,6 +477,9 @@ pub struct Path {
     denoise: super::denoise::Denoise,
     /// What measures how much noise is left (`noise`), made the first time.
     noise: Option<Noise>,
+    /// How much of the scene its glows cover, told ahead of a picture with a
+    /// glow painted on (path/reach.rs).
+    reach: reach::Reach,
 }
 
 /// Bytes of the noise pass's counts: four numbers.
@@ -734,6 +740,7 @@ impl Path {
             areas: None,
             denoise: super::denoise::Denoise::new(device),
             noise: None,
+            reach: Default::default(),
         })
     }
 
@@ -805,7 +812,9 @@ impl Path {
             })
         };
         let pipeline = make("cs_path");
-        let glow = lights.then(|| [make("cs_glow_power"), make("cs_glow_blocks")]);
+        // The table's two passes, unless they were made ahead (path/reach.rs).
+        let glow =
+            lights.then(|| self.reach.table(variant).unwrap_or_else(|| [make("cs_glow_power"), make("cs_glow_blocks")]));
         if let Some(e) = pollster::block_on(scope.pop()) {
             log::warn!("the path tracing pass for {variant:?} could not be made: {e}");
             self.refused.push(variant);
@@ -1624,6 +1633,15 @@ mod tests {
         use crate::materials::Kind;
         let kinds = [Kind::Plain, Kind::Lure, Kind::Metal, Kind::Clay, Kind::Wood, Kind::Resin, Kind::Glow].into_iter().collect();
         let part = super::super::paint::generated(&kinds, &[]);
+        // The glowing triangles' table's two passes made ahead of any build
+        // (path/reach.rs), with paint and without: the builds below that
+        // match then take these.
+        for (finish, glow, paint) in [(3, false, 7), (0, true, 0)] {
+            let started = std::time::Instant::now();
+            let variant = Variant { finish, glow, fog: false, paint, burst: false, under: false, lights: false, near: false };
+            assert!(path.glow_table(&device, variant, || part.clone()).is_some(), "the table for {variant:?} refused");
+            println!("the table's passes for finish {finish}, glow {glow}, paint {paint}: made in {:.0?}", started.elapsed());
+        }
         for finish in 0..=6 {
             for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
                 for paint in [0, 7] {
@@ -1655,5 +1673,18 @@ mod tests {
             assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
             println!("{variant:?}: made in {:.0?}", started.elapsed());
         }
+        // A wide painted glow in the view goes on with the build that aims
+        // while the one without is not made (path/reach.rs); a render takes
+        // the one without, and once it is made the view does too.
+        let aims = Variant { finish: 3, glow: false, fog: false, paint: 7, burst: false, under: false, lights: true, near: true };
+        let bare = Variant { lights: false, near: false, ..aims };
+        assert_eq!(path.build_for(GlowReach::Wide, aims, false, false), aims);
+        assert_eq!(path.build_for(GlowReach::Wide, aims, false, true), bare);
+        assert_eq!(path.build_for(GlowReach::Small, aims, false, false), aims);
+        assert!(path.ready(&device, bare, || part.clone()), "{bare:?} refused");
+        assert_eq!(path.build_for(GlowReach::Wide, aims, false, false), bare);
+        // With a floor, the build whose floor alone aims.
+        assert_eq!(path.build_for(GlowReach::Wide, aims, true, true), Variant { near: false, ..aims });
+        assert_eq!(path.build_for(GlowReach::Wide, aims, true, false), aims);
     }
 }

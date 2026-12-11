@@ -328,6 +328,32 @@ Built: light that goes under the surface, in Path Traced pictures and Rendered V
 - **MCP.** `finish` takes `translucent` (skin, wax, jade, marble), `translucency`, `translucency_depth`, `translucency_colour`; `look_info` reports them, whether they show on the finish in use, and lists the ready-made ones. `--look` takes `translucent=`, `translucency=`, `translucencydepth=`.
 - **Not done.** The lure plastic keeps its own thickness trick (Translucency adds to it). Not checked by eye: painted objects with Translucency (their build compiles and runs on the card).
 
+### Stage 2p: a painted glow's reach, told before the first sample (2026-12-11)
+
+Stage 2c left a cost behind. Any picture with a Glow material painted on took the build of the pass that aims at glows from surfaces and the fog (`PT_GLOW_NEAR`), and only on the card, sample by sample, did `pt_glow_small()` find that a glow spread wide is not aimed at. Such a picture ran a fifth to a third slower than with Cast Light at 0, for nothing: in that shader every place a ray is sent from slows the whole pass, reached or not.
+
+Now how far the glows reach is told before the picture's first sample (`render/path/reach.rs`), and the picture takes the build that suits it.
+
+- **How it is told.** The table of glowing triangles is made ahead, by its two passes alone, and its last two rows are read back (32 bytes: all the light, and the two sums the shader's own test reads). `GlowReach::of` is `pt_glow_on` and `pt_glow_small` number for number; a test reads the constants out of path.wgsl so the two cannot drift apart. The table's passes depend on the palette, the finish and the Look's glow and on nothing else of a build (a test walks their calls in naga and holds them to that), so they are made on their own, and `ready` takes the same pair for the build.
+- **What it picks.** `none` (a Glow material in the palette, nothing of it lit in the picture): the build without aiming. `small` (eyes, runes): the build that aims, exactly as before. `wide`: without a floor the build without aiming, the very one Cast Light 0 takes; with a floor the one whose floor alone aims (`PT_GLOW_LIGHTS` without `PT_GLOW_NEAR`), so the pool of light under the model stays.
+- **When.** Once each time the table has to be made again (the objects, the paint, the palette or the glow's settings changed: the table's own key), never while samples add up; the answer is kept with the tracer from picture to picture. It waits for the card: 3 to 13 ms on the Oni (2.1 million triangles painted), 21 ms the first time. `trace` then finds the table made and does not make it twice.
+- **The picture is the same.** In the aiming build the shader's own test had switched the aiming off for a wide glow; the other builds are that build with the unreached code left out. Nothing starts again when the build changes: the build is no part of what a picture is (`scene_key`).
+- **Rendered View does not hitch.** Making a build takes seconds, and the view stands still meanwhile. So the view never has a build made that it would not have had before: while the one wanted is not made and the one that aims is, that one goes on drawing (`Path::build_for`), the same picture only slower, until a render has made the other. A render always takes the build wanted. The first sample after the reach is told goes alone, by the build for bursts where the render uses them (told to take one sample), so no build is made for that one sample. Painting with Rendered View on: after each of three wide strokes the view was at 256 samples again in 0.3 to 0.5 s, and showed the new paint.
+- **MCP.** `finish` and `look_info` report `finish.glow.painted`: `"small"`, `"wide"`, `"none"`, or null when the last path-traced picture had no painted glow that casts light; `painted_check_ms` is how long the telling took.
+
+Measured on the Oni at 1280 x 720, 8192 samples, no denoiser and no Stop When Clean, in seconds; Cast Light 0 and 1 by turns, three of each back to back, the middle one given. "Before" is the commit this started from.
+
+| Picture | Before, Cast Light 0 | Before, Cast Light 1 | Now, Cast Light 0 | Now, Cast Light 1 |
+|---|---|---|---|---|
+| Wide painted glow (the upper head), no floor | 3.85 | 4.57 (19% slower) | 3.84 | 3.84 (the same) |
+| Wide painted glow, floor | 6.74 | 11.63 | 6.85 | 10.86 (7% quicker than before) |
+| Small painted glow (the eyes), no floor | 4.09 | 6.76 | 3.81 | 6.30 |
+| Small painted glow, floor | 7.35 | 12.22 | 6.62 | 12.00 |
+
+The small glow's rows are the same build before and now; they were timed in separate sittings, and what differs is the machine's swing. With Cast Light at 0, or no Glow material in the palette, nothing here runs. The pictures against the ones before, as RMS in 8-bit levels at 8192 samples: wide without a floor 0.015 (two runs of one build differ by 0.014); wide with a floor 0.25, where one such picture's own grain is 0.29 (the build without aiming draws its random numbers in another order: another sample set, not another picture; the worst 16-pixel area's average moved 0.08 of a level); small 0.04 without a floor and 0.11 with. No pixel differed by more than 3 levels.
+
+Not done: builds are still made on the interface thread, so the view goes over to the quicker build only once a render has made it; made on a worker, it could go over by itself. The Look's own glow is as it was (it is always spread, and aims only from the floor).
+
 ### Stage 4: KeyShot-style Render mode
 
 - **Live path-traced view:** done, Stage 2j.
