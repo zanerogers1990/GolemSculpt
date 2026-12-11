@@ -2464,7 +2464,7 @@ fn install(scene: &mut Scene, slot: &mut Mesh, saved: io::SavedScene) -> io::Det
 /// named `\\.\DISPLAY<number>`, or elsewhere the `number`th the system
 /// lists. `None` if there is no such monitor, and the window opens where the
 /// system puts it.
-fn monitor_numbered(event_loop: &ActiveEventLoop, number: u32) -> Option<winit::monitor::MonitorHandle> {
+pub(crate) fn monitor_numbered(event_loop: &ActiveEventLoop, number: u32) -> Option<winit::monitor::MonitorHandle> {
     let named = format!("DISPLAY{number}");
     let by_name = event_loop.available_monitors().find(|m| m.name().is_some_and(|name| name.ends_with(&named)));
     by_name.or_else(|| event_loop.available_monitors().nth((number as usize).checked_sub(1)?))

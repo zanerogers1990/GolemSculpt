@@ -77,6 +77,32 @@ fn attach_console() {
 #[cfg(not(windows))]
 fn attach_console() {}
 
+/// A run started with no terminal to borrow (a test launcher that starts the
+/// app detached) can still say what it found: with `SCULPT_OUT` naming a
+/// file, what a command-line mode prints is added to that file.
+#[cfg(windows)]
+fn print_to_file() {
+    use std::os::windows::io::IntoRawHandle;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetStdHandle(which: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+    let Some(path) = std::env::var_os("SCULPT_OUT") else { return };
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return };
+    // Kept open for the rest of the run: the handle is the process's output from here on.
+    let handle = file.into_raw_handle();
+    // SAFETY: plain Win32 calls with a handle that stays open; failure leaves the output where it was.
+    unsafe {
+        SetStdHandle(STD_OUTPUT_HANDLE, handle.cast());
+        SetStdHandle(STD_ERROR_HANDLE, handle.cast());
+    }
+}
+
+#[cfg(not(windows))]
+fn print_to_file() {}
+
 /// What a run is for when it is not the window, going by its arguments.
 #[derive(Debug, PartialEq)]
 enum Errand {
@@ -166,6 +192,9 @@ fn main() {
     }
     if !args.is_empty() {
         attach_console();
+    }
+    if errand.is_some() {
+        print_to_file();
     }
     // The log goes beside the settings, so a scripted run (any `--option`)
     // writes none unless it was given a settings folder of its own.
