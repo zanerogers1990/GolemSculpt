@@ -153,9 +153,13 @@ const NO_PAINT: &str = r#"
 fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
     return pt_material(s, PT_FINISH);
 }
+
+fn pt_painted_glow(s: Surface, h: PtHit) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
 "#;
 
-/// The paint at a hit: its three corners' paint (the composite of
+/// The paint at a hit (`pt_paint_at`): its three corners' paint (the composite of
 /// paint.rs, sent as the painted pipelines' vertex buffer has it, then
 /// prepared as `vs_painted` does), mixed by where the hit is between them,
 /// then made a mixture of materials (`paint_from`) and evaluated as a
@@ -169,7 +173,7 @@ const PAINT_AT_HITS: &str = r#"
 // weights), as `pt_normals`; only an object drawn painted reads it.
 @group(1) @binding(13) var<storage, read> pt_paint: array<vec4<u32>>;
 
-fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
+fn pt_paint_at(h: PtHit) -> Paint {
     let w = vec3<f32>(1.0 - h.bary.x - h.bary.y, h.bary.x, h.bary.y);
     var colour = vec4<f32>(0.0);
     var rough_metal = vec4<f32>(0.0);
@@ -184,7 +188,31 @@ fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
         weights_a += unpack4x8unorm(q.z) * w[k];
         weights_b += unpack4x8unorm(q.w) * w[k];
     }
-    return evaluate_surface(s, paint_from(colour, rough_metal, weights_a, weights_b, h.object));
+    return paint_from(colour, rough_metal, weights_a, weights_b, h.object);
+}
+
+fn pt_painted(s: Surface, h: PtHit) -> MaterialSample {
+    return evaluate_surface(s, pt_paint_at(h));
+}
+
+// The glow painted at a hit: each glowing material's, by its share of the
+// paint there (what `evaluate_surface` adds of them to the light given
+// off), apart from the rest, for aiming at glows as lights.
+fn pt_painted_glow(s: Surface, h: PtHit) -> vec3<f32> {
+    if (!PAINT_HAS_GLOW) {
+        return vec3<f32>(0.0);
+    }
+    let p = pt_paint_at(h);
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 8u; k++) {
+        let lane = k & 3u;
+        let w = select(p.w_b, p.w_a, k < 4u)[lane];
+        if (w > 0.0) {
+            let row = select(p.rows_b, p.rows_a, vec4<bool>(k < 4u))[lane];
+            sum += glow_slot(row, s) * w;
+        }
+    }
+    return sum;
 }
 "#;
 
@@ -225,20 +253,8 @@ pub struct PathParams {
     pub burst: [f32; 4],
 }
 
-/// Whether glowing triangles are picked as lights (path.wgsl's
-/// `pt_glow_direct`), from a table of them made once a picture. Off: on the
-/// biomechanical models it was tried on (oni, spikecraw; Inner Light, Energy
-/// Veins, Lava Cracks, Bioluminescent) it took about a fifth longer for 2-3%
-/// less noise, a loss at equal time. The table was right (1% of picks fell
-/// on a dark part of a pattern), but a glow over the whole model lights it
-/// from everywhere at once: of the triangles picked by how much light they
-/// give, 53-74% lay behind the surface being lit and most of the rest were
-/// hidden by the model, so 1% of picks reached it. The bounces find the glow
-/// next to a surface well enough already. What would make it pay is picking
-/// by where the surface is and which way it faces (a light tree, as Cycles
-/// has), which this table and `pt_hit_on` are the start of.
-const GLOW_LIGHTS: bool = false;
-
+/// Bytes to a row of the glowing triangles' table (`pt_glow`).
+const GLOW_ROW: u64 = 16;
 /// Triangles to a block of the glowing triangles' table (`PT_GLOW_BLOCK`).
 const GLOW_BLOCK: u64 = 1024;
 /// The most groups a side of a dispatch may have.
@@ -383,6 +399,24 @@ pub struct Variant {
     /// Light that goes under the surface (`PT_UNDER`, the Look's
     /// Translucency): its own build too, for the same reason.
     pub under: bool,
+    /// Glows aimed at as lights (`PT_GLOW_LIGHTS`, path.wgsl's "glows as
+    /// lights"), from a table of the glowing triangles made once a
+    /// picture: the Look's glow or a painted one, while their Cast Light is
+    /// above nothing. `of` knows only the Look's; the renderer adds the
+    /// painted ones.
+    ///
+    /// The first try at this (2026-12-09) sent a shadow ray to one triangle
+    /// picked by how much light it gives, and lost at equal time: with a
+    /// glow all over a model 53-74% of the picks lay behind the surface
+    /// being lit and most of the rest faced away or were hidden, so 1%
+    /// reached it. Now several are tried at each point, those that cannot
+    /// light it drop out before any ray is sent, and a glow all over the
+    /// model is left to the bounces.
+    pub lights: bool,
+    /// Surfaces and the fog aim at the glows too, while those are a small
+    /// part of the scene (`PT_GLOW_NEAR`): with a glow painted on. Without
+    /// it only the floor aims, and the build is smaller.
+    pub near: bool,
 }
 
 impl Variant {
@@ -394,6 +428,10 @@ impl Variant {
             paint: 0,
             burst: false,
             under: look.under[0] > 0.0,
+            // The Look's glow is spread over the model, which it lights well
+            // enough by bounces: aiming gives it only the floor's pool.
+            lights: look.glow.v[2][0] > 0.5 && look.glow_light[0] > 0.0 && look.floor[0] > 0.5,
+            near: false,
         }
     }
 }
@@ -736,11 +774,12 @@ impl Path {
             p => &self.paint_modules.iter().find(|(q, _)| *q == p).unwrap().1,
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let lights = variant.glow && GLOW_LIGHTS;
+        let lights = variant.lights;
         let mut constants = vec![
             ("PT_FINISH", variant.finish as f64),
             ("PT_GLOW", if variant.glow { 1.0 } else { 0.0 }),
             ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
+            ("PT_GLOW_NEAR", if variant.near { 1.0 } else { 0.0 }),
             ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
             ("PT_BURST", if variant.burst { 1.0 } else { 0.0 }),
             ("PT_UNDER", if variant.under { 1.0 } else { 0.0 }),
@@ -785,8 +824,9 @@ impl Path {
     /// `uploads` is the renderer's upload count, which moves whenever any
     /// mesh is sent again (and the acceleration structures are built again
     /// with it, so the faces here match theirs). `glow` is the glow's
-    /// settings: the glowing triangles' table is made again when they or
-    /// the objects change. Gives back whether the pool holds them all; a
+    /// settings and `palette` the painted palette's count of changes: the
+    /// glowing triangles' table is made again when they or the objects
+    /// change. Gives back whether the pool holds them all; a
     /// scene too large for one buffer is left to the hybrid pass.
     pub fn prepare(
         &mut self,
@@ -797,6 +837,7 @@ impl Path {
         painted: &[bool],
         uploads: u64,
         glow: &crate::look::FinishParams,
+        palette: u64,
     ) -> bool {
         let wanted: Vec<u64> = items.iter().map(|i| i.mesh).collect();
         let current =
@@ -849,6 +890,7 @@ impl Path {
         }
         pool.glow_wanted = pool.placed.clone();
         pool.glow_wanted.extend_from_slice(bytemuck::bytes_of(glow));
+        pool.glow_wanted.extend_from_slice(&palette.to_le_bytes());
         true
     }
 
@@ -974,19 +1016,21 @@ impl Path {
         // made now (once a picture, or when the objects or the glow change).
         let mut glow = [0u32; 4];
         let mut make_glow = false;
-        if GLOW_LIGHTS
-            && variant.glow
+        if variant.lights
             && let Some(pool) = self.pool.as_mut()
         {
             let tris = pool.triangles;
             let blocks = tris.div_ceil(GLOW_BLOCK);
             let limit = device.limits().max_storage_buffer_binding_size as u64;
-            if tris > 0 && (tris + blocks) * 8 <= limit && tris + blocks < u32::MAX as u64 {
-                if pool.glow.as_ref().is_none_or(|(_, room)| *room < tris + blocks) {
-                    let room = (tris + blocks + (tris + blocks) / 4).min(limit / 8);
+            // A row (four numbers) a triangle, one a block, and one for the
+            // whole.
+            let rows = tris + blocks + 1;
+            if tris > 0 && rows * GLOW_ROW <= limit && rows < u32::MAX as u64 {
+                if pool.glow.as_ref().is_none_or(|(_, room)| *room < rows) {
+                    let room = (rows + rows / 4).min(limit / GLOW_ROW);
                     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("path glow"),
-                        size: room * 8,
+                        size: room * GLOW_ROW,
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
                     });
@@ -994,9 +1038,15 @@ impl Path {
                     pool.glow_made = None;
                 }
                 glow = [tris as u32, blocks as u32, pool.objects_count as u32, 1];
-                make_glow = pool.glow_made.as_ref() != Some(&pool.glow_wanted);
+                // The table is of what this build takes to glow: resin has no
+                // painted glows, a build without the Look's glow none of it.
+                let mut wanted = pool.glow_wanted.clone();
+                wanted.extend_from_slice(&variant.finish.to_le_bytes());
+                wanted.push(variant.glow as u8);
+                wanted.extend_from_slice(&variant.paint.to_le_bytes());
+                make_glow = pool.glow_made.as_ref() != Some(&wanted);
                 if make_glow {
-                    pool.glow_made = Some(pool.glow_wanted.clone());
+                    pool.glow_made = Some(wanted);
                 }
             }
         }
@@ -1404,6 +1454,41 @@ mod tests {
         }
     }
 
+    /// Glows are aimed at as lights only while there is a glow and its Cast
+    /// Light is above nothing.
+    #[test]
+    fn a_glow_is_aimed_at_while_it_casts_light() {
+        let mut look = crate::look::LookUniform::zeroed();
+        assert!(!Variant::of(&look).lights);
+        look.glow.v[2][0] = 1.0;
+        let shown = Variant::of(&look);
+        assert!(shown.glow && !shown.lights, "Cast Light at nothing: the glow only shows");
+        look.glow_light[0] = 1.0;
+        assert!(!Variant::of(&look).lights, "no floor to light: bounces light the model as well");
+        look.floor[0] = 1.0;
+        let pooled = Variant::of(&look);
+        assert!(pooled.lights && !pooled.near, "a glow all over the model: the floor's pool only");
+        look.glow.v[2][0] = 0.0;
+        assert!(!Variant::of(&look).lights, "no glow of the Look's: the renderer adds the painted ones");
+    }
+
+    /// A painted glow can be told from the rest of the paint's light, so it
+    /// can be aimed at; a palette with none leaves the code out.
+    #[test]
+    fn a_painted_glow_is_told_from_the_rest_of_the_paint() {
+        use crate::materials::Kind;
+        let with = super::super::paint::generated(&[Kind::Clay, Kind::Glow].into_iter().collect(), &[]);
+        let without = super::super::paint::generated(&[Kind::Clay].into_iter().collect(), &[]);
+        assert!(with.contains("const PAINT_HAS_GLOW: bool = true;"));
+        assert!(with.contains("return finish_glow(s, e.params).emission;"));
+        assert!(without.contains("const PAINT_HAS_GLOW: bool = false;") && !without.contains("finish_glow"));
+        for part in [with, without] {
+            if let Err(why) = validate(&shader_source_with(Some(&part))) {
+                panic!("{why}");
+            }
+        }
+    }
+
     /// The pass's layout holds exactly what its shader reads of the
     /// renderer's own bindings: a finish that starts reading another
     /// texture would otherwise only fail on the card.
@@ -1543,7 +1628,9 @@ mod tests {
             for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
                 for paint in [0, 7] {
                     let started = std::time::Instant::now();
-                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false };
+                    // Glows are aimed at wherever there are any (the
+                    // Look's, or the painted palette's).
+                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0 };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
@@ -1552,16 +1639,18 @@ mod tests {
         // The builds that take several samples to a pass: each finish, and
         // one with everything else on as well.
         let plain =
-            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false });
-        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false };
+            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true };
+        // A glow that lights nothing (Cast Light at 0): shown, not aimed at.
+        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false });
         // The builds with light under the surface: each finish it goes on
         // (not resin), a sample to a pass and several, and one with
         // everything else on as well.
         let under = (0..=4).flat_map(|finish| {
-            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true })
+            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false })
         });
-        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true };
-        for variant in plain.chain([full]).chain(under).chain([under_full]) {
+        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true };
+        for variant in plain.chain([full]).chain(unlit).chain(under).chain([under_full]) {
             let started = std::time::Instant::now();
             assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
             println!("{variant:?}: made in {:.0?}", started.elapsed());

@@ -73,6 +73,7 @@ pub static COMMANDS: &[Command] = &[
             text("preset", "A preset of that finish by name, as look_info lists them, such as \"patina\" or \"jade_glass\". Picking one resets the finish's sliders to its own."),
             flag("glow", "The Glow layer on or off (light the surface gives off; Bloom turns it into a halo)."),
             text("glow_preset", "A glow preset by name, as look_info lists them. It switches the glow on."),
+            number("cast_light", "Cast Light: how strongly glows (the Glow layer, and glows painted on as materials) light what is round them in a Path Traced picture and in Rendered View: the model, the floor when it is on, the fog. 0 (the glow only shows) to 20; 1 is as much as a glow that bright would give, and small glows (eyes, runes) often want 5 to 20 to light what is round them plainly."),
             number("metallic", "Metallic, 0 to 1 (plain lit shading)."),
             number("smoothness", "Smoothness, 0 to 1 (plain lit shading)."),
             number("normal_strength", "Depth of the fine surface bump, 0 to 2."),
@@ -99,7 +100,7 @@ pub static COMMANDS: &[Command] = &[
                 edge_wear, wash, detail, pattern_size, gloss, seed; clay: gloss, wetness, subsurface, recess, \
                 detail, grain; wood: grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed; resin: \
                 clarity, haze, frost, gloss; glow: intensity, coverage, rim, pattern_size, speed, pulse, dim, \
-                hue_shift. A value outside the card's range is brought into it.",
+                hue_shift, cast_light. A value outside the card's range is brought into it.",
         settings: &[
             choice("finish", &["lure", "metal", "clay", "wood", "resin", "glow"], "The finish whose sliders to set. Default: the one in use."),
             Setting { name: "values", kind: Kind::Fields, about: "Required. The sliders by name and their new values." },

@@ -289,6 +289,22 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
         theme::slider(ui, "Dim Surface", &mut g.dim, 0.0..=2.0, two);
         theme::slider(ui, "Hue Shift", &mut g.hue_shift, 0.0..=1.0, percent);
     }
+    // For this glow and for glows painted on as materials alike, so it
+    // shows whether this one is on or not. The track is curved (the value
+    // goes as its square): the low end, where a glow gives its true light,
+    // has room, and a strong push is still in reach.
+    let cast = |along: f32| look::GLOW_CAST_MOST * along * along;
+    let mut along = (o.look.glow_cast / look::GLOW_CAST_MOST).clamp(0.0, 1.0).sqrt();
+    let slid = theme::slider(ui, "Cast Light", &mut along, 0.0..=1.0, |along| percent(cast(along)));
+    if slid.changed() {
+        o.look.glow_cast = cast(along);
+    }
+    tip(
+        slid,
+        tips,
+        "How strongly a glow lights what is round it: the model, the floor (when it is on) and the fog. 100% is as much as a glow that bright would give; 0 only shows the glow; higher throws more light without making the glow itself brighter. Small glows, like eyes, often want 500% or more. Glows painted on as materials follow it too.",
+    );
+    theme::hint(ui, "A glow lights the model, the floor and the fog in a Path Traced picture and in Rendered View.");
 }
 
 pub(super) fn lure(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {

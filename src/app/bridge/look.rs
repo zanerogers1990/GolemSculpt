@@ -131,6 +131,7 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
         ("glow", "pulse") => (&mut look.glow.pulse, 0.0, 2.0),
         ("glow", "dim") => (&mut look.glow.dim, 0.0, 2.0),
         ("glow", "hueshift") => (&mut look.glow.hue_shift, 0.0, 1.0),
+        ("glow", "castlight") => (&mut look.glow_cast, 0.0, look::GLOW_CAST_MOST),
         _ => return None,
     })
 }
@@ -143,7 +144,7 @@ fn slider_names(finish: &str) -> &'static str {
         "clay" => "gloss, wetness, subsurface, recess, detail, grain",
         "wood" => "grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed",
         "resin" => "clarity, haze, frost, gloss",
-        _ => "intensity, coverage, rim, pattern_size, speed, pulse, dim, hue_shift",
+        _ => "intensity, coverage, rim, pattern_size, speed, pulse, dim, hue_shift, cast_light",
     }
 }
 
@@ -190,7 +191,7 @@ impl Running {
         json!({
             "finish": finish_word(look.finish), "preset": preset_now(look, look.finish),
             "matcap_on": o.matcap_on,
-            "glow": { "on": look.glow.on, "preset": glow },
+            "glow": { "on": look.glow.on, "preset": glow, "cast_light": look.glow_cast },
             "metallic": look.metallic, "smoothness": o.smoothness,
             "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
             "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,
@@ -413,6 +414,13 @@ impl Running {
         }
         if let Some(on) = flag(args, "glow") {
             o.look.set_glow(on, size);
+        }
+        if let Some(v) = between(args, "cast_light", 0.0, look::GLOW_CAST_MOST) {
+            o.look.glow_cast = v;
+            said.push(
+                "Cast Light shows in a Path Traced picture and in Rendered View: glows (this one, and glows painted on as materials) light the model, the floor when it is on, and the fog."
+                    .to_owned(),
+            );
         }
         if let Some(v) = between(args, "metallic", 0.0, 1.0) {
             o.look.metallic = v;

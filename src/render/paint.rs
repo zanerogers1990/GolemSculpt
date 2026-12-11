@@ -151,6 +151,22 @@ pub fn generated(kinds: &BTreeSet<Kind>, customs: &[Code]) -> String {
         out.push_str(&format!("        case {}u: {{\n            {case}\n        }}\n", *kind as u32));
     }
     out.push_str("        default: {\n            m = plain_of(e, s, e.swatch.rgb);\n        }\n    }\n    return m;\n}\n");
+    // The glow a row gives off, apart from the rest of its light: the path
+    // tracer aims at glows as lights (path.wgsl's `pt_glow_of`).
+    let glows = kinds.contains(&Kind::Glow);
+    out.push_str(&format!(
+        "\n// Whether any material of the palette glows, and the glow row `row` gives off.\n\
+         const PAINT_HAS_GLOW: bool = {glows};\n\n\
+         fn glow_slot(row: u32, s: Surface) -> vec3<f32> {{\n"
+    ));
+    if glows {
+        out.push_str(&format!(
+            "    let e = palette[row];\n    if (u32(e.head.x + 0.5) == {}u) {{\n        \
+             return finish_glow(s, e.params).emission;\n    }}\n",
+            Kind::Glow as u32
+        ));
+    }
+    out.push_str("    return vec3<f32>(0.0);\n}\n");
     if !customs.is_empty() {
         out.push_str("\nfn eval_custom(i: u32, e: PaletteRow, s: Surface) -> MaterialSample {\n    var m: MaterialSample;\n    switch i {\n");
         for (i, code) in customs.iter().enumerate() {

@@ -120,6 +120,8 @@ struct Look {
     // share of that (rgb). Traced in path.wgsl; hinted at here.
     under: vec4<f32>,
     under_tint: vec4<f32>,
+    // x how strongly glows light what is round them (Cast Light): path.wgsl.
+    glow_light: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;

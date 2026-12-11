@@ -1414,6 +1414,11 @@ impl Default for ResinSettings {
     }
 }
 
+/// The most Cast Light there is (`Look::glow_cast`). A glow that looks
+/// right on screen gives off little light: glowing eyes only light a dark
+/// face plainly from about 10.
+pub const GLOW_CAST_MOST: f32 = 20.0;
+
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GlowSettings {
     pub on: bool,
@@ -1794,6 +1799,13 @@ pub struct Look {
     /// their share of it.
     #[serde(default = "translucency_colour")]
     pub translucency_colour: Rgb,
+    /// Cast Light: how strongly glows (this Look's, and painted ones) light
+    /// what is round them in Path Traced pictures: the model, the floor,
+    /// the fog. 1 is as much as a glow that bright would; 0 none (it only
+    /// shows); above 1 more, up to `GLOW_CAST_MOST`. How bright the glow
+    /// itself looks stays.
+    #[serde(default = "one")]
+    pub glow_cast: f32,
 }
 
 /// A translucent material ready made: the plain finish in its colour and
@@ -2107,6 +2119,7 @@ impl Default for Look {
             translucency: 0.0,
             translucency_depth: translucency_depth(),
             translucency_colour: translucency_colour(),
+            glow_cast: 1.0,
         }
     }
 }
@@ -2282,6 +2295,9 @@ pub struct LookUniform {
     /// How far each of red, green and blue gets, as a share of that (rgb,
     /// the most 1).
     pub under_tint: [f32; 4],
+    /// x how strongly glows light what is round them (`glow_cast`), in Path
+    /// Traced pictures.
+    pub glow_light: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2698,6 +2714,7 @@ impl Look {
         if self.glow.on {
             u.glow = self.pack_glow(self.size_of(self.glow.reference, f));
         }
+        u.glow_light = [self.glow_cast.clamp(0.0, GLOW_CAST_MOST), 0.0, 0.0, 0.0];
         u
     }
 
@@ -2969,7 +2986,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 ///
 /// Keys: `matcap`, `panels`, `gradient`, `flat`, `five`, `follow`, `shadows`, `ao`, `contact`,
 /// `bloom`, `vignette`, `hdribg`, `dof` (on / off); `finish` (none, lure, metal,
-/// clay, wood, optionally `:preset`); `glow` (off or a preset); `light` (a
+/// clay, wood, optionally `:preset`); `glow` (off or a preset) and `glowcast`
+/// (its Cast Light, 0 to 20); `light` (a
 /// preset); `tonemap` (none, neutral, aces, pbr, agx); `brightness`, `rotation`, `exposure`,
 /// `metallic`, `smoothness`, `normal`, `focus`, `aperture`, `softness`
 /// (numbers); `shadowmap`, `reflections` (the shadow map's and the
@@ -3070,6 +3088,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                 }
             }
             "glowspeed" => look.glow.speed = number.unwrap_or(1.0),
+            "glowcast" => look.glow_cast = number.unwrap_or(1.0).clamp(0.0, GLOW_CAST_MOST),
             "glow" => match GLOWS.iter().position(|p| p.id == value) {
                 Some(i) => look.pick_glow(i, size),
                 None => look.glow.on = false,
@@ -3345,6 +3364,44 @@ mod tests {
         assert_eq!(opts.look.translucency_depth, 0.6);
         apply_spec(&mut opts, "translucency=0.25", 1.0);
         assert_eq!(opts.look.translucency, 0.25);
+    }
+
+    /// Cast Light: as much as the glow would give in a file from before it,
+    /// kept within its range, and read from a look written out as text.
+    #[test]
+    fn a_glows_cast_light_is_full_in_old_files_and_kept_in_range() {
+        let mut old = serde_json::to_value(Look::default()).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("glow_cast").is_some());
+        let mut look: Look = serde_json::from_value(old).unwrap();
+        assert_eq!(look.glow_cast, 1.0);
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            orbit: 0.0,
+            scene_min: Vec3::ZERO,
+            scene_max: Vec3::ONE,
+            model_size: 2.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        // It is the painted glows' too, so it is there with the Look's glow off.
+        assert!(!look.glow.on);
+        assert_eq!(look.uniform(&frame).glow_light, [1.0, 0.0, 0.0, 0.0]);
+        look.glow_cast = GLOW_CAST_MOST + 5.0;
+        assert_eq!(look.uniform(&frame).glow_light[0], GLOW_CAST_MOST);
+        look.glow_cast = -1.0;
+        assert_eq!(look.uniform(&frame).glow_light[0], 0.0);
+
+        let mut opts = crate::doc::Options::default();
+        apply_spec(&mut opts, "glowcast=2.5", 1.0);
+        assert_eq!(opts.look.glow_cast, 2.5);
+        apply_spec(&mut opts, "glowcast=400", 1.0);
+        assert_eq!(opts.look.glow_cast, GLOW_CAST_MOST);
     }
 
     #[test]

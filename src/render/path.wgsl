@@ -94,11 +94,14 @@ const PT_AREA: u32 = 16u;
 // Every traced mesh's corner positions (three floats a vertex), as `pt_normals`.
 @group(1) @binding(8) var<storage, read> pt_positions: array<f32>;
 // The glowing triangles, to pick lights among: for each triangle of every
-// object in order (an object's from its `glow_base`), x how much light it
-// gives off and y that summed over its block so far; then for each block,
-// x its sum and y the blocks' summed so far. Made by `cs_glow_power` and
-// `cs_glow_blocks` once a picture, when the glow is on.
-@group(1) @binding(9) var<storage, read_write> pt_glow: array<vec2<f32>>;
+// object in order (an object's from its `glow_base`), x its glow seen
+// straight on and y seen from low down (colours, as `pt_pack_light` packs
+// them), z the light it gives off (a float's bits, as all the rest are) and
+// w that summed over its block so far; then for each block, x its sum and y
+// the blocks' summed so far, z and w the two sums `pt_glow_small` reads;
+// then those two for all the blocks. Made by `cs_glow_power` and
+// `cs_glow_blocks` once a picture, while glows are aimed at.
+@group(1) @binding(9) var<storage, read_write> pt_glow: array<vec4<u32>>;
 // The HDRI's lights, for picking directions by how bright it is there
 // (render/envpick.rs): a texel wider and taller than the level of the HDRI
 // it is made from. Row y, column x: red how likely a pick in that row falls
@@ -142,8 +145,14 @@ const PT_PI: f32 = 3.14159265;
 // runs more pixels at once.
 override PT_FINISH: u32 = 0u;
 override PT_GLOW: bool = false;
-// Glowing triangles picked as lights (`pt_glow_direct`); only with PT_GLOW.
+// Glows aimed at as lights ("glows as lights" below): the Look's glow
+// (PT_GLOW) or a painted one, while the glows' Cast Light is above nothing.
+// Without PT_GLOW_NEAR only the floor aims at them.
 override PT_GLOW_LIGHTS: bool = false;
+// Surfaces and the fog aim at them too, when they are a small part of the
+// scene (`pt_glow_small`): only with a glow painted on, since the Look's
+// own is a pattern over the whole model.
+override PT_GLOW_NEAR: bool = false;
 // Fog round the model (look.fog).
 override PT_FOG: bool = false;
 // Several samples to a pass (a burst, `cs_path`). A build of its own: a pass
@@ -173,8 +182,9 @@ var<private> pt_rng: u32;
 var<private> pt_index: u32;
 var<private> pt_dim: u32;
 
-// How many dimensions each bounce may use: more than any uses (3 lights,
-// a glowing triangle and a point on it, a lobe, a direction, an ending), so one bounce's never take another's.
+// How many dimensions each bounce may use: more than any uses (the lights,
+// the glows' tries, a lobe, a direction, an ending), so one bounce's never
+// take another's.
 const PT_DIMS_PER_BOUNCE: u32 = 24u;
 
 // How far sample `sample` moves the view, in pixels across and down
@@ -1069,17 +1079,29 @@ fn pt_distant_toward(i: i32) -> vec3<f32> {
 
 // The light reaching a surface point straight from every light and sent
 // toward `v`, with `start` just off the surface (on the side `geo` faces).
-fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let scatters = any(b.scatter != vec3<f32>(0.0));
     let count = light_count();
-    for (var i = 0; i < count; i++) {
+    // A glowing spot aimed at is one more light of the loop: its shadow ray
+    // is the lights' own (every other place a ray is sent from slows the
+    // whole pass, sent or not).
+    let turns = count + select(0, 1, glow.on);
+    for (var i = 0; i < turns; i++) {
         var l: vec3<f32>;
         var far: f32;
         var strength: vec3<f32>;
         var weight = 1.0;
-        var softbox = pt_is_softbox(i);
-        if (softbox) {
+        let glows = i >= count;
+        var softbox = false;
+        if (!glows) {
+            softbox = pt_is_softbox(i);
+        }
+        if (glows) {
+            l = glow.l;
+            far = glow.far;
+            strength = vec3<f32>(0.0);
+        } else if (softbox) {
             let u = pt_random2();
             let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
                 + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
@@ -1102,15 +1124,24 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             strength = look.light_color[i].rgb * PT_PI;
         }
         let nl = dot(b.n, l);
-        let wraps = scatters && nl > -b.wrap;
+        let wraps = !glows && scatters && nl > -b.wrap;
         let facing = dot(geo, l) > 0.0;
-        if (!wraps && (nl <= 0.0 || !facing)) {
+        if (!glows && !wraps && (nl <= 0.0 || !facing)) {
             continue;
         }
         // Past the surface's own horizon it shadows itself.
         var lit = vec3<f32>(0.0);
         if (facing) {
             lit = pt_visibility(start, l, far);
+        }
+        if (glows) {
+            // What the spot brings is worked out already (`pt_glow_aim`).
+            var brings = glow.brings * lit;
+            if (PT_FOG) {
+                brings *= pt_fog_through(start, l, far);
+            }
+            sum += brings;
+            continue;
         }
         // Less of it gets through the fog.
         if (PT_FOG) {
@@ -1177,34 +1208,53 @@ fn pt_floor_light(at: vec3<f32>) -> vec3<f32> {
 // How dark the floor is at `at` (0..1, by how much of the lights and the
 // sky the model takes from it, as fs_floor has it), from one traced ray
 // toward each light and one toward the sky: in colour, for light through resin.
-fn pt_floor_dark(at: vec3<f32>) -> vec3<f32> {
+fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f32>>) -> vec3<f32> {
     let up = vec3<f32>(0.0, 1.0, 0.0);
     let start = at + up * pt_offset(at);
     var given = 0.0;
     var reaching = vec3<f32>(0.0);
     let count = light_count();
-    for (var i = 0; i < count; i++) {
-        let w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
-        if (w <= 0.0) {
-            continue;
-        }
-        given += w;
+    // A glowing spot aimed at is one more light of the loop (`pt_direct`):
+    // what of its light reaches the floor goes to `glow_lit`.
+    let turns = count + select(0, 1, glow.on);
+    for (var i = 0; i < turns; i++) {
+        let glows = i >= count;
+        var w = 0.0;
         var l: vec3<f32>;
         var far = pt.params.w;
-        if (pt_is_softbox(i)) {
-            let u = pt_random2();
-            let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
-                + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
-            let to = q - start;
-            far = length(to) * 0.999;
-            l = to / max(far, 1e-9);
+        if (glows) {
+            l = glow.l;
+            far = glow.far;
         } else {
-            l = pt_distant_toward(i);
+            w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
+            if (w <= 0.0) {
+                continue;
+            }
+            given += w;
+            if (pt_is_softbox(i)) {
+                let u = pt_random2();
+                let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
+                    + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
+                let to = q - start;
+                far = length(to) * 0.999;
+                l = to / max(far, 1e-9);
+            } else {
+                l = pt_distant_toward(i);
+            }
+            if (l.y <= 0.0) {
+                reaching += vec3<f32>(w);
+                continue;
+            }
         }
-        if (l.y <= 0.0) {
-            reaching += vec3<f32>(w);
+        let through = pt_visibility(start, l, far);
+        if (glows) {
+            var brings = glow.brings * through;
+            if (PT_FOG) {
+                brings *= pt_fog_through(start, l, far);
+            }
+            *glow_lit = brings;
         } else {
-            reaching += w * pt_visibility(start, l, far);
+            reaching += w * through;
         }
     }
     var lit = vec3<f32>(1.0);
@@ -1359,15 +1409,27 @@ fn pt_fog_turn(dir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
 
 // The light the fog at `at` scatters back along a ray that came along
 // `dir`, straight from every light, through the fog and past the model.
-fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let count = light_count();
-    for (var i = 0; i < count; i++) {
+    // A glowing spot aimed at is one more light of the loop (`pt_direct`).
+    let turns = count + select(0, 1, glow.on);
+    for (var i = 0; i < turns; i++) {
         var l: vec3<f32>;
         var far: f32;
         var strength: vec3<f32>;
         var weight = 1.0;
-        if (pt_is_softbox(i)) {
+        let glows = i >= count;
+        var softbox = false;
+        if (!glows) {
+            softbox = pt_is_softbox(i);
+        }
+        if (glows) {
+            l = glow.l;
+            far = glow.far;
+            // All but what is in the way is worked out (`pt_glow_fog_aim`).
+            strength = glow.brings;
+        } else if (softbox) {
             let u = pt_random2();
             let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
                 + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
@@ -1391,6 +1453,10 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
         if (pt_max3(lit) <= 0.0) {
             continue;
         }
+        if (glows) {
+            sum += strength * lit * pt_fog_through(at, l, far);
+            continue;
+        }
         sum += strength * lit * (pt_phase(dot(dir, l)) * weight * pt_fog_through(at, l, far));
     }
     // The HDRI's own lights, as a surface takes them (`pt_direct`): a sun in
@@ -1410,20 +1476,47 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     return sum;
 }
 
-// ---- glowing triangles as lights ----------------------------------------------
+// ---- glows as lights ------------------------------------------------------------
 //
-// With the glow on, the model's own glowing parts light the rest of it. A
-// bounce that happens to meet them finds that light only now and then, so
-// hollows lit by a glow came out speckled. Now, at every surface, as with the
-// softboxes, one glowing triangle is also picked (as often as it gives off
-// light, from a table made once a picture), a point on it, and its glow
-// toward the surface; both ways are weighed by how likely each finds that
-// light (the power heuristic), so none is counted twice. The glow's pattern
-// is worked out where the point is, toward the surface it lights, as a ray
-// meeting it there would see it: the table is only a guide to where to look.
+// A glow (the Look's, or one painted on part of the model) lights what is
+// round it. A bounce that happens to meet a glowing spot finds that light
+// well where the spot is near and wide, and hardly ever where it is small
+// or far: a glowing eye across a face, a lava crack over the floor. So
+// glowing triangles are aimed at as well: by the floor always (a bounce
+// never brought it their light), by surfaces and the fog while the glows
+// are a small part of the scene (`pt_glow_small`). A few are picked, as
+// often as each gives off light (from a table made once a picture); those
+// that cannot light the point (behind it, facing away) drop out at once; of
+// the rest one is taken, as often as it would matter there, and a shadow
+// ray sent to it with the lights' own. Both ways of finding the light are
+// weighed by how likely each finds it (the power heuristic), so none is
+// counted twice.
+//
+// What was measured (2026-12-10, docs/renderer-plan.md has the numbers): a
+// first try that sent a ray to every pick lost, since with a glow all over
+// a model nearly all of them lay behind the surface or faced away. Working
+// the glow's pattern out again at each spot aimed at cost several times the
+// rest, so a spot glows as the table has its triangle. And every place a
+// ray is sent from slows the whole pass, sent or not, so the shadow rays
+// ride the lights' loops.
 
 // Triangles to a block of the table (`cs_glow_power` sums a block a group).
 const PT_GLOW_BLOCK: u32 = 1024u;
+// How many glowing triangles are tried at each point of a surface or the
+// fog, and of the floor (which nothing else lights with the glow, so more
+// tries pay there).
+const PT_GLOW_TRIES: u32 = 2u;
+const PT_GLOW_FLOOR_TRIES: u32 = 4u;
+// How many times as likely aiming is taken to find a spot as one pick of
+// the table would: the tries that cannot light the point are dropped, so
+// the rest are found more often than their share of the table.
+const PT_GLOW_AIM: f32 = 2.0;
+// How much of the scene's area the glows may cover and still count as a
+// small part of it (`pt_glow_small`).
+const PT_GLOW_SMALL: f32 = 0.05;
+// How pale the floor is to a glow: the share of its light the floor gives
+// back as matte light.
+const PT_FLOOR_PALE: f32 = 0.5;
 
 var<workgroup> pt_scan: array<f32, 256>;
 
@@ -1490,14 +1583,65 @@ fn pt_orient(h: ptr<function, PtHit>, dir: vec3<f32>) {
     }
 }
 
+// A colour of light in 32 bits, nine a channel and five for how far all
+// three are shifted (as the rgb9e5 texture format has it): the table holds
+// two for every triangle.
+fn pt_pack_light(c: vec3<f32>) -> u32 {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(65000.0));
+    let top = max(v.r, max(v.g, v.b));
+    var e = max(floor(log2(max(top, 1e-30))), -16.0) + 1.0;
+    if (round(top * exp2(9.0 - e)) >= 512.0) {
+        e += 1.0;
+    }
+    let m = vec3<u32>(round(v * exp2(9.0 - e)));
+    return m.r | (m.g << 9u) | (m.b << 18u) | (u32(e + 15.0) << 27u);
+}
+
+fn pt_unpack_light(x: u32) -> vec3<f32> {
+    return vec3<f32>(f32(x & 511u), f32((x >> 9u) & 511u), f32((x >> 18u) & 511u)) * exp2(f32(x >> 27u) - 24.0);
+}
+
+// The cosine between a surface's outside and the low view the table keeps
+// its glow from (`pt_glow_power_of`).
+const PT_GLOW_LOW: f32 = 0.3011;
+
+// A triangle's glow as the table has it (`lights`: straight on, and from low
+// down), seen at `facing` (the cosine between the view and its outside):
+// every glow changes with the view by that alone, and the two are near
+// enough to all of it. Working the pattern out again where a ray is aimed
+// cost several times what the rest of aiming does.
+fn pt_glow_seen(lights: vec2<u32>, facing: f32) -> vec3<f32> {
+    let straight = saturate((facing - PT_GLOW_LOW) / (1.0 - PT_GLOW_LOW));
+    return mix(pt_unpack_light(lights.y), pt_unpack_light(lights.x), straight);
+}
+
+// A row of the table's that holds numbers.
+fn pt_glow_row(i: u32) -> vec4<f32> {
+    return bitcast<vec4<f32>>(pt_glow[i]);
+}
+
 // Every glowing triangle's light summed.
 fn pt_glow_total() -> f32 {
-    return pt_glow[pt.glow.x + pt.glow.y - 1u].y;
+    return pt_glow_row(pt.glow.x + pt.glow.y - 1u).y;
 }
 
 // Whether glowing triangles can be picked as lights in this picture.
 fn pt_glow_on() -> bool {
     return PT_GLOW_LIGHTS && pt.glow.w == 1u && pt.glow.y > 0u && pt_glow_total() > 0.0;
+}
+
+// Whether the glows are a small part of the scene: glowing eyes, runes, a
+// gem. Then a surface aims at them too, since a bounce seldom meets them and
+// what it brings when it does is a bright speck. A glow spread over much of
+// the model lights each point from all round: bounces find that as well as
+// aiming would (twice measured), for less. The glows count as the area they
+// would cover were they all as bright as their brightest (all their light,
+// squared, over the sum of each triangle's light squared over its area),
+// against the area of everything.
+fn pt_glow_small() -> bool {
+    let sums = pt_glow_row(pt.glow.x + pt.glow.y);
+    let total = pt_glow_total();
+    return total * total < PT_GLOW_SMALL * sums.x * sums.y;
 }
 
 // The object triangle `g` of all is one of: the last whose triangles start
@@ -1525,20 +1669,20 @@ fn pt_glow_pick(u: f32) -> u32 {
     var hi = pt.glow.y - 1u;
     while (lo < hi) {
         let mid = (lo + hi) / 2u;
-        if (pt_glow[tris + mid].y > goal) {
+        if (pt_glow_row(tris + mid).y > goal) {
             hi = mid;
         } else {
             lo = mid + 1u;
         }
     }
     if (lo > 0u) {
-        goal -= pt_glow[tris + lo - 1u].y;
+        goal -= pt_glow_row(tris + lo - 1u).y;
     }
     var a = lo * PT_GLOW_BLOCK;
     var z = min(a + PT_GLOW_BLOCK, tris) - 1u;
     while (a < z) {
         let mid = (a + z) / 2u;
-        if (pt_glow[mid].y > goal) {
+        if (bitcast<f32>(pt_glow[mid].w) > goal) {
             z = mid;
         } else {
             a = mid + 1u;
@@ -1547,90 +1691,344 @@ fn pt_glow_pick(u: f32) -> u32 {
     return a;
 }
 
-// How likely `pt_glow_direct` picks the point `h` a ray along `dir` met `t`
-// away, per unit of solid angle: 0 where its triangle gives off nothing.
+// The glow a surface point gives off toward `s.v`, as a ray meeting it there
+// finds it on the whole: the Look's, and what is painted there of materials
+// that glow (dimmed as the Look's glow dims what is under it). Not the light
+// a finish works out for itself (glitter, light through plastic): that is
+// no lamp. Resin is glass with no paint on it, and glows only where its
+// milkiness scatters a ray: as often as it is milky.
+fn pt_glow_of(s: Surface, h: PtHit) -> vec3<f32> {
+    let resin = PT_FINISH == PT_RESIN;
+    var given = vec3<f32>(0.0);
+    if (PT_PAINT && !resin && pt_objects[h.object].painted != 0u) {
+        given = pt_painted_glow(s, h);
+    }
+    if (PT_GLOW) {
+        let glow = finish_glow(s, look.glow);
+        given = given * glow.dim + glow.emission;
+    }
+    if (resin) {
+        given *= saturate(look.finish.v[1].x);
+    }
+    return given;
+}
+
+// How likely one pick of the table lands on the point `h` a ray along `dir`
+// met `t` away, per unit of solid angle: 0 where its triangle gives off
+// nothing.
 fn pt_glow_pdf(h: PtHit, t: f32, dir: vec3<f32>) -> f32 {
-    let g = pt_objects[h.object].glow_base + h.prim;
     let cos_l = abs(dot(h.geo, dir));
     if (h.area <= 0.0 || cos_l <= 1e-6) {
         return 0.0;
     }
-    return pt_glow[g].x / pt_glow_total() / h.area * t * t / cos_l;
+    let light = bitcast<f32>(pt_glow[pt_objects[h.object].glow_base + h.prim].z);
+    return light / pt_glow_total() / h.area * t * t / cos_l;
 }
 
-// The glow reaching a surface point from one glowing triangle, picked as
-// often as it gives off light, at a point of it picked evenly, sent toward
-// `v`; `start` is just off the surface, `width` how wide the ray is there and
-// `spread` how fast it widens.
-fn pt_glow_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, width: f32, spread: f32) -> vec3<f32> {
+// A point of a glowing triangle, as a light to aim at.
+struct PtGlowSpot {
+    // Where it is, the way its outside faces, and its triangle's area.
+    at: vec3<f32>,
+    geo: vec3<f32>,
+    area: f32,
+    // The light its triangle gives off, and its glow (`pt_glow_seen`).
+    power: f32,
+    lights: vec2<u32>,
+};
+
+// The point at `b` of triangle `g` of all: `pt_hit_on` with only what
+// aiming needs, its outside told as there (by the mesh's own normals).
+fn pt_glow_spot(g: u32, b: vec2<f32>) -> PtGlowSpot {
+    var spot: PtGlowSpot;
+    let row = pt_glow[g];
+    spot.lights = row.xy;
+    spot.power = bitcast<f32>(row.z);
+    let oi = pt_glow_object(g);
+    let object = pt_objects[oi];
+    let first = object.index_base + (g - object.glow_base) * 3u;
+    let i0 = object.vertex_base + pt_corners[first];
+    let i1 = object.vertex_base + pt_corners[first + 1u];
+    let i2 = object.vertex_base + pt_corners[first + 2u];
+    let c0 = pt_position_of(i0);
+    let c1 = pt_position_of(i1);
+    let c2 = pt_position_of(i2);
+    let w0 = 1.0 - b.x - b.y;
+    let local = c0 * w0 + c1 * b.x + c2 * b.y;
+    let mx = vec3<f32>(object.row0.x, object.row1.x, object.row2.x);
+    let my = vec3<f32>(object.row0.y, object.row1.y, object.row2.y);
+    let mz = vec3<f32>(object.row0.z, object.row1.z, object.row2.z);
+    spot.at = mx * local.x + my * local.y + mz * local.z + vec3<f32>(object.row0.w, object.row1.w, object.row2.w);
+    let to_world = mat3x3<f32>(mx, my, mz);
+    let cofactors = mat3x3<f32>(cross(my, mz), cross(mz, mx), cross(mx, my));
+    let hand = select(-1.0, 1.0, dot(mx, cross(my, mz)) >= 0.0);
+    spot.area = 0.5 * length(cross(to_world * (c1 - c0), to_world * (c2 - c0)));
+    var geo = cofactors * cross(c1 - c0, c2 - c0) * hand;
+    let n_local = pt_normal_of(i0) * w0 + pt_normal_of(i1) * b.x + pt_normal_of(i2) * b.y;
+    if (dot(n_local, n_local) > 1e-12 && dot(geo, cofactors * n_local * hand) < 0.0) {
+        geo = -geo;
+    }
+    spot.geo = geo / max(length(geo), 1e-30);
+    return spot;
+}
+
+// A glowing spot as it would light a point `at`: the way to it, how far, how
+// likely one pick of the table lands on it (per unit of solid angle from
+// `at`), its glow as seen from there, and what that counts for there (by the
+// cosine at the spot, over the distance squared and over how likely the
+// table picks it by area). Not `ok` when it faces away, is dark, or is too
+// near to tell.
+struct PtGlowTry {
+    ok: bool,
+    l: vec3<f32>,
+    d: f32,
+    pdf: f32,
+    light: vec3<f32>,
+    geom: f32,
+};
+
+fn pt_glow_try(spot: PtGlowSpot, at: vec3<f32>) -> PtGlowTry {
+    var t: PtGlowTry;
+    t.ok = false;
+    let to = spot.at - at;
+    let d2 = dot(to, to);
+    if (d2 <= 1e-16 || spot.area <= 0.0 || spot.power <= 0.0) {
+        return t;
+    }
+    t.d = sqrt(d2);
+    t.l = to / t.d;
+    let cos_l = -dot(spot.geo, t.l);
+    if (cos_l <= 1e-4) {
+        return t;
+    }
+    let share = spot.power / pt_glow_total() / spot.area;
+    t.pdf = share * d2 / cos_l;
+    t.geom = cos_l / d2 / share;
+    t.light = pt_glow_seen(spot.lights, cos_l);
+    t.ok = true;
+    return t;
+}
+
+// A glowing spot taken to light a point: the way to it, how far a shadow ray
+// to it goes, and the light it brings if nothing is in the way. The ray is
+// sent with the lights' own (`pt_direct`, `pt_fog_direct`, `pt_floor_dark`),
+// which also dim it by the fog.
+struct PtGlowAim {
+    on: bool,
+    l: vec3<f32>,
+    far: f32,
+    brings: vec3<f32>,
+};
+
+// No spot.
+fn pt_glow_none() -> PtGlowAim {
+    return PtGlowAim(false, vec3<f32>(0.0, 1.0, 0.0), 0.0, vec3<f32>(0.0));
+}
+
+// The tries' own random numbers (where in each triangle), as the walk under
+// the surface has its own: which triangles are tried, and which try is
+// taken, come from the even sequence.
+var<private> pt_glow_state: u32;
+
+fn pt_glow_seed(salt: u32) {
+    pt_glow_state = pt_hash(pt_rng ^ pt_hash(pt_index * 0x9E3779B9u + salt * 0x85EBCA6Bu + 0x27D4EB2Fu));
+}
+
+fn pt_glow_random() -> f32 {
+    pt_glow_state = pt_glow_state * 747796405u + 2891336453u;
+    let word = ((pt_glow_state >> ((pt_glow_state >> 28u) + 4u)) ^ pt_glow_state) * 277803737u;
+    return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
+}
+
+// A point of triangle `g`, picked evenly over it.
+fn pt_glow_spot_in(g: u32) -> PtGlowSpot {
+    let su = sqrt(pt_glow_random());
+    let across = pt_glow_random();
+    return pt_glow_spot(g, vec2<f32>(su * (1.0 - across), su * across));
+}
+
+// The glowing spot that lights a surface point, for what it sends toward
+// `v`: `PT_GLOW_TRIES` are tried, one from each equal share of all the
+// glows' light, and of those that can light the point one is taken as often
+// as it would matter there were nothing in the way (its light by what the
+// surface makes of it, and by how much better aiming finds it than a bounce
+// does); only to that one a shadow ray is sent. `salt` tells this point's
+// tries from every other's.
+fn pt_glow_aim(b: PtBsdf, at: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, salt: u32) -> PtGlowAim {
     // Drawn whether used or not, so the numbers after them stay in step.
-    let pick = pt_random();
+    let first = pt_random();
+    var keep = pt_random();
+    if (!pt_glow_on()) {
+        return pt_glow_none();
+    }
+    pt_glow_seed(salt);
+    var sum = 0.0;
+    var best = pt_glow_none();
+    for (var k = 0u; k < PT_GLOW_TRIES; k++) {
+        let spot = pt_glow_spot_in(pt_glow_pick((f32(k) + first) / f32(PT_GLOW_TRIES)));
+        let t = pt_glow_try(spot, at);
+        if (!t.ok || dot(geo, t.l) <= 0.0) {
+            continue;
+        }
+        let f = pt_eval(b, v, t.l);
+        let sent = f.rgb * t.light;
+        let w = luminance(sent) * pt_mis(t.pdf * PT_GLOW_AIM, f.a) * t.geom;
+        if (w <= 0.0) {
+            continue;
+        }
+        sum += w;
+        let share = w / sum;
+        if (keep < share) {
+            best = PtGlowAim(true, t.l, t.d - pt_offset(spot.at) * 4.0, sent / luminance(sent));
+            keep = keep / share;
+        } else {
+            keep = (keep - share) / max(1.0 - share, 1e-6);
+        }
+    }
+    best.brings *= sum / f32(PT_GLOW_TRIES);
+    return best;
+}
+
+// The same for the fog at `at`, scattering light back along a ray that came
+// along `dir`.
+fn pt_glow_fog_aim(at: vec3<f32>, dir: vec3<f32>, salt: u32) -> PtGlowAim {
+    let first = pt_random();
+    var keep = pt_random();
+    if (!pt_glow_on()) {
+        return pt_glow_none();
+    }
+    pt_glow_seed(salt);
+    var sum = 0.0;
+    var best = pt_glow_none();
+    for (var k = 0u; k < PT_GLOW_TRIES; k++) {
+        let spot = pt_glow_spot_in(pt_glow_pick((f32(k) + first) / f32(PT_GLOW_TRIES)));
+        let t = pt_glow_try(spot, at);
+        if (!t.ok) {
+            continue;
+        }
+        let phase = pt_phase(dot(dir, t.l));
+        let seen = luminance(t.light);
+        let w = phase * seen * pt_mis(t.pdf * PT_GLOW_AIM, phase) * t.geom;
+        if (w <= 0.0) {
+            continue;
+        }
+        sum += w;
+        let share = w / sum;
+        if (keep < share) {
+            best = PtGlowAim(true, t.l, t.d - pt_offset(spot.at) * 4.0, t.light / seen);
+            keep = keep / share;
+        } else {
+            keep = (keep - share) / max(1.0 - share, 1e-6);
+        }
+    }
+    best.brings *= sum / f32(PT_GLOW_TRIES);
+    return best;
+}
+
+// The same for the floor at `at`, were it matte and white (the caller says
+// how pale it is). Aiming does badly at a glow close over the floor: a ray
+// sent up as a matte floor scatters light finds that (`pt_glow_gather`),
+// and the two are weighed as everywhere.
+fn pt_glow_floor_aim(at: vec3<f32>, salt: u32) -> PtGlowAim {
+    let first = pt_random();
+    var keep = pt_random();
+    if (!pt_glow_on()) {
+        return pt_glow_none();
+    }
+    pt_glow_seed(salt);
+    var sum = 0.0;
+    var best = pt_glow_none();
+    for (var k = 0u; k < PT_GLOW_FLOOR_TRIES; k++) {
+        let spot = pt_glow_spot_in(pt_glow_pick((f32(k) + first) / f32(PT_GLOW_FLOOR_TRIES)));
+        let t = pt_glow_try(spot, at);
+        if (!t.ok || t.l.y <= 0.0) {
+            continue;
+        }
+        let matte = t.l.y / PT_PI;
+        let seen = luminance(t.light);
+        let w = matte * seen * pt_mis(t.pdf * PT_GLOW_AIM, matte) * t.geom;
+        if (w <= 0.0) {
+            continue;
+        }
+        sum += w;
+        let share = w / sum;
+        if (keep < share) {
+            best = PtGlowAim(true, t.l, t.d - pt_offset(spot.at) * 4.0, t.light / seen);
+            keep = keep / share;
+        } else {
+            keep = (keep - share) / max(1.0 - share, 1e-6);
+        }
+    }
+    best.brings *= sum / f32(PT_GLOW_FLOOR_TRIES);
+    return best;
+}
+
+// The glow one ray sent up from the floor (from `start`, just over it) meets,
+// as a matte white floor would give it back: what it meets glows as the
+// table has its triangle.
+fn pt_glow_gather(start: vec3<f32>) -> vec3<f32> {
     let u = pt_random2();
     if (!pt_glow_on()) {
         return vec3<f32>(0.0);
     }
-    let g = pt_glow_pick(pick);
-    let power = pt_glow[g].x;
-    if (power <= 0.0) {
-        return vec3<f32>(0.0);
+    var light = vec3<f32>(0.0);
+    let dir = pt_cosine(vec3<f32>(0.0, 1.0, 0.0), u);
+    if (dir.y > 1e-4) {
+        let h = pt_closest(start, dir, pt.params.w);
+        if (h.kind == 1u && h.area > 0.0) {
+            let row = pt_glow[pt_objects[h.object].glow_base + h.prim];
+            let given = pt_glow_seen(row.xy, abs(dot(h.geo, dir)));
+            if (bitcast<f32>(row.z) > 0.0 && given.r + given.g + given.b > 0.0) {
+                var weight = 1.0;
+                if (h.front) {
+                    weight = pt_mis(dir.y / PT_PI, PT_GLOW_AIM * pt_glow_pdf(h, h.t, dir));
+                }
+                if (PT_FOG) {
+                    weight *= pt_fog_through(start, dir, h.t);
+                }
+                light += given * weight;
+            }
+        }
     }
-    let oi = pt_glow_object(g);
-    let prim = g - pt_objects[oi].glow_base;
-    let su = sqrt(u.x);
-    var h = pt_hit_on(oi, prim, vec2<f32>(su * (1.0 - u.y), su * u.y));
-    let to = h.at - at;
-    let d2 = dot(to, to);
-    if (d2 <= 1e-16) {
-        return vec3<f32>(0.0);
-    }
-    let d = sqrt(d2);
-    let l = to / d;
-    if (dot(geo, l) <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    pt_orient(&h, l);
-    let cos_l = abs(dot(h.geo, l));
-    if (cos_l <= 1e-4 || h.area <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let f = pt_eval(b, v, l);
-    if (f.r + f.g + f.b <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let s = pt_surface(h, -l, vec2<u32>(0u), width + spread * d);
-    let given = finish_glow(s, look.glow).emission;
-    if (given.r + given.g + given.b <= 0.0) {
-        return vec3<f32>(0.0);
-    }
-    let through = pt_visibility(start, l, d - pt_offset(h.at) * 4.0);
-    let pdf = power / pt_glow_total() / h.area * d2 / cos_l;
-    return f.rgb * given * through * (pt_mis(pdf, f.a) / pdf);
+    return light;
 }
 
-// How much light triangle `g` of all gives off, roughly: its glow at its
-// middle seen straight on and from low down, by its area; the pattern
-// averaged over the triangle (the surface is told that a step across it is
-// the triangle's own size, so a thin vein counts as the share it covers).
-fn pt_glow_power_of(g: u32) -> f32 {
+// Triangle `g` of all as a light, roughly: its glow (the Look's and what is
+// painted there) at its middle seen straight on and from low down (the
+// pattern smoothed to the triangle's own size, so a triangle bigger than
+// the pattern's lines does not land between them), and its area.
+struct PtGlowPower {
+    straight: vec3<f32>,
+    low: vec3<f32>,
+    area: f32,
+};
+
+fn pt_glow_power_of(g: u32) -> PtGlowPower {
+    var power = PtGlowPower(vec3<f32>(0.0), vec3<f32>(0.0), 0.0);
     if (g >= pt.glow.x) {
-        return 0.0;
+        return power;
     }
     let oi = pt_glow_object(g);
     let h = pt_hit_on(oi, g - pt_objects[oi].glow_base, vec2<f32>(1.0 / 3.0));
     if (h.area <= 0.0) {
-        return 0.0;
+        return power;
     }
     let n = h.smooth_n;
+    // `PT_GLOW_LOW` is the cosine between this and the outside.
     let low = normalize(n * 0.3 + pt_frame(n)[0] * 0.95);
-    var sum = 0.0;
     for (var k = 0; k < 2; k++) {
         let view = select(n, low, k == 1);
         var seen = h;
         pt_orient(&seen, -view);
         let s = pt_surface(seen, view, vec2<u32>(0u), sqrt(h.area));
-        sum += luminance(finish_glow(s, look.glow).emission);
+        let given = pt_glow_of(s, seen);
+        if (k == 0) {
+            power.straight = given;
+        } else {
+            power.low = given;
+        }
     }
-    return sum * 0.5 * h.area;
+    power.area = h.area;
+    return power;
 }
 
 // Running sums of `pt_scan` (one value a thread of the group), in place.
@@ -1646,8 +2044,12 @@ fn pt_scan_group(li: u32) {
     }
 }
 
-// The table's first half: each group a block, each thread four triangles,
-// their light and its running sum within the block, then the block's sum.
+// The table's first half: each group a block, each thread four triangles:
+// their glow, the light each gives off (the two views' mean, by its area)
+// and that summed within the block so far, then the block's sum; and, for
+// telling whether the glows are a small part of the scene
+// (`pt_glow_small`), the block's sums of each triangle's light squared over
+// its area, and of the areas.
 @compute @workgroup_size(256)
 fn cs_glow_power(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>,
                  @builtin(local_invocation_index) li: u32) {
@@ -1656,11 +2058,20 @@ fn cs_glow_power(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
         return;
     }
     let first = block * PT_GLOW_BLOCK + li * 4u;
+    var lights = array<vec2<u32>, 4>(vec2<u32>(0u), vec2<u32>(0u), vec2<u32>(0u), vec2<u32>(0u));
     var p = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var run = 0.0;
+    var spiky = 0.0;
+    var area = 0.0;
     for (var k = 0u; k < 4u; k++) {
-        p[k] = pt_glow_power_of(first + k);
+        let one = pt_glow_power_of(first + k);
+        lights[k] = vec2<u32>(pt_pack_light(one.straight), pt_pack_light(one.low));
+        p[k] = 0.5 * luminance(one.straight + one.low) * one.area;
         run += p[k];
+        if (one.area > 0.0) {
+            spiky += p[k] * p[k] / one.area;
+            area += one.area;
+        }
     }
     pt_scan[li] = run;
     workgroupBarrier();
@@ -1670,15 +2081,32 @@ fn cs_glow_power(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
         let g = first + k;
         if (g < pt.glow.x) {
             before += p[k];
-            pt_glow[g] = vec2<f32>(p[k], before);
+            pt_glow[g] = vec4<u32>(lights[k], bitcast<u32>(p[k]), bitcast<u32>(before));
         }
     }
+    var whole = 0.0;
     if (li == 255u) {
-        pt_glow[pt.glow.x + block] = vec2<f32>(pt_scan[255], 0.0);
+        whole = pt_scan[255];
+    }
+    workgroupBarrier();
+    pt_scan[li] = spiky;
+    workgroupBarrier();
+    pt_scan_group(li);
+    var spikes = 0.0;
+    if (li == 255u) {
+        spikes = pt_scan[255];
+    }
+    workgroupBarrier();
+    pt_scan[li] = area;
+    workgroupBarrier();
+    pt_scan_group(li);
+    if (li == 255u) {
+        pt_glow[pt.glow.x + block] = bitcast<vec4<u32>>(vec4<f32>(whole, 0.0, spikes, pt_scan[255]));
     }
 }
 
-// The table's second half: the blocks' running sums, by one group.
+// The table's second half: the blocks' running sums, by one group; and the
+// two sums of every block's that `pt_glow_small` reads, last in the table.
 @compute @workgroup_size(256)
 fn cs_glow_blocks(@builtin(local_invocation_index) li: u32) {
     let tris = pt.glow.x;
@@ -1687,17 +2115,37 @@ fn cs_glow_blocks(@builtin(local_invocation_index) li: u32) {
     let first = min(li * per, blocks);
     let end = min(first + per, blocks);
     var run = 0.0;
+    var spiky = 0.0;
+    var area = 0.0;
     for (var k = first; k < end; k++) {
-        run += pt_glow[tris + k].x;
+        let row = pt_glow_row(tris + k);
+        run += row.x;
+        spiky += row.z;
+        area += row.w;
     }
     pt_scan[li] = run;
     workgroupBarrier();
     pt_scan_group(li);
     var before = pt_scan[li] - run;
     for (var k = first; k < end; k++) {
-        let sum = pt_glow[tris + k].x;
-        before += sum;
-        pt_glow[tris + k] = vec2<f32>(sum, before);
+        let row = pt_glow_row(tris + k);
+        before += row.x;
+        pt_glow[tris + k] = bitcast<vec4<u32>>(vec4<f32>(row.x, before, row.z, row.w));
+    }
+    workgroupBarrier();
+    pt_scan[li] = spiky;
+    workgroupBarrier();
+    pt_scan_group(li);
+    var spikes = 0.0;
+    if (li == 255u) {
+        spikes = pt_scan[255];
+    }
+    workgroupBarrier();
+    pt_scan[li] = area;
+    workgroupBarrier();
+    pt_scan_group(li);
+    if (li == 255u) {
+        pt_glow[tris + blocks] = bitcast<vec4<u32>>(vec4<f32>(spikes, pt_scan[255], 0.0, 0.0));
     }
 }
 
@@ -2026,6 +2474,23 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     // a light it meets now was counted there already.
     var aimed = false;
     var counted = false;
+    // Nothing has scattered the ray since the camera (glass and the floor's
+    // mirror may have turned it): a glow it meets is as bright as it looks.
+    // Past that the glow is lighting something, as strongly as its Cast
+    // Light says.
+    var plain = true;
+    // How likely the surface or fog the ray left was to send it this way,
+    // when that also aimed at the glows (0 when it did not).
+    var aimed_glow = 0.0;
+    // The ray has gone through glass since something that aimed at the
+    // glows: that aim went straight through the glass, so a glow the ray
+    // meets now was counted there already.
+    var glow_counted = false;
+    // Surfaces aim at the glows where those are a small part of the scene.
+    var glow_near = false;
+    if (PT_GLOW_LIGHTS) {
+        glow_near = PT_GLOW_NEAR && pt_glow_on() && pt_glow_small();
+    }
     // What the camera's ray met first: nothing, unless set below.
     var guide = PtGuide(vec3<f32>(1.0), vec3<f32>(0.0), 0.0);
 
@@ -2077,13 +2542,22 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 guide = PtGuide(look.fog_color.rgb, -dir, fog_t);
             }
             carried *= look.fog_color.rgb;
-            var add = carried * pt_fog_direct(at, dir);
+            let fog_aims = glow_near;
+            var glow_aim = pt_glow_none();
+            if (fog_aims) {
+                glow_aim = pt_glow_fog_aim(at, dir, bounce * 4u + 2u);
+                glow_aim.brings *= look.glow_light.x;
+            }
+            var add = carried * pt_fog_direct(at, dir, glow_aim);
             if (clamp_indirect > 0.0 && bounce > 0u) {
                 add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
             }
             light += add;
             let next = pt_fog_turn(dir, pt_random2());
             picked_pdf = pt_phase(dot(dir, next));
+            aimed_glow = select(0.0, picked_pdf, fog_aims);
+            glow_counted = false;
+            plain = false;
             origin = at;
             dir = next;
             seen = false;
@@ -2155,7 +2629,14 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             if (bounce == 0u) {
                 guide = PtGuide(vec3<f32>(1.0), vec3<f32>(0.0, 1.0, 0.0), h.t);
             }
-            let dark = pt_floor_dark(h.at);
+            // The glows' light on the floor: a pool of it under and round
+            // the model, as a pale matte floor would give it back.
+            var glow_aim = pt_glow_none();
+            if (PT_GLOW_LIGHTS) {
+                glow_aim = pt_glow_floor_aim(h.at, bounce * 4u + 3u);
+            }
+            var glow_lit = vec3<f32>(0.0);
+            let dark = pt_floor_dark(h.at, glow_aim, &glow_lit);
             var behind = vec3<f32>(0.0);
             if (!transparent) {
                 behind = select(backdrop(dir), pt_background(dir, ndc), bounce == 0u);
@@ -2174,11 +2655,20 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 mirrored = normalize(r0 + f[0] * (blur * cos(TAU * u.y)) + f[1] * (blur * sin(TAU * u.y)));
             }
             let start = h.at + up * pt_offset(h.at);
+            var pool = 0.0;
+            if (PT_GLOW_LIGHTS) {
+                var lit = carried * (glow_lit + pt_glow_gather(start)) * (PT_FLOOR_PALE * look.glow_light.x * fade);
+                if (clamp_indirect > 0.0 && bounce > 0u) {
+                    lit *= min(1.0, clamp_indirect / max(luminance(lit), 1e-6));
+                }
+                light += lit;
+                pool = saturate(pt_max3(lit));
+            }
             if (k > 0.0 && mirrored.y > 0.0 && !pt_clear(start, mirrored, reach)) {
                 // The model shows in it: the path carries on into it.
                 light += carried * behind * (1.0 - k);
                 if (bounce == 0u) {
-                    alpha = pt_max3(dark) + k * (1.0 - pt_max3(dark));
+                    alpha = max(pt_max3(dark) + k * (1.0 - pt_max3(dark)), pool);
                 }
                 carried *= k;
                 origin = start;
@@ -2186,6 +2676,8 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 seen = false;
                 matte = false;
                 picked_pdf = 0.0;
+                aimed_glow = 0.0;
+                glow_counted = false;
                 env_mix = vec3<f32>(look.env_params.y);
                 aimed = false;
                 counted = false;
@@ -2193,7 +2685,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             }
             light += carried * behind;
             if (bounce == 0u) {
-                alpha = pt_max3(dark);
+                alpha = max(pt_max3(dark), pool);
             }
             break;
         }
@@ -2265,6 +2757,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 origin = sunk;
                 inside = h.front;
                 counted = counted || aimed;
+                glow_counted = glow_counted || aimed_glow > 0.0;
             }
             env_mix = vec3<f32>(look.env_params.y);
             carried *= pt_g1(abs(dot(n, next)), a);
@@ -2273,6 +2766,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             // Its own glint came from the lights already; a softbox it
             // meets is light no other way finds.
             picked_pdf = 0.0;
+            aimed_glow = 0.0;
             spread = max(spread, a);
             continue;
         }
@@ -2290,17 +2784,32 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         }
         var dim = m.dim;
         var given_off = select(m.emission, vec3<f32>(0.0), resin);
+        // What glows here: the Look's glow, and a glow painted here.
+        var glows = vec3<f32>(0.0);
+        if (PT_PAINT && !resin && pt_objects[h.object].painted != 0u) {
+            glows = pt_painted_glow(s, h);
+        }
         if (PT_GLOW) {
-            // The glow gives off light, which lights the rest of the model.
-            // Met by a bounce from a surface that also picked a glowing
-            // triangle to light it, weighed against that way of finding it.
             let glow = finish_glow(s, look.glow);
-            var weight = 1.0;
-            if (picked_pdf > 0.0 && pt_glow_on()) {
-                weight = pt_mis(picked_pdf, pt_glow_pdf(h, h.t, dir));
-            }
-            given_off = given_off * glow.dim + glow.emission * weight;
+            given_off = given_off * glow.dim + glow.emission;
+            glows = glows * glow.dim + glow.emission;
             dim *= glow.dim;
+        }
+        if (!plain) {
+            // A glow met by a ray something scattered is lighting that
+            // thing: as strongly as the glows' Cast Light says. Where what
+            // the ray left aimed at the glows itself, the light is weighed
+            // against that way of finding it; and counted there already
+            // where the ray has gone through glass since.
+            var weight = look.glow_light.x;
+            if (h.front && pt_glow_on()) {
+                if (glow_counted) {
+                    weight = 0.0;
+                } else if (aimed_glow > 0.0) {
+                    weight *= pt_mis(aimed_glow, PT_GLOW_AIM * pt_glow_pdf(h, h.t, dir));
+                }
+            }
+            given_off += glows * (weight - 1.0);
         }
         var add = carried * given_off;
         carried *= dim;
@@ -2314,10 +2823,13 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             // from it is as bright either way, and much sooner had plain.
             b = pt_go_under(b, look.under.x);
         }
-        add += carried * pt_direct(b, h.at, lifted, h.geo, v);
-        if (PT_GLOW_LIGHTS) {
-            add += carried * pt_glow_direct(b, h.at, lifted, h.geo, v, width, spread);
+        let aims = glow_near;
+        var glow_aim = pt_glow_none();
+        if (aims) {
+            glow_aim = pt_glow_aim(b, h.at, h.geo, v, bounce * 4u);
+            glow_aim.brings *= look.glow_light.x;
         }
+        add += carried * pt_direct(b, h.at, lifted, h.geo, v, glow_aim);
         if (clamp_indirect > 0.0 && bounce > 0u) {
             add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
         }
@@ -2343,7 +2855,12 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             toward = -walked.h.smooth_n;
             leave = walked.h.at + facing * pt_offset(walked.h.at);
             b = pt_matte(toward);
-            var lit = carried * pt_direct(b, walked.h.at, leave, facing, toward);
+            var out_aim = pt_glow_none();
+            if (aims) {
+                out_aim = pt_glow_aim(b, walked.h.at, facing, toward, bounce * 4u + 1u);
+                out_aim.brings *= look.glow_light.x;
+            }
+            var lit = carried * pt_direct(b, walked.h.at, leave, facing, toward, out_aim);
             if (clamp_indirect > 0.0 && bounce > 0u) {
                 lit *= min(1.0, clamp_indirect / max(luminance(lit), 1e-6));
             }
@@ -2367,6 +2884,9 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         seen = false;
         matte = !next.glossy;
         picked_pdf = f.a;
+        aimed_glow = select(0.0, f.a, aims);
+        glow_counted = false;
+        plain = false;
         if (matte) {
             least_a = max(least_a, PT_SOFTEN);
         }

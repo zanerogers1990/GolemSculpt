@@ -187,25 +187,30 @@ Zane said on 2026-12-09 that his renders will mostly be biomechanical designs, n
 - Not done: a separate edge colour for metals (F82 tint). Its effect at these sizes is small next to lacquer and brushing.
 - Checks: shaders validated by naga (path, ray, raster), the look uniform layout test, and the GPU path test. `--look lacquer=1,lacquergloss=0.95,brushed=1,brushedway=around` for scripted pictures. The agent's `finish` command takes `lacquer`, `lacquer_gloss`, `brushed`, `brushed_way`.
 
-### Stage 2c: glowing parts as lights (tried, switched off)
+### Stage 2c: glowing parts as lights (built 2026-12-10)
 
-The idea: the glowing parts would light the rest of the model the way softboxes do. At each surface, one glowing triangle would be picked by how much light it gives, then a point on it, and a shadow ray sent to that point. Each bounce that meets the glow would be weighed against that pick by the power heuristic, so no light is counted twice. It is built, but off (`GLOW_LIGHTS` in path.rs, `PT_GLOW_LIGHTS` in path.wgsl). With it off, the card's compiler leaves the code out.
+A glow lights what is round it: the Look's Glow layer, or a Glow material painted on part of the model. The floor is lit always (a pool of light under and round the model), surfaces and the fog while a painted glow is a small part of the scene. **Cast Light** (Look, `glow_cast`, 0 to 20, default 1) says how strongly: it multiplies what glows give to surfaces, the fog and the floor, not how the glow itself looks (seen straight, through glass, or in the floor's mirror). Its slider is under Glow in the Material card (curved: 100% a fifth of the way along); over MCP it is `finish` and `finish_adjust` `cast_light`; `--look glowcast=`. At 0 the build is the one without any of this.
 
-- **What is there**:
-  - The pool also holds the positions.
-  - Each object's entry gains its matrix, and where its triangles start among all of them (`ObjectRef`, 64 bytes).
-  - Two passes make a table once a picture, and again only when the objects or the glow settings change (`cs_glow_power`: a group per 1024 triangles; `cs_glow_blocks`). Each triangle's light is the pattern at its middle, seen straight on and from low down, times its area.
-  - Sampling searches blocks, then the triangle, then the object (`pt_glow_pick`, `pt_glow_object`).
-  - `pt_hit_on` makes a hit from a triangle and barycentrics.
-  - `pt_glow_pdf` gives the pick's pdf for a bounce's hit.
-- **Why it is off**: on oni (Inner Light) and spikecraw (Energy Veins, Lava Cracks, Bioluminescent), it cost about a fifth more time for 2-3% less noise, so it loses at equal time. A diagnostic pass counted where the picks went:
-  - About 1% fell on a dark part of a pattern, so the table is right.
-  - 53-74% lay behind the surface being lit.
-  - Most of the rest were hidden by the model.
-  - About 1% reached the surface.
-  
-  A glow that covers the model lights each point from everywhere at once, and bounces already find the glow next to a surface well.
-- **What would make it pay**: picking by where the surface is and which way it faces, as Cycles' light tree does. A tree over the glowing triangles, with bounds and normal cones, would drop the facing-away picks and favour near ones. Hidden picks would stay. The table, `pt_hit_on` and the MIS plumbing are its starting point.
+- **How it works**:
+  - A table of the glowing triangles (`pt_glow`), made once a picture by two passes (`cs_glow_power`: a group per 1024 triangles; `cs_glow_blocks`), and again only when the objects, the paint or the glow settings change. A row of 16 bytes a triangle: its glow seen straight on and from low down (two colours packed as rgb9e5), the light it gives off, and that summed within its block. Then a row a block, and one for all.
+  - At a point a few triangles are picked as often as each gives off light, one from each equal share of the whole: 2 for a surface or the fog, 4 for the floor. Those behind the point or facing away drop out before any ray. Of the rest one is taken as often as it would matter there (a reservoir, one random number), and one shadow ray sent to it, inside the lights' own loops (`pt_direct`, `pt_fog_direct`, `pt_floor_dark`).
+  - A bounce that meets a glow is weighed against that by the power heuristic (`pt_glow_pdf`), so nothing is counted twice. Through glass the aim has counted it already (`glow_counted`).
+  - The floor adds one ray sent up as a matte floor scatters light (`pt_glow_gather`), which finds a glow close over the floor, where aiming does badly. Half of the light comes back (`PT_FLOOR_PALE`). The pool raises the floor's alpha in a transparent picture.
+  - Small or not (`pt_glow_small`): the glows count as the area they would cover were they all as bright as the brightest (all their light squared, over the sum of each triangle's light squared over its area), and are small under 5% of all the area. Every pixel reads that from the table's last row.
+  - Builds: `Variant::lights` (the table and the floor's pool: the Look's glow with the floor on, or a painted glow) and `Variant::near` (surfaces and the fog aim too: only with a painted glow).
+- **What was measured** (oni, 1280 x 720, no denoiser; grain is rmse against a picture of 16384 or 65536 samples; times are seconds for 4096 samples, off and on back to back):
+  - A glow all over the model gains nothing from surfaces aiming: Lava Cracks had the same grain (0.32 at 256 samples) for much more time. Lava Cracks, Energy Veins, Bioluminescent and Inner Light all count as not small. So the bounces keep those, and only the floor aims.
+  - The floor's pool is light that was not there before. Grain at 256 samples with 1 / 2 / 4 tries: 1.15 / 0.92 / 0.80, for 5.4 / 5.7 / 6.0 s; without the ray sent up 1.63. Lava Cracks on a floor: 3.6 s off, 5.7 s on.
+  - Glowing eyes (Glow - Neon painted on both), grain where their light falls, bounces against aiming at equal time (394 samples against 256): Cast Light 4, 4.16 against 3.86; Cast Light 20, 9.45 against 4.39. The same picture in the mean. 2.0 s off, 2.9 s on.
+  - The eyes in fog: grain 3.27 off, 2.13 on at 256 samples; 6.1 s off, 9.3 s on. The eyes on a floor: 3.3 s off, 5.7 s on.
+  - Working the glow's pattern out at each spot aimed at (`pt_hit_on`, `pt_surface`, the pattern) cost more than everything else: the eyes took 2.0 s by bounces, 6.8 s with the pattern worked out at the spot, 2.9 s from the table.
+  - One colour a triangle (the two views' mean) made Neon's cast light 9% too green and 5% too blue, since its colour changes with the view. The two views blended by the cosine at the spot (`pt_glow_seen`) are right to 0.3%.
+  - Every place a ray is sent from slows the whole pass, sent or not. With nothing aiming, the build cost 47% more while aiming had its own shadow ray and the floor its own call; 19% with the shadow ray inside the lights' loops.
+  - A glow that looks right on screen gives off little light: the eyes light the face faintly at Cast Light 4 and plainly from 10. Hence the range to 20.
+- **Known costs**:
+  - A painted glow that is not small, with no floor: the build is 20-35% slower than the plain one and aims at nothing. Telling this beforehand needs the paint's coverage on the processor, or the table's verdict read back from the card.
+  - A glow of the Look's that happens to be small (Inner Light in two eye sockets) is left to the bounces, but for the floor.
+  - 16 bytes a triangle on the card. A table too big for one buffer is not made, and nothing aims.
 - **Fixed along the way**: a still render with a moving glow (every preset moves) restarted its samples every frame, so a Path Traced render stopped at about 33 samples whatever was asked. The app's clock is now held at the moment Render was pressed while the samples are drawn (`Running::held_time`).
 - `--look glow=<preset>,glowspeed=0` (after the glow, which sets its own speed) holds a glow still, for comparing scripted pictures.
 

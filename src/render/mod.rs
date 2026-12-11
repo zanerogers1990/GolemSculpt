@@ -1399,6 +1399,17 @@ impl Renderer {
             burst: self.burst > 1,
             ..path::Variant::of(look)
         };
+        // A glow painted on something in the picture is aimed at as a light
+        // too: by the floor as the Look's is, and by surfaces and the fog
+        // while it is a small part of the scene.
+        if look.glow_light[0] > 0.0
+            && painted.contains(&true)
+            && shown.show_materials
+            && upload.kinds.contains(&crate::materials::Kind::Glow)
+        {
+            variant.lights = true;
+            variant.near = true;
+        }
         // Several samples to a pass need the pass's own build for it
         // (`PT_BURST`); should the card refuse that one, the picture goes
         // on a sample to a pass.
@@ -1422,6 +1433,7 @@ impl Renderer {
                 &painted,
                 self.uploads.count(),
                 &look.glow,
+                self.painted.stamp.count(),
             );
         self.path_drew = path;
         // Summed for the denoiser while samples come, when there will be
