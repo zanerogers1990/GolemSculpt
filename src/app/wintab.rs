@@ -217,6 +217,13 @@ mod platform {
         /// Opens a context on `window`, if `Wintab32.dll` is there and
         /// reports a tablet. Says in the log either way.
         pub(crate) fn open(window: &Window) -> Option<Self> {
+            // A test copy run beside the app someone is sculpting in must
+            // leave the pen alone: a context opened now goes on top of
+            // theirs, and the driver would serve this window instead.
+            if std::env::var_os("SCULPT_NO_TABLET").is_some() {
+                log::info!("WinTab: left alone (SCULPT_NO_TABLET is set)");
+                return None;
+            }
             let Ok(handle) = window.window_handle() else { return None };
             let RawWindowHandle::Win32(handle) = handle.as_raw() else { return None };
             let hwnd = handle.hwnd.get();
