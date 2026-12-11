@@ -19,6 +19,7 @@ mod mirror;
 mod objects;
 mod output;
 mod shots;
+mod sky;
 mod view;
 
 /// Every command, in the order the files above are listed (the first is this file's own).
@@ -32,6 +33,7 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         view::COMMANDS,
         look::COMMANDS,
         lights::COMMANDS,
+        sky::COMMANDS,
         shots::COMMANDS,
         materials::COMMANDS,
         output::COMMANDS,

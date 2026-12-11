@@ -465,6 +465,13 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         }
 
         theme::heading(ui, "HDRI Environment");
+        // Sun & Sky's sky stands in for the HDRI while it is on (sky.rs):
+        // its settings are kept, greyed out. (Not indented, as they were.)
+        let sky = look.sky.on;
+        if sky {
+            theme::hint(ui, "Sun & Sky is on: its sky stands in for the HDRI. Your HDRI and these settings come back when you pick Presets or My Lights.");
+        }
+        ui.add_enabled_ui(!sky, |ui| {
         let hdri = &mut look.hdri;
         let color = if hdri.failed { theme::ERROR } else { theme::HINT() };
         ui.add(egui::Label::new(egui::RichText::new(&hdri.status).font(theme::font(11.0)).color(color)).wrap());
@@ -512,6 +519,7 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
             theme::slider(ui, "Ambient", &mut hdri.ambient, 0.0..=3.0, two);
             theme::slider(ui, "Reflection", &mut hdri.reflection, 0.0..=1.0, two);
         }
+        });
         // The reflection cube's size: a setting of this computer, not of the scene.
         let sizes = crate::render::quality::REFLECTION_SIZES;
         let at = sizes.iter().position(|&s| s == o.quality.reflection_size()).unwrap_or(0);
@@ -543,6 +551,9 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         }
         if o.look.hdri_background && !hdri {
             theme::hint(ui, "Load an HDRI under Lighting to show it here.");
+        }
+        if o.look.sky.on && o.look.sky.behind {
+            theme::hint(ui, "Sun & Sky's sky shows behind the model now: Show the Sky Behind, under Lighting, puts this background back.");
         }
         if selected < 2 {
             color_row(ui, if selected == 1 { "Bottom" } else { "Colour" }, &mut o.background);

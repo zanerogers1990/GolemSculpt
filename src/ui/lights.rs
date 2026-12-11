@@ -30,7 +30,13 @@ fn to_color(c: Rgb) -> Color32 {
 
 /// What the Lighting card's header says beside its name.
 pub(super) fn summary(look: &Look) -> &'static str {
-    if look.own.on { "My Lights" } else { look.preset().name }
+    if look.sky.on {
+        "Sun & Sky"
+    } else if look.own.on {
+        "My Lights"
+    } else {
+        look.preset().name
+    }
 }
 
 fn degrees(v: f32) -> String {
@@ -45,22 +51,36 @@ pub(super) fn card(ui: &mut egui::Ui, o: &mut Options) -> bool {
     let look = &mut o.look;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let w = theme::row_width(ui, 2, 6.0);
-        let own = look.own.on;
+        let w = theme::row_width(ui, 3, 6.0);
+        // Sun & Sky stands in for either while it is on (sky.rs).
+        let (sun, own) = (look.sky.on, look.own.on && !look.sky.on);
         let style = |on: bool| ButtonStyle { active: on.then_some(ACCENT()), ..Default::default() };
-        let presets = theme::button(ui, w, "Presets", style(!own));
+        let presets = theme::button(ui, w, "Presets", style(!own && !sun));
         let help = "Light the model with a ready-made set of lights. Your own lights are kept for when you come back to them.";
         if tip(presets, tips, help).clicked() {
+            look.sky.on = false;
             look.use_own_lights(false);
         }
         let mine = theme::button(ui, w, "My Lights", style(own));
         let help = "Place your own lights, up to eight. The first time, they start as the preset's lights exactly as they \
                     are now, so nothing changes until you move one.";
         if tip(mine, tips, help).clicked() {
+            look.sky.on = false;
             look.use_own_lights(true);
+        }
+        let day = theme::button(ui, w, "Sun & Sky", style(sun));
+        let help = "Daylight: the sun and a blue sky, with no picture to load. Pick the time of day and which way the \
+                    sun comes from. Your preset, your own lights and any HDRI are kept for when you come back to them.";
+        if tip(day, tips, help).clicked() {
+            look.sky.on = true;
+            look.own.aiming = None;
         }
     });
     ui.add_space(4.0);
+    if look.sky.on {
+        super::sky::rows(ui, o);
+        return true;
+    }
     if !look.own.on {
         return false;
     }

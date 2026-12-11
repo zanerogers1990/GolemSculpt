@@ -17,6 +17,8 @@ pub type Rgb = [f32; 3];
 
 /// Lights the user places, in place of a preset's.
 pub mod lights;
+/// Sun & Sky: daylight, with no picture to load.
+pub mod sky;
 
 fn lin1(c: f32) -> f32 {
     if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
@@ -1817,6 +1819,10 @@ pub struct Look {
     /// (look/lights.rs).
     #[serde(default)]
     pub own: lights::OwnLights,
+    /// Sun & Sky: daylight in place of the lights, the sky in place of an
+    /// HDRI (look/sky.rs).
+    #[serde(default)]
+    pub sky: sky::SkySettings,
 }
 
 /// A translucent material ready made: the plain finish in its colour and
@@ -2173,6 +2179,7 @@ impl Default for Look {
             translucency_colour: translucency_colour(),
             glow_cast: 1.0,
             own: lights::OwnLights::default(),
+            sky: sky::SkySettings::default(),
         }
     }
 }
@@ -2787,6 +2794,10 @@ impl Look {
         if self.own.on {
             self.own_uniform(&mut u, f);
         }
+        // Sun & Sky in place of both, and of an HDRI (look/sky.rs).
+        if self.sky.on {
+            self.sky_uniform(&mut u, f);
+        }
         u
     }
 
@@ -3076,6 +3087,9 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// jade or marble: the whole ready-made material);
 /// `mylights` (how many lights of the user's own, up to 8, in place of the
 /// preset's: the preset's as they stand, more added or the last left out);
+/// `sky` (on / off: Sun & Sky) with `skytime` (hours, 6 sunrise to 18
+/// sunset), `skydir` (degrees round, 0 front, -90 left), `skyhaze` (0 to 1),
+/// `skybehind` and `skymylights` (on / off);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -3163,6 +3177,12 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                 }
             }
             "mylights" => look.own_lights_of(number.map_or(3, |n| n.max(0.0) as usize)),
+            "sky" => look.sky.on = on,
+            "skytime" => look.sky.time = number.unwrap_or(9.0).clamp(sky::SUNRISE, sky::SUNSET),
+            "skydir" => look.sky.direction = lights::wrap_degrees(number.unwrap_or(-40.0)),
+            "skyhaze" => look.sky.haze = number.unwrap_or(0.15).clamp(0.0, 1.0),
+            "skybehind" => look.sky.behind = on,
+            "skymylights" => look.sky.with_my_lights = on,
             "glowspeed" => look.glow.speed = number.unwrap_or(1.0),
             "glowcast" => look.glow_cast = number.unwrap_or(1.0).clamp(0.0, GLOW_CAST_MOST),
             "glow" => match GLOWS.iter().position(|p| p.id == value) {

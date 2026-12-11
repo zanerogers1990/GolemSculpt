@@ -44,6 +44,8 @@ pub mod quality;
 mod ray;
 pub mod references;
 mod refine;
+// Sun & Sky's sky in place of the HDRI (look/sky.rs).
+mod sky;
 pub mod spheres;
 pub mod wire;
 
@@ -1349,13 +1351,14 @@ impl Renderer {
     ) {
         self.ensure_targets(gpu, size);
         self.ensure_shadow(gpu, &opts.quality);
+        self.sync_sky(gpu, &opts.look);
 
         // What this frame needs. A matcap carries its own lighting, so none
         // of the lighting's helper passes run under one.
         let settings = &opts.look;
         let lit = globals.shading[0] < 0.5 && !items.is_empty();
         let cavity = (globals.shading[2] > 0.0 || globals.shading[3] > 0.0) && !items.is_empty();
-        let hdri = settings.hdri.active();
+        let hdri = settings.environment_on();
         // A render with Ray Traced on (ray.rs): the rays' shadows and light
         // in place of the shadow map's, the occlusion's and the contact
         // shadows'. What they meet is built here, ahead of the frame.
@@ -1562,7 +1565,7 @@ impl Renderer {
 
         let mut look = *look;
         if hdri {
-            let strength = look.bg_params[2] * settings.hdri.ambient.clamp(0.0, 3.0);
+            let strength = look.bg_params[2] * settings.environment_ambient().clamp(0.0, 3.0);
             look.sh = self.env.ambient(look.bg_params[1], strength);
         }
         look.light_params[1] = if shadows { 1.0 } else { 0.0 };
@@ -1820,7 +1823,7 @@ impl Renderer {
             // The HDRI's own lights picked (HDRI Casts Shadows), while it
             // lights the scene and its table could be made.
             let env_lights = match self.env.hdri_pick_level {
-                Some(level) if hdri && settings.hdri.shadows => [settings.hdri.ambient.clamp(0.0, 3.0), level as f32],
+                Some(level) if hdri && settings.environment_shadows() => [settings.environment_ambient().clamp(0.0, 3.0), level as f32],
                 _ => [0.0; 2],
             };
             let mut lens = [0.0; 4];
@@ -2047,9 +2050,9 @@ impl Renderer {
         let flag = |on: bool| if on { 1.0f32 } else { 0.0 };
         key.push(&[opts.quality.shadow_size(), opts.quality.reflection_size()]);
         key.push(&[
-            flag(settings.hdri.active()),
-            flag(settings.hdri.shadows),
-            settings.hdri.ambient,
+            flag(settings.environment_on()),
+            flag(settings.environment_shadows()),
+            settings.environment_ambient(),
             flag(settings.ambient_occlusion),
             flag(settings.depth_of_field),
             settings.focus_distance,
@@ -2197,7 +2200,7 @@ fn env_source(globals: &Globals, look: &LookUniform, opts: &Options) -> env::Env
         sun_dir: [0.0; 4],
         sun_color: [0.0; 4],
     };
-    if opts.look.hdri.active() {
+    if opts.look.environment_on() {
         source.params = [2.0, look.bg_params[1], look.bg_params[2], 0.0];
     } else if opts.gradient_background {
         let rgb = |c: [f32; 4]| [c[0], c[1], c[2], 0.0];

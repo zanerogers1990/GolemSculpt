@@ -178,6 +178,8 @@ impl Running {
             "lighting" => self.lighting_call(args),
             // My Lights: the user's own lights (app/bridge/lights.rs).
             "lights" | "addlight" | "changelight" | "removelight" => return self.lights_command(name, args),
+            // Sun & Sky: daylight (app/bridge/sky.rs).
+            "sunsky" => self.sun_sky_call(args),
             "environment" => self.environment_call(args),
             "effects" => self.effects_call(args),
             // Answered when the picture is written, from the request loop (`render_request`).
@@ -234,6 +236,8 @@ impl Running {
             "matcap_on": self.doc.opts.matcap_on,
             // The user's own lights, and whether they are the ones in use (app/bridge/lights.rs).
             "my_lights": self.lights_state(),
+            // Daylight, in place of both while it is on (app/bridge/sky.rs).
+            "sun_sky": self.sky_state(),
         })
     }
 
@@ -244,7 +248,9 @@ impl Running {
         json!({
             "hdri": { "loaded": hdri.loaded, "on": hdri.enabled, "status": hdri.status, "path": hdri.path,
                       "background": look.hdri_background, "rotation": hdri.rotation, "exposure": hdri.exposure,
-                      "ambient": hdri.ambient, "reflection": hdri.reflection, "shadows": hdri.shadows },
+                      "ambient": hdri.ambient, "reflection": hdri.reflection, "shadows": hdri.shadows,
+                      // Sun & Sky's sky in its place while that is on (app/bridge/sky.rs).
+                      "sky_stands_in": look.sky.on },
             "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
             "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
             "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color),
@@ -689,6 +695,10 @@ impl Running {
         if let Some((v, note)) = mist_height {
             o.look.fog_height = v;
             said.extend(note);
+        }
+        // Sun & Sky's sky stands in for the HDRI meanwhile (app/bridge/sky.rs).
+        if self.doc.opts.look.sky.on && args.as_object().is_some_and(|a| a.keys().any(|k| k.starts_with("hdri"))) {
+            said.push("Sun & Sky is on: its sky stands in for the HDRI. These HDRI settings are kept and show once sun_sky has on false.".into());
         }
         self.redraw = true;
         Ok(json!({ "notes": said, "environment": self.environment_state() }).to_string())

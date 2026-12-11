@@ -35,6 +35,7 @@ pub mod question;
 mod references;
 mod scene_graph;
 mod settings;
+mod sky;
 mod shortcuts;
 mod pair;
 mod snap;

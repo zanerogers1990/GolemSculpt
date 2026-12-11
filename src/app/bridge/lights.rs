@@ -87,7 +87,11 @@ impl Running {
         if self.doc.opts.matcap_on {
             notes.push("A matcap carries its own lighting: matcap with on false shows these lights.".into());
         }
-        if !self.doc.opts.look.own.on {
+        let sky = &self.doc.opts.look.sky;
+        if sky.on {
+            let beside = if sky.with_my_lights { " (these shine beside the sun: with_my_lights)" } else { "" };
+            notes.push(format!("Sun & Sky is lighting the model{beside}: lights with use \"own\" or sun_sky with on false goes back to these."));
+        } else if !self.doc.opts.look.own.on {
             notes.push("The preset's lights are lighting the model: lights with use \"own\" switches to these.".into());
         }
         Ok(json!({ "notes": notes, "my_lights": self.lights_state() }).to_string())
@@ -108,6 +112,10 @@ impl Running {
             };
             let fresh = own && look.own.lights.is_empty();
             look.use_own_lights(own);
+            // As the card's buttons do: Sun & Sky gives way (app/bridge/sky.rs).
+            if std::mem::take(&mut look.sky.on) {
+                said.push("Sun & Sky is off now.".into());
+            }
             if fresh {
                 said.push(format!("They start as a copy of the {} preset's lights.", look.preset().name));
             }

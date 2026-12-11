@@ -55,6 +55,7 @@ mod building;
 mod cut;
 mod lights;
 mod look;
+mod sky;
 mod materials;
 mod mesh_jobs;
 mod mirror;

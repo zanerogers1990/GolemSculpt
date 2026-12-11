@@ -57,6 +57,22 @@ pub struct Env {
     baked: Option<EnvParams>,
     /// Counts HDRI and cube changes, so the renderer knows to rebind.
     pub generation: u32,
+    /// While Sun & Sky's sky stands in for the HDRI (sky.rs): the user's
+    /// HDRI, put aside as it was, and what the sky shown was made from.
+    aside: Option<Picture>,
+    pub(super) sky_shown: Option<[u32; 2]>,
+    /// The sky last shown, kept while it is not (a thumbnail drawn without
+    /// it), so showing it again does not make it again.
+    sky_kept: Option<([u32; 2], Picture)>,
+}
+
+/// An HDRI as the renderer holds it: the picture, its small level for the
+/// light from round about, and its table of lights for the path tracer.
+struct Picture {
+    view: wgpu::TextureView,
+    small: Option<(usize, usize, Vec<f32>)>,
+    pick: wgpu::TextureView,
+    pick_level: Option<u32>,
 }
 
 /// How many levels a cube of `size` has down to one texel.
@@ -295,6 +311,9 @@ impl Env {
             hdri_pick_level: None,
             baked: None,
             generation: 0,
+            aside: None,
+            sky_shown: None,
+            sky_kept: None,
         }
     }
 
@@ -310,15 +329,70 @@ impl Env {
         self.generation += 1;
     }
 
-    /// Takes a new HDRI picture, or drops the current one.
+    /// Takes a new HDRI picture, or drops the current one. While the sky
+    /// stands in for the HDRI it goes aside, to be shown when the sky goes.
     pub fn set_hdri(&mut self, gpu: &Gpu, image: Option<HdriImage>) {
+        let picture = self.picture(gpu, image);
+        if self.sky_shown.is_some() {
+            self.aside = Some(picture);
+            return;
+        }
+        self.show(picture);
+    }
+
+    /// Shows `picture` in place of the one shown, and gives that one back.
+    fn show(&mut self, picture: Picture) -> Picture {
         self.baked = None;
         self.generation += 1;
-        let Some(image) = image else {
-            self.hdri_view = hdri_texture(gpu, &[(1, 1, vec![0.0, 0.0, 0.0, 1.0])]);
-            self.hdri_small = None;
-            self.hdri_pick_level = None;
+        let Picture { view, small, pick, pick_level } = picture;
+        Picture {
+            view: std::mem::replace(&mut self.hdri_view, view),
+            small: std::mem::replace(&mut self.hdri_small, small),
+            pick: std::mem::replace(&mut self.hdri_pick, pick),
+            pick_level: std::mem::replace(&mut self.hdri_pick_level, pick_level),
+        }
+    }
+
+    /// Shows Sun & Sky's sky in place of the HDRI, made by `make` unless
+    /// the one shown or kept was made from `key` already. The HDRI is put
+    /// aside as it is.
+    pub(super) fn show_sky(&mut self, gpu: &Gpu, key: [u32; 2], make: impl FnOnce() -> HdriImage) {
+        if self.sky_shown == Some(key) {
             return;
+        }
+        let picture = match self.sky_kept.take() {
+            Some((kept, picture)) if kept == key => picture,
+            _ => self.picture(gpu, Some(make())),
+        };
+        let was = self.show(picture);
+        // The HDRI the first time; after that only an older sky, dropped.
+        if self.sky_shown.is_none() {
+            self.aside = Some(was);
+        }
+        self.sky_shown = Some(key);
+    }
+
+    /// Puts the HDRI back where the sky was, as it was put aside (or none).
+    pub(super) fn hide_sky(&mut self, gpu: &Gpu) {
+        let Some(key) = self.sky_shown.take() else { return };
+        let hdri = match self.aside.take() {
+            Some(picture) => picture,
+            None => self.picture(gpu, None),
+        };
+        let sky = self.show(hdri);
+        self.sky_kept = Some((key, sky));
+    }
+
+    /// An HDRI as the renderer holds it, or one black texel for none.
+    fn picture(&self, gpu: &Gpu, image: Option<HdriImage>) -> Picture {
+        let Some(image) = image else {
+            return Picture {
+                view: hdri_texture(gpu, &[(1, 1, vec![0.0, 0.0, 0.0, 1.0])]),
+                small: None,
+                // As it was: the table goes unread with no level to read it at.
+                pick: pick_texture(gpu, 1, 1, &[0.0, 0.0, 0.0, 1.0]),
+                pick_level: None,
+            };
         };
         let mut level = (image.width as usize, image.height as usize, image.pixels);
         let max = MAX_HDRI_WIDTH.min(gpu.device.limits().max_texture_dimension_2d) as usize;
@@ -330,16 +404,19 @@ impl Env {
             let l = levels.last().unwrap();
             levels.push(halve(l.0, l.1, &l.2));
         }
-        self.hdri_view = hdri_texture(gpu, &levels);
+        let view = hdri_texture(gpu, &levels);
         // Its lights, for the path tracer to aim at.
-        self.hdri_pick_level = levels.iter().position(|l| l.0 <= super::envpick::WIDEST && l.1 <= l.0).map(|at| at as u32);
-        if let Some(at) = self.hdri_pick_level {
-            let (w, h, pixels) = &levels[at as usize];
-            self.hdri_pick = pick_texture(gpu, *w, *h, pixels);
-        }
+        let pick_level = levels.iter().position(|l| l.0 <= super::envpick::WIDEST && l.1 <= l.0).map(|at| at as u32);
+        let pick = match pick_level {
+            Some(at) => {
+                let (w, h, pixels) = &levels[at as usize];
+                pick_texture(gpu, *w, *h, pixels)
+            }
+            None => pick_texture(gpu, 1, 1, &[0.0, 0.0, 0.0, 1.0]),
+        };
         // Ambient light is so smooth that a small level holds all of it.
         let small = levels.iter().position(|l| l.0 <= 128).unwrap_or(levels.len() - 1);
-        self.hdri_small = Some(levels.swap_remove(small));
+        Picture { view, small: Some(levels.swap_remove(small)), pick, pick_level }
     }
 
     /// The HDRI's ambient light: nine terms for the shader's `ambient`,
