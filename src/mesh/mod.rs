@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use glam::{DVec3, Vec3};
 use rayon::prelude::*;
 
-use crate::util::{BitSet, SharedMut};
+use crate::util::{BitSet, SharedMut, prof};
 use bvh::{Aabb, Bvh, Hit, Leaf};
 use lists::Lists;
 
@@ -86,6 +86,11 @@ pub struct Mesh {
     stroke_leaves: BitSet,
 
     pending_normals: BitSet,
+    /// The leaves whose neighbours are in `pending_normals` on their
+    /// account, since it was last emptied: a leaf that moves again before
+    /// then (the dabs of one frame mostly lie on each other) has nothing
+    /// more to tell them.
+    spread: BitSet,
     /// Where each leaf starts in the order `edit_leaves` counts vertices.
     edit_starts: Vec<usize>,
     dirty_pos: BitSet,
@@ -385,6 +390,7 @@ impl Mesh {
             touched: Vec::new(),
             stroke_leaves: BitSet::with_len(leaf_count),
             pending_normals: BitSet::with_len(leaf_count),
+            spread: BitSet::with_len(leaf_count),
             edit_starts: Vec::new(),
             dirty_pos: BitSet::with_len(leaf_count),
             dirty_nrm: BitSet::with_len(leaf_count),
@@ -547,6 +553,7 @@ impl Mesh {
             *n = Self::vertex_normal(positions, indices, vt.row(v), *n);
         });
         self.pending_normals.clear();
+        self.spread.clear();
         let leaves = self.bvh.leaves.len();
         self.dirty_pos.set_all(leaves);
         self.dirty_nrm.set_all(leaves);
@@ -1075,6 +1082,7 @@ impl Mesh {
     /// cover every triangle that references a moved vertex (the leaves a brush
     /// sphere intersects always do).
     pub fn positions_changed(&mut self, leaves: &[u32]) {
+        let _timed = prof::scope(prof::Stage::Refit);
         self.bvh.refit_leaves(leaves, &self.positions, &self.indices, self.in_stroke);
         for &l in leaves {
             let l = l as usize;
@@ -1087,6 +1095,10 @@ impl Mesh {
         // A moved vertex also changes the normals of neighbours owned by
         // adjacent leaves.
         for &l in leaves {
+            if self.spread.get(l as usize) {
+                continue;
+            }
+            self.spread.set(l as usize);
             for &o in self.bvh.leaf_neighbours(l) {
                 self.pending_normals.set(o as usize);
             }
@@ -1126,9 +1138,11 @@ impl Mesh {
         if !self.pending_normals.any() {
             return;
         }
+        let _timed = prof::scope(prof::Stage::Normals);
         let mut leaves = Vec::new();
         self.pending_normals.for_each(|l| leaves.push(l as u32));
         self.pending_normals.clear();
+        self.spread.clear();
         {
             let positions = &self.positions;
             let indices = &self.indices;
@@ -1163,15 +1177,26 @@ impl Mesh {
     /// wait for the frame's [`Self::flush_normals`]. They are left for that
     /// to do again, with what hangs on them (the renderer's copy, curvature).
     ///
-    /// Every vertex there, whether or not its leaf has moved since that flush:
-    /// a vertex that has not moved beside a leaf that has still turns, and
-    /// which vertices share a leaf has nothing to do with the mirror, so
-    /// going by the leaves let mirror twins read different normals. Summed in
-    /// double as every normal is, so a vertex and its mirror twin agree.
+    /// Every vertex there whose normal can have turned since that flush,
+    /// which is every vertex of the leaves the flush has still to do
+    /// (`pending_normals`: the leaves a dab reached and their neighbours, so a
+    /// vertex that has not moved beside one that has is among them). The
+    /// leaves come from the ring, not from a dab's own list of leaves, which
+    /// has nothing to do with the mirror: going by that let mirror twins read
+    /// different normals. A leaf nothing has moved in or beside since the
+    /// flush has the normals the flush gave it, and working them out again
+    /// would give the same ones: the first dab of a frame, which is most
+    /// dabs of a slow stroke, has nothing to bring up to date at all. Summed
+    /// in double as every normal is, so a vertex and its mirror twin agree.
     pub fn refresh_normals_within(&mut self, center: Vec3, radius: f32) {
+        if !self.pending_normals.any() {
+            return;
+        }
+        let _timed = prof::scope(prof::Stage::Refresh);
         let r2 = radius * radius;
         let mut stale = Vec::new();
         self.bvh.leaves_in_sphere(center, radius, &mut stale);
+        stale.retain(|&l| self.pending_normals.get(l as usize));
         stale.sort_unstable();
         stale.dedup();
         let (positions, indices, vt, bvh) = (&self.positions, &self.indices, &self.vt, &self.bvh);

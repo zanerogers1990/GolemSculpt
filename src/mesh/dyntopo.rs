@@ -1757,7 +1757,6 @@ impl Mesh {
             }
         }
 
-        self.bvh.loosen();
         let housed = self.house_appended(region.radius);
 
         // Triangles from before the refine that it rewrote stay in their
@@ -1802,6 +1801,7 @@ impl Mesh {
         for set in [
             &mut self.stroke_leaves,
             &mut self.pending_normals,
+            &mut self.spread,
             &mut self.dirty_pos,
             &mut self.dirty_nrm,
             &mut self.dirty_mask,
@@ -1809,6 +1809,9 @@ impl Mesh {
         ] {
             set.grow(leaves);
         }
+        // Which leaves neighbour which has changed: a leaf that moves again
+        // tells its neighbours again.
+        self.spread.clear();
         // The new vertices have never been sent to the renderer.
         for leaf in housed.start as usize..housed.end as usize {
             self.dirty_pos.set(leaf);
@@ -2106,12 +2109,12 @@ impl Mesh {
 
         let (tail, more) =
             if undo { (delta.tail_before, &[][..]) } else { (delta.leaves_after[0], &delta.leaves_after[1..]) };
-        self.bvh.loosen();
         self.bvh.restore_leaves(delta.leaves as usize, tail, more, &self.positions, &self.indices);
         let leaves = self.bvh.leaves.len();
         for set in [
             &mut self.stroke_leaves,
             &mut self.pending_normals,
+            &mut self.spread,
             &mut self.dirty_pos,
             &mut self.dirty_nrm,
             &mut self.dirty_mask,

@@ -146,14 +146,9 @@ pub struct Bvh {
     nbr: Lists,
     /// Owning leaf of each vertex.
     pub vert_leaf: Vec<u32>,
-    /// Set once dynamic topology has changed the mesh: a leaf may then own a
-    /// vertex that none of its own triangles uses, so its bounds have to take
-    /// in its vertices as well as its triangles (see bvh/grow.rs).
-    loose: bool,
-    /// Scratch for refits: last refit generation that touched each node.
-    stamp: Vec<u32>,
-    generation: u32,
-    scratch: Vec<u32>,
+    /// Scratch for refits: a flag per node, set for the nodes above the
+    /// leaves a refit is working on, and all clear between refits.
+    marked: Vec<u64>,
     /// During a stroke, what each leaf's box has to go on holding besides
     /// the live surface: its box as the stroke found it, and whatever
     /// dynamic topology has had it take in since (see [`Self::refit_leaves`]).
@@ -359,16 +354,12 @@ impl Bvh {
         }
         let nbr = Lists::from_offsets(&nbr_off, pairs.iter().map(|&(_, o)| o).collect());
 
-        let stamp = vec![0u32; nodes.len()];
         let mut bvh = Bvh {
             nodes,
             leaves,
             nbr,
             vert_leaf,
-            loose: false,
-            stamp,
-            generation: 0,
-            scratch: Vec::new(),
+            marked: Vec::new(),
             kept: Vec::new(),
             kept_in: Vec::new(),
             stroke: 0,
@@ -393,7 +384,8 @@ impl Bvh {
         std::mem::size_of_val(self.nodes.as_slice())
             + std::mem::size_of_val(self.leaves.as_slice())
             + self.nbr.bytes()
-            + (self.vert_leaf.len() + self.stamp.len() + self.scratch.len() + self.kept_in.len()) * 4
+            + (self.vert_leaf.len() + self.kept_in.len()) * 4
+            + self.marked.len() * 8
             + std::mem::size_of_val(self.kept.as_slice())
             + std::mem::size_of_val(self.live.as_slice())
     }
@@ -408,14 +400,28 @@ impl Bvh {
         }
     }
 
-    fn leaf_bounds(leaf: &Leaf, positions: &[Vec3], indices: &[u32], loose: bool) -> Aabb {
+    /// The box round a leaf: round every corner of its triangles and every
+    /// vertex it owns.
+    ///
+    /// Taken as the vertices it owns, which lie one after another in memory,
+    /// and then the corners that are some other leaf's. A leaf's triangles
+    /// name each of its own vertices six times over between them, and going
+    /// to every corner's vertex in turn was most of what a refit cost.
+    ///
+    /// As a tree is built every vertex a leaf owns is a corner of one of its
+    /// triangles (they are numbered by first use, `number_by_first_use`), so
+    /// the box is the one round its triangles. Once dynamic topology has
+    /// changed the mesh a leaf can own a vertex none of its triangles uses
+    /// any more, and its box has to hold that too (see bvh/grow.rs).
+    fn leaf_bounds(leaf: &Leaf, positions: &[Vec3], indices: &[u32]) -> Aabb {
         let mut b = Aabb::EMPTY;
-        for &v in &indices[leaf.tri_start as usize * 3..leaf.tri_end as usize * 3] {
-            b.grow(positions[v as usize]);
+        for &p in &positions[leaf.vert_start as usize..leaf.vert_end as usize] {
+            b.grow(p);
         }
-        if loose {
-            for &p in &positions[leaf.vert_start as usize..leaf.vert_end as usize] {
-                b.grow(p);
+        let owned = leaf.vert_end - leaf.vert_start;
+        for &v in &indices[leaf.tri_start as usize * 3..leaf.tri_end as usize * 3] {
+            if v.wrapping_sub(leaf.vert_start) >= owned {
+                b.grow(positions[v as usize]);
             }
         }
         b
@@ -447,7 +453,7 @@ impl Bvh {
         leaves
             .par_iter()
             .with_min_len(64)
-            .map(|&l| Self::leaf_bounds(&self.leaves[l as usize], positions, indices, self.loose))
+            .map(|&l| Self::leaf_bounds(&self.leaves[l as usize], positions, indices))
             .collect_into_vec(&mut live);
         if in_stroke {
             self.kept.resize(self.leaves.len(), Aabb::EMPTY);
@@ -462,32 +468,40 @@ impl Bvh {
             }
         }
 
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.stamp.fill(0);
-            self.generation = 1;
+        // The nodes above the leaves, each flagged once. Read back off the
+        // flags from the highest down, they come in the order they have to
+        // be recomputed in, which a list of them had to be sorted into.
+        let words = self.nodes.len().div_ceil(64);
+        if self.marked.len() < words {
+            self.marked.resize(words, 0);
         }
-        let generation = self.generation;
-        let mut ancestors = std::mem::take(&mut self.scratch);
-        ancestors.clear();
+        let mut top = 0;
         for (&l, &b) in leaves.iter().zip(&live) {
             let node = self.leaves[l as usize].node as usize;
             self.nodes[node].bounds = b;
             let mut p = self.nodes[node].parent;
-            while p != NO_PARENT && self.stamp[p as usize] != generation {
-                self.stamp[p as usize] = generation;
-                ancestors.push(p);
+            while p != NO_PARENT {
+                let (word, bit) = (p as usize >> 6, 1u64 << (p & 63));
+                if self.marked[word] & bit != 0 {
+                    break;
+                }
+                self.marked[word] |= bit;
+                top = top.max(word);
                 p = self.nodes[p as usize].parent;
             }
         }
         // Children have higher indices than parents, so descending order
         // guarantees a node's children are final before it is recomputed.
-        ancestors.sort_unstable_by(|a, b| b.cmp(a));
-        for &i in &ancestors {
-            let n = self.nodes[i as usize];
-            self.nodes[i as usize].bounds = Aabb::union(self.nodes[n.a as usize].bounds, self.nodes[n.b as usize].bounds);
+        for word in (0..=top).rev() {
+            let mut bits = std::mem::take(&mut self.marked[word]);
+            while bits != 0 {
+                let high = 63 - bits.leading_zeros() as usize;
+                bits &= !(1u64 << high);
+                let i = word << 6 | high;
+                let n = self.nodes[i];
+                self.nodes[i].bounds = Aabb::union(self.nodes[n.a as usize].bounds, self.nodes[n.b as usize].bounds);
+            }
         }
-        self.scratch = ancestors;
         self.live = live;
     }
 

@@ -13,8 +13,8 @@
 //!
 //!   - A leaf can come to own a vertex none of its triangles still uses (an
 //!     edge flip takes the last one away). Brushes find vertices through
-//!     their leaf's bounds, so from the first change on the bounds take in a
-//!     leaf's vertices as well as its triangles (`Bvh::loose`).
+//!     their leaf's bounds, so the bounds take in a leaf's vertices as well
+//!     as its triangles (`Bvh::leaf_bounds`).
 //!   - Hanging leaves on leaves makes the tree deeper, and the ray and sphere
 //!     walks keep their path on a stack of fixed size. Past a set depth the
 //!     tree is laid out afresh over the same leaves, which is cheap: a tree
@@ -111,11 +111,6 @@ fn lay_out(ids: &mut [u32], bounds: &[Aabb], nodes: &mut [Node], base: u32, pare
 }
 
 impl Bvh {
-    /// From here on a leaf's bounds take in the vertices it owns.
-    pub(crate) fn loosen(&mut self) {
-        self.loose = true;
-    }
-
     /// The leaf holding triangle `t`. Leaves are in triangle order, those
     /// added later included, so this is a search rather than a table the
     /// size of the mesh.
@@ -227,7 +222,6 @@ impl Bvh {
             self.nodes[sibling as usize] =
                 Node { bounds: Aabb::union(old.bounds, all), a: moved, b: tree, parent: old.parent };
         }
-        self.stamp.resize(self.nodes.len(), 0);
 
         let below = runs.len().next_power_of_two().trailing_zeros() as usize + 1;
         if depth + 1 + below > MAX_DEPTH {
@@ -276,9 +270,6 @@ impl Bvh {
                 }
             }
         }
-        self.stamp.clear();
-        self.stamp.resize(self.nodes.len(), 0);
-        self.generation = 0;
     }
 
     /// Puts the leaves back to a state an undo record kept: the first `keep`
@@ -314,12 +305,11 @@ impl Bvh {
         for (number, leaf) in self.leaves.iter().enumerate() {
             self.vert_leaf[leaf.vert_start as usize..leaf.vert_end as usize].fill(number as u32);
         }
-        let loose = self.loose;
         let bounds: Vec<Aabb> = self
             .leaves
             .par_iter()
             .with_min_len(64)
-            .map(|leaf| Bvh::leaf_bounds(leaf, positions, indices, loose))
+            .map(|leaf| Bvh::leaf_bounds(leaf, positions, indices))
             .collect();
         self.lay_out(&bounds);
         self.relink(indices);
@@ -379,7 +369,6 @@ impl Bvh {
             return;
         }
         assert_eq!(self.nodes.len(), 2 * self.leaves.len() - 1, "a binary tree over the leaves");
-        assert_eq!(self.stamp.len(), self.nodes.len());
         assert_eq!(self.nodes[0].parent, NO_PARENT);
         let inside = |outer: Aabb, inner: Aabb| inner.min.cmpge(outer.min).all() && inner.max.cmple(outer.max).all();
         let mut seen = vec![false; self.leaves.len()];

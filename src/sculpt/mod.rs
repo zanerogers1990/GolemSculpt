@@ -66,7 +66,7 @@ use rayon::prelude::*;
 
 use crate::camera::View;
 use crate::mesh::{Mesh, StrokeDelta};
-use crate::util::BitSet;
+use crate::util::{BitSet, prof};
 pub use falloff::{Falloff, FalloffCurve, FalloffPreset, focal_k, shifted};
 pub use input::PenMeter;
 use input::{LazyRope, PenPressure};
@@ -1112,12 +1112,13 @@ impl Stroke {
         let from = (self.done + usize::from(self.seg.is_some())).min(self.knots.len());
         path += self.knots[from..].windows(2).map(|pair| pair[0].pos.distance(pair[1].pos)).sum::<f32>();
         if !self.lays_dabs() {
-            // Snake Hook pulls the tip after each sample in one step at the
-            // least, however short the way: a waiting sample is a step, or
-            // as many as its way is long. And a pull part laid counts its
-            // steps still to come.
+            // Snake Hook pulls the tip along the way the waiting samples
+            // make in steps of its own length, and in one step at the least
+            // (`pass_over`). And a pull part laid counts its steps still to
+            // come.
             let step = (SNAKE_STEP * self.params.radius).max(0.0005) / self.world_per_px.max(1e-12);
-            let samples: f32 = self.queue.iter().map(|&(.., px)| (px / step).max(1.0)).sum();
+            let way: f32 = self.queue.iter().map(|&(.., px)| px).sum();
+            let samples = if self.queue.is_empty() { 0.0 } else { (way / step).max(1.0) };
             return samples + self.pull.as_ref().map_or(0.0, |pull| (pull.steps - pull.done) as f32);
         }
         path += self.queued_px * self.world_per_px;
@@ -1125,21 +1126,57 @@ impl Stroke {
         path / (radius * self.bs.spacing).max(0.0005)
     }
 
-    /// Snake Hook, more than about a second behind (`set_widen`): the samples
-    /// waiting after the one taken off the queue that are nearer than its
-    /// wider step to the last one worked in are passed over, the pull going
-    /// straight to the first that is a step away, or the last there is. So
-    /// the tip pulls the surface along the pen's way in fewer, longer steps
-    /// and catches up, as the dabs of a brush that lays them are spaced
-    /// wider; each sample would otherwise be a step of its own, however
-    /// close to the last. Only ever while the stroke is that far behind:
-    /// with a sample or none waiting, nothing is passed over.
+    /// Snake Hook: which of the waiting samples the pull goes to next, given
+    /// the one just taken off the queue. Not always that one.
+    ///
+    /// A pen reports its place three or four times a frame, and a pull to
+    /// each report is at least one step: a walk over everything the tip
+    /// holds, however short the way. On a slow pull with a big ring that was
+    /// four such walks a frame where the way called for one, and the brush
+    /// that should follow the pen most closely was the one that fell behind
+    /// it (4 million triangles, a ring of 150 pixels: 10 ms a frame, a
+    /// quarter of that once the samples of a frame are a single pull). So the
+    /// samples of a frame wait for the frame (`Sculptor::sample`), and the
+    /// pull goes straight to the furthest of them that the ones before it
+    /// lie along the way to, within [`SNAKE_ALONG`] of a step: the pen's
+    /// path is kept to within that, a few hundredths of the ring's radius,
+    /// and the way is still laid in steps of the pull's own length
+    /// (`Sculptor::work`). A sample the pen turned at is gone to in its
+    /// turn. With one sample waiting, or none, nothing is passed over.
+    ///
+    /// More than about a second behind (`set_widen`), the samples nearer
+    /// than the wider step to the last one worked in are passed over first,
+    /// whatever way they lie: the tip pulls the surface along the pen's way
+    /// in fewer, longer steps and catches up, as the dabs of a brush that
+    /// lays them are spaced wider.
     fn pass_over(&mut self, sample: &mut (PointerSample, View, f32)) {
-        if self.lays_dabs() || self.params.mask || self.widen <= 1.0 {
+        if self.lays_dabs() || self.params.mask {
             return;
         }
         let step = SNAKE_STEP * self.params.radius * self.widen / self.world_per_px.max(1e-12);
-        while sample.0.pos.distance(self.pointer) < step {
+        if self.widen > 1.0 {
+            while sample.0.pos.distance(self.pointer) < step {
+                let Some(next) = self.queue.pop_front() else { break };
+                self.queued_px = (self.queued_px - next.2).max(0.0);
+                *sample = next;
+            }
+        }
+        let (from, slack) = (self.pointer, SNAKE_ALONG * step);
+        // How far `at` lies from the straight way to `to`.
+        let off = |at: Vec2, to: Vec2| {
+            let way = to - from;
+            let along = if way.length_squared() > 0.0 { ((at - from).dot(way) / way.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
+            at.distance(from + way * along)
+        };
+        let mut passed = 0;
+        for (n, &(next, ..)) in self.queue.iter().enumerate().take(SNAKE_AHEAD) {
+            let before = std::iter::once(sample.0.pos).chain(self.queue.iter().take(n).map(|(s, ..)| s.pos));
+            if before.into_iter().any(|at| off(at, next.pos) > slack) {
+                break;
+            }
+            passed = n + 1;
+        }
+        for _ in 0..passed {
             let Some(next) = self.queue.pop_front() else { break };
             self.queued_px = (self.queued_px - next.2).max(0.0);
             *sample = next;
@@ -1232,6 +1269,14 @@ const TIDY_EVERY: f32 = 3.0;
 
 /// How far Snake Hook pulls the surface in one step, in radii.
 const SNAKE_STEP: f32 = 0.15;
+
+/// How far off the straight way to a later pointer sample an earlier one may
+/// lie and be passed over, in steps of the pull (`Stroke::pass_over`): a
+/// quarter of a step, which is under a twenty-fifth of the ring's radius.
+const SNAKE_ALONG: f32 = 0.25;
+
+/// The most waiting samples a pull looks ahead through for that.
+const SNAKE_AHEAD: usize = 64;
 
 /// The steps of a Snake Hook pull toward one pointer sample. A sample can ask
 /// for up to 64 steps (a fast flick), each a dab over everything the tip
@@ -1760,6 +1805,11 @@ impl Sculptor {
     /// once. For the others the sample joins the back of the queue, and as
     /// much of the queue is worked through as the frame can afford: all of
     /// it, unless the stroke has fallen behind the pen (`pace.rs`).
+    ///
+    /// Snake Hook's samples wait there for the frame ([`Self::frame`], which
+    /// works the queue too, as does the release): what a frame's samples
+    /// come to is then pulled in as few steps as the way is long, and not a
+    /// step or more for each (`Stroke::pass_over`).
     pub fn sample(&mut self, mesh: &mut Mesh, view: &View, sample: PointerSample) {
         let Some(stroke) = self.stroke.as_mut() else { return };
         if !stroke.queues() {
@@ -1769,7 +1819,9 @@ impl Sculptor {
         let px = from.distance(sample.pos);
         stroke.queue.push_back((sample, *view, px));
         stroke.queued_px += px;
-        self.pump(mesh);
+        if stroke.lays_dabs() {
+            self.pump(mesh);
+        }
     }
 
     /// Lays as much of the stroke as the frame can afford: first along the
@@ -2227,8 +2279,10 @@ impl Sculptor {
         let began = Instant::now();
         // On as many threads as suit the dab's size (sculpt/pool.rs).
         let mut near = Vec::new();
+        let timed = prof::scope(prof::Stage::Leaves);
         mesh.bvh.leaves_in_sphere(center, radius, &mut near);
         let reach = kernels::leaf_vertex_total(mesh, &near);
+        drop(timed);
         pool::run(reach, || Self::apply_symmetric(mesh, stroke, &p, dab));
         stroke.meter.dab(began.elapsed());
         // The path's own place, not the scattered one: the next dab's
@@ -2303,7 +2357,9 @@ impl Sculptor {
         }
         // How high the dab stands over the surface under it, which is how
         // high each copy is set over its own side's (`Dab::copied`).
+        let timed = prof::scope(prof::Stage::Height);
         let height = if stroke.ops.len() > 1 { kernels::height_over(mesh, &p, dab.center, dab.normal) } else { None };
+        drop(timed);
         if let Some(walk) = stroke.radial.as_mut() {
             return walk.apply(mesh, &p, &dab, reach, height, &mut stroke.scratch);
         }
@@ -2342,7 +2398,10 @@ impl Sculptor {
             // the saved copies below are laid out in, and what lets a dab's
             // vertices be shared out between threads.
             copies.clear();
+            let timed = prof::scope(prof::Stage::Height);
             copies.extend(group.iter().map(|&op| dab.copied(mesh, &p, op, height)));
+            drop(timed);
+            let timed = prof::scope(prof::Stage::Leaves);
             reached.clear();
             ends.clear();
             for copy in &copies {
@@ -2355,6 +2414,7 @@ impl Sculptor {
             leaves.extend_from_slice(reached);
             leaves.sort_unstable();
             leaves.dedup();
+            drop(timed);
             if leaves.is_empty() {
                 continue;
             }
@@ -2373,6 +2433,7 @@ impl Sculptor {
                 // stood before any of them, and what they did to a vertex
                 // shared out between them.
                 let sharing = p.sharing();
+                let timed = prof::scope(prof::Stage::Share);
                 let total = kernels::layout(mesh, leaves, starts);
                 save(mesh, leaves, starts, total, saved);
                 let mut shared = std::mem::take(&mut scratch.shared);
@@ -2385,6 +2446,7 @@ impl Sculptor {
                 shared.truncate(total);
                 kernels::each_stretch(&mut shared, starts, |_, part| part.fill(Shared::default()));
                 let mut tally = Tally::default();
+                drop(timed);
                 // A copy moves the vertices of its own leaves only, unless
                 // they are too few for `Mesh::move_vertices` to share out
                 // between threads and the set's are not: then it is handed
@@ -2402,14 +2464,17 @@ impl Sculptor {
                     let few = mine < kernels::PAR_MIN;
                     let moves = if shares && few { &leaves[..] } else { own(k) };
                     kernels::apply(mesh, &p, &copies[k], moves, leaves, scratch);
+                    let _timed = prof::scope(prof::Stage::Share);
                     tally.add(share::bank(mesh, own(k), leaves, starts, saved, &mut shared, sharing));
                 }
+                let timed = prof::scope(prof::Stage::Share);
                 let (saved, settling) = (&*saved, Settling::of(sharing, &tally));
                 mesh.move_vertices(leaves, |at, vt| {
                     let step = settling.step(&shared[at])?;
                     Some(share::held_on(&across_near, vt.start, saved[at] + step, on_plane))
                 });
                 scratch.shared = shared;
+                drop(timed);
             }
 
             if p.mask {

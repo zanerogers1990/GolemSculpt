@@ -2,6 +2,8 @@
 
 use std::marker::PhantomData;
 
+pub mod prof;
+
 /// A slice that several threads may write through at once, provided every
 /// thread touches a different set of indices. What keeps the threads apart
 /// differs by user: each BVH leaf owns its own contiguous vertex range (the

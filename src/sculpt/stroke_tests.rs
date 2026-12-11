@@ -803,7 +803,11 @@ fn fast_stroke(
 ///
 /// The same stroke comes out the same to the bit however its samples reach
 /// it: two a frame, or all of them before the first frame with any number
-/// of frames to work them off in before the release. And it comes out as
+/// of frames to work them off in before the release. (But for Snake Hook,
+/// which pulls what is waiting in as few steps as its way is long,
+/// `Stroke::pass_over`: which samples it goes to depends on which have
+/// arrived, and its pull is the same to within a few hundredths of what it
+/// moves and a step or two.) And it comes out as
 /// the stroke of a machine that kept up does, to within what the order of
 /// frames and dabs does to any stroke (normals are brought up to date once
 /// a frame, so dabs see them a little staler or fresher).
@@ -825,8 +829,18 @@ fn a_stroke_that_falls_behind_comes_out_as_if_it_had_kept_up() {
         let (behind, behind_dabs) = fast_stroke(brush, mask, Pace::Dabs(2), None, false, &|_| {});
         // (Still behind after any of these: a brush that works while the
         // pointer rests would otherwise go on to do that.)
+        let hook = brush == Brush::SnakeHook && !mask;
         for frames in [0, 5, 15] {
             let (all_at_once, at_once_dabs) = fast_stroke(brush, mask, Pace::Dabs(2), Some(frames), false, &|_| {});
+            if hook {
+                let was = fast_stroke_ball(brush);
+                let far = |a: &Mesh, b: &Mesh| a.positions.iter().zip(&b.positions).map(|(a, b)| a.distance(*b)).fold(0.0f32, f32::max);
+                let (off, moved) = (far(&all_at_once, &behind), far(&behind, &was));
+                println!("{brush:?}, {frames} frames: {at_once_dabs} steps against {behind_dabs}; {off:.2e} apart, having moved {moved:.2e}");
+                assert!(at_once_dabs.abs_diff(behind_dabs) <= 3, "{frames} frames: {at_once_dabs} steps against {behind_dabs}");
+                assert!(off < 0.05 * moved, "{frames} frames: the pulls are {off} apart, having moved {moved}");
+                continue;
+            }
             assert_eq!(at_once_dabs, behind_dabs, "{brush:?} mask {mask}, {frames} frames");
             let same = all_at_once.positions == behind.positions && all_at_once.mask == behind.mask;
             assert!(same, "{brush:?} mask {mask}: the stroke depends on when its samples arrived ({frames} frames)");
@@ -861,7 +875,7 @@ fn a_stroke_that_falls_behind_comes_out_as_if_it_had_kept_up() {
                 far_off.push(format!("{brush:?} mask {mask}, {name}: {off} from the stroke that kept up, which moved {most}"));
             }
         }
-        assert!(behind_dabs.abs_diff(dabs) <= 1, "{brush:?} mask {mask}: {behind_dabs} dabs against {dabs}");
+        assert!(behind_dabs.abs_diff(dabs) <= if hook { 3 } else { 1 }, "{brush:?} mask {mask}: {behind_dabs} dabs against {dabs}");
     }
     assert!(far_off.is_empty(), "{far_off:#?}");
     // With symmetry, scattered and jittered, and leaving the mesh and
