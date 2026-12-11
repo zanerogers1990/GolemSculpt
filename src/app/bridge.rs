@@ -53,6 +53,7 @@ use crate::ui::theme;
 mod brushes;
 mod building;
 mod cut;
+mod lights;
 mod look;
 mod materials;
 mod mesh_jobs;
@@ -111,6 +112,9 @@ pub struct Capture {
     max_size: u32,
     /// The panels were hidden for this shot; what to set the option back to.
     clean_view: Option<bool>,
+    /// The dots of My Lights stay in the picture (ui/lights.rs). They are
+    /// left out unless asked for.
+    pub(super) light_dots: bool,
 }
 
 /// Starts listening. `wake` rouses the event loop, which sleeps while nothing
@@ -488,7 +492,8 @@ impl Running {
         let panels = flag(&request.args, "panels").unwrap_or(true);
         let clean_view = (!panels).then(|| std::mem::replace(&mut self.doc.opts.clean_view, true));
         let max_size = num(&request.args, "max_size").map_or(DEFAULT_SHOT_SIZE, |v| v.clamp(64.0, 8192.0) as u32);
-        self.capture = Some(Capture { reply: request.reply, max_size, clean_view });
+        let light_dots = flag(&request.args, "light_dots").unwrap_or(false);
+        self.capture = Some(Capture { reply: request.reply, max_size, clean_view, light_dots });
     }
 
     /// Runs one of the bridge's tools. (Also called by the scripted checks,

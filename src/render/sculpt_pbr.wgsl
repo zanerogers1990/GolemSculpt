@@ -21,7 +21,8 @@
 // over it): one is compiled for each, so plain PBR and the matcap do not
 // carry the registers the plastic's flake tracing needs.
 
-const MAX_LIGHTS: i32 = 5;
+// A preset has five lights at most; the user's own (look/lights.rs) may be eight.
+const MAX_LIGHTS: i32 = 8;
 const TAU: f32 = 6.2831853;
 
 const FINISH_PBR: u32 = 0u;
@@ -44,9 +45,10 @@ struct FinishParams {
 };
 
 struct Look {
-    // World direction toward each light, and its linear colour times intensity.
-    light_dir: array<vec4<f32>, 5>,
-    light_color: array<vec4<f32>, 5>,
+    // World direction toward each light (w the tangent of half the angle it
+    // covers as a light far away), and its linear colour times intensity.
+    light_dir: array<vec4<f32>, 8>,
+    light_color: array<vec4<f32>, 8>,
     // x count, y shadows on, z shadow strength, w time in seconds
     light_params: vec4<f32>,
     shadow_view_proj: mat4x4<f32>,
@@ -87,12 +89,12 @@ struct Look {
     floor_more: vec4<f32>,
     // Each light as a softbox (render/ltc.rs): its middle, w 1 for a softbox
     // (0 for a plain direction)...
-    light_pos: array<vec4<f32>, 5>,
+    light_pos: array<vec4<f32>, 8>,
     // ...half its width as a vector, w the radiance that gives the light's
     // intensity at the subject (pi over its solid angle)...
-    light_side: array<vec4<f32>, 5>,
+    light_side: array<vec4<f32>, 8>,
     // ...and half its height, w its distance from the subject squared.
-    light_up: array<vec4<f32>, 5>,
+    light_up: array<vec4<f32>, 8>,
     // x how far the contact shadows march toward each light, as a fraction of
     // the view's height at the surface's depth (0 for none)
     contact: vec4<f32>,
@@ -306,6 +308,8 @@ struct Surface {
     // Each light's contact shadow (lights 0 to 3, then 4): 1 lit.
     contact: vec4<f32>,
     contact_last: f32,
+    // And lights 5 to 7, where the user's own lights are that many.
+    contact_more: vec3<f32>,
     // Ambient occlusion (1 = open), and what direct light keeps of it.
     ao: f32,
     ao_direct: f32,
@@ -504,13 +508,38 @@ fn get_light(i: i32, s: Surface) -> Light {
     l.color = look.light_color[i].rgb;
     // Only the key casts a shadow from its map; every light has its contact
     // shadow.
-    let contact = select(s.contact_last, s.contact[min(i, 3)], i < 4);
+    var contact = select(s.contact_last, s.contact[min(i, 3)], i < 4);
+    if (i > 4) {
+        contact = s.contact_more[min(i - 5, 2)];
+    }
     l.shadow = select(1.0, s.shadow, i == 0) * contact;
     return l;
 }
 
 fn light_count() -> i32 {
     return min(i32(look.light_params.x + 0.5), MAX_LIGHTS);
+}
+
+// Ray traced (ray.wgsl): how much of light `i` of `count` reaches a pixel,
+// from what the pass wrote there: `lights` (its picture of the lights) and
+// `last` (the fifth light's, kept with the light from around). Up to five
+// lights have a channel each. More than five go two to a channel, light i
+// with light i + 4: each is one of REACH_STEPS + 1 steps from dark to lit,
+// and the channel holds the first's step plus the second's times that many.
+const REACH_STEPS: f32 = 2.0;
+
+fn ray_reach(i: i32, count: i32, lights: vec4<f32>, last: f32) -> f32 {
+    if (count <= 5) {
+        return select(last, lights[min(i, 3)], i < 4);
+    }
+    let both = round(lights[i % 4] * 255.0);
+    let second = floor(both / (REACH_STEPS + 1.0));
+    return select(second, both - second * (REACH_STEPS + 1.0), i < 4) / REACH_STEPS;
+}
+
+// What ray.wgsl writes for two lights sharing a channel (see `ray_reach`).
+fn ray_reach_pair(first: f32, second: f32) -> f32 {
+    return (round(first * REACH_STEPS) + round(second * REACH_STEPS) * (REACH_STEPS + 1.0)) / 255.0;
 }
 
 // Diffuse light arriving from everywhere but the lights.
@@ -2049,6 +2078,7 @@ fn mesh_surface(in: VsOut, front: bool) -> Surface {
     s.shadow = 1.0;
     s.contact = vec4<f32>(1.0);
     s.contact_last = 1.0;
+    s.contact_more = vec3<f32>(1.0);
     s.ao = 1.0;
     s.ao_direct = 1.0;
     s.bent = smooth_n;
@@ -2128,6 +2158,9 @@ fn lit_surface(surface: Surface) -> Surface {
         if (count > 4) {
             s.contact_last = contact_shadow(s, look.light_dir[4].xyz);
         }
+        for (var i = 5; i < count; i++) {
+            s.contact_more[i - 5] = contact_shadow(s, look.light_dir[i].xyz);
+        }
     }
     if (look.rays.x > 0.5) {
         // Ray traced: whether each light reaches here, from the rays, each
@@ -2136,6 +2169,17 @@ fn lit_surface(surface: Surface) -> Surface {
         let last = textureLoad(ray_diffuse, s.pixel, 0).a;
         s.contact = mix(vec4<f32>(1.0), reaches, look.light_params.z);
         s.contact_last = mix(1.0, last, look.light_params.z);
+        let count = light_count();
+        if (count > 5) {
+            // More than five lights: two to a channel.
+            for (var i = 0; i < 4; i++) {
+                s.contact[i] = mix(1.0, ray_reach(i, count, reaches, last), look.light_params.z);
+            }
+            s.contact_last = mix(1.0, ray_reach(4, count, reaches, last), look.light_params.z);
+            for (var i = 5; i < count; i++) {
+                s.contact_more[i - 5] = mix(1.0, ray_reach(i, count, reaches, last), look.light_params.z);
+            }
+        }
     }
     if (look.env_params.z > 0.5) {
         let occlusion = textureLoad(ao_tex, s.pixel, 0);
@@ -2324,7 +2368,7 @@ fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
         for (var i = 0; i < count; i++) {
             let w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
             given += w;
-            reaching += w * select(around.a, reaches[min(i, 3)], i < 4);
+            reaching += w * ray_reach(i, count, reaches, around.a);
         }
         if (given > 0.0) {
             lit = 1.0 - (1.0 - reaching / given) * look.floor.w;

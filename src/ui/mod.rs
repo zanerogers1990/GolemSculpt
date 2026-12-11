@@ -19,6 +19,7 @@ pub mod first_language;
 pub mod groups;
 mod layers;
 mod levels;
+mod lights;
 mod look;
 pub mod materials;
 mod masking;
@@ -56,6 +57,7 @@ use crate::doc::{Action, Doc, Tool};
 use crate::sculpt::Brush;
 use assets::Assets;
 pub use overlay::{Cursor, brush_wheel_ring, brush_wheel_tile};
+pub use lights::ring as lights_ring;
 /// The brush's size as the Size slider shows it, for the S key's readout.
 pub use brush_size::shown as brush_size_shown;
 /// The Brushes card's controls, for the interface's self-check.
@@ -194,6 +196,8 @@ pub fn build(
         }
 
         overlay::view_gizmo(&ctx, doc, panels::gizmo_origin(screen, folded[1]), &mut actions);
+        // The user's own lights as dots in the view, while the Lighting card shows them (lights.rs).
+        lights::markers(&ctx, &mut doc.opts, screen, folded);
 
         // Bottom bar: the ways of looking at the surface toggled constantly.
         // Its first row sits where it always has; in a window too narrow for

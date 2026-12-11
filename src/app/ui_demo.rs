@@ -24,7 +24,8 @@
 //! `status=ok` or `status=fading` (a long error, a short success, or that
 //! success as it fades, on the status line), `limit` (dynamic topology
 //! stopped at its triangle limit), `pen=0.6` or `pen=up` (the Stroke card's
-//! pen readout, as with a pen pressing that hard or lifted) and `play`.
+//! pen readout, as with a pen pressing that hard or lifted), `play`, and
+//! `lights` (a play of its own for the dots of My Lights: `ui_demo/lights.rs`).
 //!
 //! `play` works the interface the way a pen would, through the same routines
 //! real input goes through, prints a line per check and closes the app. The
@@ -45,6 +46,7 @@ use crate::ui::{status, tabs};
 use sculpt_toolkit::floating;
 
 mod hand;
+mod lights;
 
 /// What `status=error` and `status=ok` write, and `play` with them: made up,
 /// but the length and the kind of thing the app says. Three sentences is as
@@ -68,6 +70,8 @@ pub(super) struct State {
     at: Option<Pos2>,
     /// The `hand=` word's stroke, drawn the way a hand draws one (`hand.rs`).
     hand: Option<Box<hand::Hand>>,
+    /// The play is the one of My Lights (`lights.rs`), not the long one.
+    lights: bool,
 }
 
 /// Where `play` has got to.
@@ -81,7 +85,7 @@ struct Play {
 /// Whether `spec` (the `--demo-ui` list) asks for the self-check: a run that
 /// closes by itself, and so must not take the keyboard or the bridge's port.
 pub(super) fn plays(spec: Option<&str>) -> bool {
-    spec.is_some_and(|spec| spec.split(',').any(|item| item.trim() == "play"))
+    spec.is_some_and(|spec| spec.split(',').any(|item| matches!(item.trim(), "play" | "lights")))
 }
 
 impl Running {
@@ -132,6 +136,7 @@ impl Running {
                     }
                 }
                 ("play", _) => self.ui_demo.play = Some(Play { step: 0, wait: LEAD_IN, failed: 0 }),
+                ("lights", _) => (self.ui_demo.play, self.ui_demo.lights) = (Some(Play { step: 0, wait: LEAD_IN, failed: 0 }), true),
                 (other, _) => eprintln!("--demo-ui: unknown item {other}"),
             }
         }
@@ -254,10 +259,14 @@ impl Running {
             return;
         }
         let mut failed = 0;
-        let done = self.ui_demo_step(play.step, &mut |what: &str, ok: bool| {
+        let mut expect = |what: &str, ok: bool| {
             println!("{} {what}", if ok { "ok  " } else { "FAIL" });
             failed += u32::from(!ok);
-        });
+        };
+        let done = match self.ui_demo.lights {
+            true => self.ui_demo_lights_step(play.step, &mut expect),
+            false => self.ui_demo_step(play.step, &mut expect),
+        };
         play.failed += failed;
         if done {
             println!("ui play: done, {} failed", play.failed);

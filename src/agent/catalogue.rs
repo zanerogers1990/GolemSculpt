@@ -11,6 +11,7 @@ use super::{Command, Kind, Setting};
 // The commands added in Phase 2 of docs/agent-plan.md, one file to an area, each answered by the
 // handler of the same name in `app/bridge/`.
 mod building;
+mod lights;
 pub(super) mod look;
 mod materials;
 mod mesh;
@@ -30,6 +31,7 @@ pub fn commands() -> impl Iterator<Item = &'static Command> {
         building::COMMANDS,
         view::COMMANDS,
         look::COMMANDS,
+        lights::COMMANDS,
         shots::COMMANDS,
         materials::COMMANDS,
         output::COMMANDS,

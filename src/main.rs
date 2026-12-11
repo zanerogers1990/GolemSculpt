@@ -79,7 +79,7 @@ fn attach_console() {}
 
 /// A run started with no terminal to borrow (a test launcher that starts the
 /// app detached) can still say what it found: with `SCULPT_OUT` naming a
-/// file, what a command-line mode prints is added to that file.
+/// file, what a run with arguments prints is added to that file.
 #[cfg(windows)]
 fn print_to_file() {
     use std::os::windows::io::IntoRawHandle;
@@ -193,7 +193,7 @@ fn main() {
     if !args.is_empty() {
         attach_console();
     }
-    if errand.is_some() {
+    if !args.is_empty() {
         print_to_file();
     }
     // The log goes beside the settings, so a scripted run (any `--option`)

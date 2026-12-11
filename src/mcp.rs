@@ -585,6 +585,7 @@ fn tools() -> Value {
             json!({
                 "panels": boolean("False hides the interface panels for this picture. Default true."),
                 "max_size": number("Longest side of the picture in pixels. Default 1280; raise it to read small text."),
+                "light_dots": boolean("True keeps the dots of My Lights (your own lights, on the Lighting card) in the picture when they are showing. Default false: they are left out, as they are from every rendered picture."),
             }),
             &[],
         ),

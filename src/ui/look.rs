@@ -414,12 +414,20 @@ fn random(ui: &egui::Ui) -> f32 {
 /// The Lighting card: the preset rig and the HDRI environment.
 pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
     let tips = o.tooltips;
-    let preset = o.look.preset();
-    theme::category(ui, "Lighting", Color32::from_rgb(255, 196, 110), preset.name, false, |ui| {
+    let summary = super::lights::summary(&o.look);
+    theme::category(ui, "Lighting", Color32::from_rgb(255, 196, 110), summary, false, |ui| {
         if o.matcap_on {
             theme::hint(ui, "A matcap carries its own lighting. Turn Matcap off to see these lights.");
         }
+        // Presets, or My Lights: the user's own lights, with rows of their
+        // own in place of the preset's (lights.rs).
+        let own = super::lights::card(ui, o);
         let look = &mut o.look;
+        // (Not indented: the preset's rows are as they were.)
+        'preset: {
+        if own {
+            break 'preset;
+        }
         let presets = look::LIGHTING.iter().map(|p| (p.name, p.description, p.lights[0].color));
         if let Some(i) = preset_grid(ui, tips, Some(look.lighting), presets) {
             look.lighting = i;
@@ -453,6 +461,7 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
             if let Some(i) = choice(ui, &["Fast", "Sharp", "Finest"], at) {
                 o.quality.shadow_map = sizes[i];
             }
+        }
         }
 
         theme::heading(ui, "HDRI Environment");

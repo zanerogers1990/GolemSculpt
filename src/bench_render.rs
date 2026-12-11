@@ -327,6 +327,14 @@ const LOOKS: [(&str, &str); 9] = [
     ("lit rays", "matcap=off,rays"),
 ];
 
+/// More looks to time after those, for a measurement of the moment:
+/// `SCULPT_BENCH_LOOKS` as `name:spec;name:spec`, each spec as `--look`
+/// takes it (`lit 8 lights:matcap=off,mylights=8`).
+fn more_looks() -> Vec<(String, String)> {
+    let given = std::env::var("SCULPT_BENCH_LOOKS").unwrap_or_default();
+    given.split(';').filter_map(|one| one.split_once(':')).map(|(name, spec)| (name.trim().to_owned(), spec.trim().to_owned())).collect()
+}
+
 /// The usual options with refining off: a picture is drawn once, as in a
 /// build from before there was refining. A spec's `refine` turns it on.
 fn unrefined() -> Options {
@@ -381,6 +389,9 @@ pub fn run(sizes: &[usize]) {
             };
             for (name, spec) in LOOKS {
                 row(&mut stage, name, spec, &[Motion::Orbit, Motion::Cursor]);
+            }
+            for (name, spec) in more_looks() {
+                row(&mut stage, &name, &spec, &[Motion::Orbit, Motion::Cursor]);
             }
             // Half the model off the left edge of the screen.
             let mut half = Stage::new(gpu, BENCH_SIZE);
