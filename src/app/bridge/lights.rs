@@ -37,6 +37,26 @@ fn shape_named(word: &str) -> Option<Shape> {
     Shape::ALL.into_iter().find(|s| s.key() == word || super::key(s.name()) == word)
 }
 
+/// What an answer says of the undo step its command made of the lights
+/// (app/lights/undo.rs), by the step's name in the History list.
+fn step_note(step: &str) -> String {
+    format!("One undo step: {step}.")
+}
+
+/// `answer` with that note among its notes: for a command that is not one
+/// of the lights' own and changed them all the same (`lighting`, with My
+/// Lights in use). An answer that has no notes is left as it is.
+pub(super) fn with_step_note(answer: String, step: &str) -> String {
+    let Ok(Value::Object(mut reply)) = serde_json::from_str::<Value>(&answer) else { return answer };
+    let note = Value::String(step_note(step));
+    match reply.get_mut("notes") {
+        Some(Value::Array(notes)) => notes.push(note),
+        Some(notes @ Value::Null) => *notes = Value::Array(vec![note]),
+        _ => return answer,
+    }
+    Value::Object(reply).to_string()
+}
+
 impl Running {
     pub(super) fn lights_command(&mut self, name: &str, args: &Value) -> Option<Result<String, String>> {
         Some(match name {
@@ -86,7 +106,7 @@ impl Running {
         let mut notes = said;
         // What the command changed of the lights is one undo step, made now so that the answer can name it (app/lights/undo.rs).
         if let Some(step) = self.lights_step_now() {
-            notes.push(format!("One undo step: {step}."));
+            notes.push(step_note(&step));
         }
         if self.doc.opts.matcap_on {
             notes.push("A matcap carries its own lighting: matcap with on false shows these lights.".into());
@@ -270,5 +290,25 @@ impl Running {
         let gone = self.doc.opts.look.own.remove(at).ok_or("There is no such light.")?;
         self.redraw = true;
         self.lights_reply(vec![format!("Removed {}. undo, or lights with put_back true, brings it back.", gone.name)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The note about the undo step goes among an answer's notes, and an
+    /// answer that has none is given back as it came.
+    #[test]
+    fn the_undo_step_is_noted_in_an_answer_that_has_notes_and_no_other_answer_is_touched() {
+        let with = |answer: &str| with_step_note(answer.to_owned(), "Lights Brightness");
+        assert_eq!(
+            with(r#"{"lighting":{"brightness":1.5},"notes":null}"#),
+            r#"{"lighting":{"brightness":1.5},"notes":["One undo step: Lights Brightness."]}"#
+        );
+        assert_eq!(with(r#"{"notes":["Said."],"x":1}"#), r#"{"notes":["Said.","One undo step: Lights Brightness."],"x":1}"#);
+        for plain in ["\"Sphere\" is the active object.", r#"{"x":1}"#, "[1,2]", r#"{"notes":"words"}"#, ""] {
+            assert_eq!(with(plain), plain);
+        }
     }
 }

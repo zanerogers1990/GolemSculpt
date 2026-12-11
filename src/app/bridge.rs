@@ -523,8 +523,12 @@ impl Running {
             self.deform_commit();
         }
         let said = self.call_tool(tool, args);
-        self.lights_step_now();
-        said
+        // The lights' own commands have named their step. Another that changed them (lighting,
+        // with My Lights in use) has its answer say so too.
+        match self.lights_step_now() {
+            Some(step) => said.map(|answer| lights::with_step_note(answer, &step)),
+            None => said,
+        }
     }
 
     /// The tool itself, for [`Self::call`].
