@@ -125,6 +125,8 @@ pub fn shader_source_with(paint: Option<&str>) -> String {
     out.push_str(include_str!("shader.wgsl"));
     out.push_str(include_str!("sculpt_pbr.wgsl"));
     out.push_str(include_str!("path.wgsl"));
+    // The fog's amounts along a line, for the mist (fog.rs).
+    out.push_str(include_str!("fog.wgsl"));
     match paint {
         Some(part) => {
             let mut painted = include_str!("painted.wgsl").to_owned();
@@ -417,6 +419,10 @@ pub struct Variant {
     /// part of the scene (`PT_GLOW_NEAR`): with a glow painted on. Without
     /// it only the floor aims, and the build is smaller.
     pub near: bool,
+    /// The fog laid low as a mist (`PT_MIST`, the Look's Mist Height under
+    /// Whole Scene): its own build, so the fog that fills the scene is
+    /// traced exactly as before.
+    pub mist: bool,
 }
 
 impl Variant {
@@ -432,6 +438,7 @@ impl Variant {
             // enough by bounces: aiming gives it only the floor's pool.
             lights: look.glow.v[2][0] > 0.5 && look.glow_light[0] > 0.0 && look.floor[0] > 0.5,
             near: false,
+            mist: look.fog[3] > 0.5 && look.fog[0] > 0.0 && look.fog_at[3] > 0.0,
         }
     }
 }
@@ -783,6 +790,7 @@ impl Path {
             ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
             ("PT_BURST", if variant.burst { 1.0 } else { 0.0 }),
             ("PT_UNDER", if variant.under { 1.0 } else { 0.0 }),
+            ("PT_MIST", if variant.mist { 1.0 } else { 0.0 }),
         ];
         if variant.paint != 0 {
             // The Look's own finish under the paint, as the painted
@@ -1630,7 +1638,7 @@ mod tests {
                     let started = std::time::Instant::now();
                     // Glows are aimed at wherever there are any (the
                     // Look's, or the painted palette's).
-                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0 };
+                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0, mist: false };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
@@ -1639,18 +1647,23 @@ mod tests {
         // The builds that take several samples to a pass: each finish, and
         // one with everything else on as well.
         let plain =
-            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false });
-        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true };
+            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false, mist: false });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false };
         // A glow that lights nothing (Cast Light at 0): shown, not aimed at.
-        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false });
+        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false, mist: false });
         // The builds with light under the surface: each finish it goes on
         // (not resin), a sample to a pass and several, and one with
         // everything else on as well.
         let under = (0..=4).flat_map(|finish| {
-            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false })
+            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false, mist: false })
         });
-        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true };
-        for variant in plain.chain([full]).chain(unlit).chain(under).chain([under_full]) {
+        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true, mist: false };
+        // The fog laid low as a mist: alone, and with everything else on.
+        let mist = [
+            Variant { finish: 3, glow: false, fog: true, paint: 0, burst: false, under: false, lights: false, near: false, mist: true },
+            Variant { mist: true, ..full },
+        ];
+        for variant in plain.chain([full]).chain(unlit).chain(under).chain([under_full]).chain(mist) {
             let started = std::time::Instant::now();
             assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
             println!("{variant:?}: made in {:.0?}", started.elapsed());

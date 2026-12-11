@@ -22,6 +22,22 @@ fn between(args: &Value, name: &str, low: f32, high: f32) -> Option<f32> {
     num(args, name).filter(|v| v.is_finite()).map(|v| v.clamp(low, high))
 }
 
+/// The environment's `mist_height`: a number from 0 (a low mist on the
+/// floor) to 1 (the whole scene), or "whole_scene"; a number outside that is
+/// brought into it, and the note says so.
+fn mist_height(args: &Value) -> Result<Option<(f32, Option<String>)>, String> {
+    let Some(value) = args.get("mist_height").filter(|v| !v.is_null()) else { return Ok(None) };
+    if value.as_str().is_some_and(|w| matches!(w, "whole_scene" | "whole scene" | "whole")) {
+        return Ok(Some((1.0, None)));
+    }
+    let Some(v) = value.as_f64().map(|v| v as f32).filter(|v| v.is_finite()) else {
+        return Err("mist_height is a number from 0 (a low mist lying on the floor) to 1 (the fog fills the whole scene), or \"whole_scene\".".into());
+    };
+    let kept = v.clamp(0.0, 1.0);
+    let note = (kept != v).then(|| format!("mist_height goes from 0 to 1: {v} was taken as {kept}."));
+    Ok(Some((kept, note)))
+}
+
 /// `name` as a colour, each channel 0 to 1.
 fn colour(args: &Value, name: &str) -> Result<Option<[f32; 3]>, String> {
     let Some(value) = args.get(name).filter(|v| !v.is_null()) else { return Ok(None) };
@@ -227,7 +243,9 @@ impl Running {
                       "ambient": hdri.ambient, "reflection": hdri.reflection, "shadows": hdri.shadows },
             "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
             "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
-            "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color) },
+            "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color),
+                     "mist_height": look.fog_height, "fills_whole_scene": look.fog_height >= 0.999,
+                     "shows": "a preview in the view (lit shading, not a matcap); in full, with beams, in Path Traced renders and Rendered View" },
         })
     }
 
@@ -575,6 +593,7 @@ impl Running {
         let background = colour(args, "background")?;
         let top = colour(args, "background_top")?;
         let fog_colour = colour(args, "fog_colour")?;
+        let mist_height = mist_height(args)?;
         let mut said = Vec::new();
         if flag(args, "clear_hdri") == Some(true) {
             self.act(Action::ClearHdri);
@@ -662,6 +681,10 @@ impl Running {
         }
         if let Some(c) = fog_colour {
             o.look.fog_color = c;
+        }
+        if let Some((v, note)) = mist_height {
+            o.look.fog_height = v;
+            said.extend(note);
         }
         self.redraw = true;
         Ok(json!({ "notes": said, "environment": self.environment_state() }).to_string())

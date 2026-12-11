@@ -566,7 +566,7 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         tip(
             theme::slider(ui, "Fog", &mut look.fog, 0.0..=1.0, percent),
             tips,
-            "Haze round the model, lit by the lights. The model's shadow cuts it into beams of light: put a light behind the model to see them. Shows in Path Traced renders.",
+            "Haze round the model, lit by the lights. The model's shadow cuts it into beams of light: put a light behind the model to see them. The view shows a preview of it; a Path Traced render shows it in full, beams and all.",
         );
         if look.fog > 0.0 {
             tip(
@@ -574,13 +574,19 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
                 tips,
                 "How far the fog reaches round the model, in model sizes. It thins out smoothly toward its edge.",
             );
+            let mist = |v: f32| if v >= 0.999 { "Whole Scene".to_owned() } else { percent(v) };
+            tip(
+                theme::slider(ui, "Mist Height", &mut look.fog_height, 0.0..=1.0, mist),
+                tips,
+                "How high the fog reaches. At the top it fills the whole scene. Lower, it sinks into a mist lying on the floor that thins out going up, so the model's base stands in mist and its top is clear. Works with the floor off too.",
+            );
             tip(
                 theme::slider(ui, "Glow Toward Lights", &mut look.fog_toward, 0.0..=0.95, percent),
                 tips,
                 "How much brighter the fog looks toward a light than away from it. High makes a bright halo and strong beams round a light behind the model.",
             );
             color_row(ui, "Fog Colour", &mut look.fog_color);
-            theme::hint(ui, "Fog shows in Render Picture with Path Traced lighting.");
+            theme::hint(ui, "The view shows a preview of the fog (not with a matcap). Render Picture with Path Traced lighting shows it in full, with beams of light.");
         }
         theme::heading(ui, "Bloom");
         theme::checkbox(ui, &mut look.bloom, "Enabled", ACCENT());

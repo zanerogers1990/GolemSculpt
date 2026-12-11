@@ -21,6 +21,7 @@ mod dof;
 pub mod env;
 mod envpick;
 mod floor;
+pub(crate) mod fog;
 mod ltc;
 pub mod lut;
 #[cfg(test)]
@@ -559,6 +560,9 @@ pub struct Renderer {
     /// The path tracing pass, the same way.
     path: Option<path::Path>,
     path_tried: bool,
+    /// The fog's preview over the viewport (fog.rs), made the first time
+    /// fog shows.
+    fog_view: Option<fog::FogView>,
     /// What the main pass reads in place of the rays' outputs while there
     /// are none.
     ray_none: wgpu::TextureView,
@@ -927,6 +931,7 @@ impl Renderer {
             rays_tried: false,
             path: None,
             path_tried: false,
+            fog_view: None,
             ray_none: device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some("no rays"),
@@ -1878,6 +1883,20 @@ impl Renderer {
             if floor {
                 pass.set_pipeline(&self.floor.pipe);
                 pass.draw(0..floor::VERTICES, 0..1);
+            }
+        }
+        // The fog's preview over what was drawn, before the post effects
+        // (fog.rs): lit shading only (never the matcap), and not over a
+        // traced picture, which has the fog itself. With no fog it is not
+        // drawn at all.
+        if lit && !path {
+            if let Some(uniform) = fog::view_uniform(&look, &globals.view_proj) {
+                let view = self.fog_view.get_or_insert_with(|| fog::FogView::new(gpu, HDR_FORMAT));
+                let out = match (sample, &targets.refine) {
+                    (1.., Some(buffers)) => &buffers.sample,
+                    _ => &targets.scene,
+                };
+                view.draw(gpu, encoder, out, &targets.depth, &uniform);
             }
         }
         // The sample into the average, which then stands in the scene's

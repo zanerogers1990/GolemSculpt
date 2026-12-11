@@ -155,6 +155,9 @@ override PT_GLOW_LIGHTS: bool = false;
 override PT_GLOW_NEAR: bool = false;
 // Fog round the model (look.fog).
 override PT_FOG: bool = false;
+// The fog laid low as a mist (Mist Height, look.fog_at.w): its amounts
+// along a line come from fog.wgsl. Without it the fog is the plain bell.
+override PT_MIST: bool = false;
 // Several samples to a pass (a burst, `cs_path`). A build of its own: a pass
 // that takes one sample then holds nothing for the others, and runs as fast
 // as it did before there were bursts.
@@ -1362,6 +1365,9 @@ fn pt_fog_line(o: vec3<f32>, d: vec3<f32>) -> PtFogLine {
 
 // How much of the light from `far` along `d` gets through the fog to `o`.
 fn pt_fog_through(o: vec3<f32>, d: vec3<f32>, far: f32) -> f32 {
+    if (PT_MIST) {
+        return exp(-fog_depth(o, d, far, look.fog, look.fog_at, look.fog_color.w));
+    }
     let line = pt_fog_line(o, d);
     let depth = line.amount * (pt_erf((far - line.middle) / line.scale) - pt_erf(-line.middle / line.scale));
     return exp(-max(depth, 0.0));
@@ -1370,6 +1376,9 @@ fn pt_fog_through(o: vec3<f32>, d: vec3<f32>, far: f32) -> f32 {
 // Where along `d` from `o` a ray scatters in the fog, by `u` in 0..1, as
 // often as light would there; below 0 when it gets `far` without.
 fn pt_fog_flight(o: vec3<f32>, d: vec3<f32>, far: f32, u: f32) -> f32 {
+    if (PT_MIST) {
+        return fog_flight(o, d, far, u, look.fog, look.fog_at, look.fog_color.w);
+    }
     let line = pt_fog_line(o, d);
     if (line.amount <= 1e-12) {
         return -1.0;

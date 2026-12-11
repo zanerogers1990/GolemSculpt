@@ -301,7 +301,7 @@ impl Motion {
 }
 
 /// The looks timed on every size: name and look setting (see `look::apply_spec`).
-const LOOKS: [(&str, &str); 9] = [
+const LOOKS: [(&str, &str); 10] = [
     ("lit", "matcap=off"),
     // The smallest shadow map (Shadow Detail: Fast).
     ("lit 512", "matcap=off,shadowmap=512"),
@@ -315,6 +315,8 @@ const LOOKS: [(&str, &str); 9] = [
     // Ray traced, as a render with Ray Traced on is: each orbit frame is one
     // sample's cost (render/ray.rs).
     ("lit rays", "matcap=off,rays"),
+    // Fog laid low as a mist, previewed over the picture (render/fog.rs).
+    ("lit fog", "matcap=off,fog=0.5,mistheight=0.4"),
 ];
 
 /// The usual options with refining off: a picture is drawn once, as in a

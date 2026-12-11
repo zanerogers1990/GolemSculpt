@@ -219,7 +219,7 @@ A glow lights what is round it: the Look's Glow layer, or a Glow material painte
 Zane said "start fog" on 2026-12-09. Fog is a Look setting under Lighting: Fog, Spread, Glow Toward Lights, Fog Colour (`Look::fog`, `fog_spread`, `fog_toward`, `fog_color`; `fog`, `fog_at`, `fog_color` in the look uniform). Only Path Traced renders show it, and the panel says so. The pass has a build with fog and one without (`PT_FOG`), so with fog off nothing changes.
 
 - **The fog**: a Gaussian bell round the middle of the scene, as wide as its half diagonal times Spread, so it has no edge to see.
-  - Its density is set so a line through the middle loses 2.0 x Fog² (optical depth). The square gives the slider room at the low end, where haze is: 0.2-0.4 is a haze, 1 is thick.
+  - Its density is set so a line through the middle loses 2.0 x FogÂ² (optical depth). The square gives the slider room at the low end, where haze is: 0.2-0.4 is a haze, 1 is thick.
   - Along a ray, the amount of fog comes out exactly with erf. Where a ray scatters is sampled by inverting it (`pt_fog_flight`, with erfinv), with no ray marching. How much gets through (`pt_fog_through`) is exact too.
 - **Lighting it**: where a ray scatters, every light is sampled. The phase is Henyey-Greenstein, with g = Glow Toward Lights, 0.5 by default. A shadow ray finds the model in the way, and that shadow cuts the haze into beams. Softboxes are MIS-weighted against the phase. The ray then goes on in a direction picked by the phase; that pick is the `picked_pdf` a softbox hit is weighed by. Rays that leave see the smoothed sky, as after a matte bounce.
 - **The model in fog**: the light reaching surfaces is thinned by the fog on the way (`pt_direct`). The camera sees the model fade into the fog by the free-flight sampling itself.
@@ -228,9 +228,9 @@ Zane said "start fog" on 2026-12-09. Fog is a Look setting under Lighting: Fog, 
 - **Speed**: at 512 samples, with the Intel denoiser, oni with fog renders clean in about 1.9 s.
 - **Not done**:
   - Glow lighting the fog straight. The glow reaches it only by bounces, so there is no halo round glowing lines; Bloom gives one.
-  - A viewport preview of the fog.
-  - Fog low by the floor (height falloff).
-- `--look fog=0.35,fogtoward=0.8,fogspread=1,fogcolor=0.95` for scripted pictures. The agent's `environment` command takes `fog`, `fog_spread`, `fog_toward_lights`, `fog_colour`.
+  - A viewport preview of the fog: done 2026-12-11, see "Ground mist and the fog preview" below (no beams in it).
+  - Fog low by the floor (height falloff): done 2026-12-11, Mist Height, same section.
+- `--look fog=0.35,fogtoward=0.8,fogspread=1,fogcolor=0.95,mistheight=0.4` for scripted pictures. The agent's `environment` command takes `fog`, `fog_spread`, `fog_toward_lights`, `fog_colour`, `mist_height`.
 
 ### Stage 2e: dark presets with strip lights
 
@@ -334,6 +334,37 @@ Built: light that goes under the surface, in Path Traced pictures and Rendered V
 - **Lighting studio presets:** one-click studio set-ups (softbox key + rim, product white, dark dramatic, outdoor HDRI), each a Look preset.
 - **Lens:** thin-lens depth of field in the path tracer (focus by clicking the model), replacing the post-effect blur for path-traced pictures.
 - **Turntable:** done, Stage 2l.
+
+### Ground mist and the fog preview (2026-12-11)
+
+Two of Stage 2d's "not done": fog that lies low by the floor, and seeing the fog in the ordinary viewport while it is set up.
+
+**Mist Height** (Look, Lighting, under Fog Spread; `Look::fog_height`, default 1, serde default so old files and presets are unchanged). At the top the slider reads "Whole Scene" and the fog is Stage 2d's bell, traced by the same build as before. Lower, the bell also thins out going up from the mist's level, the bottom of the scene (where the floor is; with the floor off the mist lies there too). Below that level it stays as thick as at the level, so a ray past the floor's faded edge, or under a floating model with no floor, goes on through mist rather than into an ever-thicker wall.
+
+- **The density**: bell x exp(-k (height - level)) above the level, the bell alone below. k = 30 (1 - Mist Height)^2 / the scene's height (at least a quarter of its half diagonal): at 0 it thins by e in a thirtieth of the scene's height, and it eases off toward the top so the last steps up to Whole Scene change little (`look::mist_rate`). The level and k travel in the two spare slots of the look uniform (`fog_color.w`, `fog_at.w`), set only with a mist.
+- **Some of the fog that sinks gathers in the mist** (`mist_gathered`, `MIST_GATHER` 0.5): the density is multiplied by the square root of (the fog in a line straight up through the middle with no mist, over that with it). With 0 the mist was the bottom of the bell only and too thin to read; with 1 (all of it) a low mist is a white wall. So Fog keeps meaning "how much fog" as the mist lowers.
+- **Exact along any line** (render/fog.wgsl): a Gaussian times a falling exponential is a Gaussian with its middle moved, so in each part of a line (above and below the level, split where it crosses) the fog met is erf differences, and where a ray scatters is that turned round, with no stepping. A low mist puts the moved middle far off the line, where erf is 1 in single precision, so the sums are done with the logarithm of erfc (Numerical Recipes' erfcc, good to 1.2e-7 of erfc however far out) and its inverse (Giles' erfinv as a first guess, erfc's tail far out, two Newton steps on the logarithm).
+- **One density everywhere**: everything that uses it goes through `pt_fog_through` and `pt_fog_flight` (how much light gets through, where a ray scatters; `pt_fog_direct`'s shadow rays and the glow aiming's dimming both call `pt_fog_through`), and under the build constant `PT_MIST` (`Variant::mist`) those two call fog.wgsl's `fog_depth` and `fog_flight`. Without a mist the build is the old one, line for line.
+- **Twin and tests** (render/fog.rs, the same sums on the processor): against the fog added up in 200,000 steps in double precision, for lines level at four heights (and against the closed form for a level line: the bell's own times exp(-k (h - level))), straight down to and past the floor, slanted, and k from 0 to 60; where a ray scatters meets the fog it should to 0.2%; erfc's logarithm against erfc added up, its inverse back to x out to x = 80; a mist with k = 400 stays finite. `look.rs` checks Whole Scene leaves the uniform as before and a lowered mist sits at the bottom of the scene.
+
+**Checked** (oni, Dramatic, Light Rotation 90 so the key is behind and above, 960 x 540, pictures in `D:\Sculptingapp2\target\w\fog\out\`):
+
+- Whole Scene against the build before (`render-batch` 05a0ebf), Fog 0.4, 256 samples, no denoiser: mean difference 0.0009-0.0018 of an 8-bit level, largest 5, 0.25-0.5% of pixels; two renders of the old build differ from each other by as much (0.0018, largest 8). 0.27-0.28 s against 0.28-0.29 s.
+- Low mist (`b-mist35.png`, `b-mist15.png`, Fog 0.6, Mist Height 35% and 15%, camera low at pitch 3): thick at the floor and thinning smoothly up, no band where it ends, the mask's shadow cut out of the lit mist under it, the head clear. `d-mist35-side.png` with the key from the side, `d-mist35-nofloor.png` with the floor off (a sea of mist under the floating mask). The face above the mist comes out 10% (15%) to 30% (35%) brighter than with no fog (`b-nofog.png`): light the lit mist sends back up, and some haze; the top of the horns is unchanged.
+- Rendered View shows the mist (`19-screenshot.png`).
+
+**The fog preview in the viewport** (render/fog.rs `FogView`, fog_view.wgsl). One pass over the drawn scene, after the viewport pass and before the post effects, while the Look has fog and the shading is lit: each pixel is dimmed by the fog between the eye and what its depth says it shows (the model, the floor met as the tracer meets it, fading at its edge, or the background far off; the four depth samples of an outline each counted), and the light the fog sends toward the eye is laid over it, premultiplied. That light is the sky's average (`pt_sky` all round) plus each light through Henyey and Greenstein's phase: a distant light as colour x pi, a softbox as its radiance x area x how far its face turns to the point / distance^2 (as the tracer's `pt_softbox_*`), at the point halfway into the fog seen, each dimmed once a frame on the processor by the fog between the fog's middle and the light. It uses the same amounts as the tracer (fog.wgsl), so Mist Height shows the same. Each refining sample gets it before it is folded in.
+
+- **Off is off**: with Fog at 0, or under the matcap (baked lighting, for sculpting), the pass is not drawn and its pipeline never made. `--render-shots` from this build and the one before: 120 pictures, largest difference 0. `--bench-render-ab` against the one before, 1M and 5M triangles, best of 3: every cell within the machine's swing either way (0.58x to 1.26x both ways in single cells, while other work was running; nothing new runs with no fog).
+- **Its cost**: a `lit fog` row in `--bench-render` (Fog 0.5, Mist Height 0.4). Back to back in the same run it was within the noise of `lit` (1M: 2.05 / 2.04 ms against 2.86 / 3.04; 5M: 5.60 / 4.98 against 4.78 / 5.02 for orbiting frames, the machine busy). It runs in every frame with fog, strokes included: dropping it while the picture moves would make the fog flash off and on with every stroke and orbit.
+- **The frame cache**: the preview reads only the look uniform, the camera and the depth, all already in `scene_key`.
+- **Painted and bare** get the same fog (it works on the finished pixels, not in the surface shaders): `d-painted-view.png`, a painted forehead.
+- **Against the Path Traced picture** (same settings, 960 x 540, preview pictures by Render Picture with Viewport lighting): `b-whole60.png` / `b-whole60-view.png` (Fog 0.6, Whole Scene), `b-mist35*.png` (Mist Height 35%), `b-mist15*.png` (15%), `d-mist35-side*.png` (key from the side). The fog itself agrees to a few levels in 8 bits: the background top-left 52 traced against 51 previewed (Whole Scene), the misty floor 50 against 50 (35%) and 55 against 55 (15%); the bright halo round a light behind the model matches. What differs: no beams or shadows in the preview (the mask's shadow in the mist, the dark under it, the light cut by the horns), so fog in the model's shadow comes out brighter; no light that scatters more than once, so thick fog is a little less coloured than traced; the haze over the lower model is a little stronger (the chin goes into the mist more). The model itself is brighter in the viewport than traced under Dramatic, with or without fog: that is the viewport's lighting, not the fog.
+- **Plain Render Picture and recordings** (Viewport lighting, and Ray Traced) now have the fog as the window shows it, the preview's pass being part of the raster picture they are made from (checked on still pictures; a recording was not made); Path Traced pictures, recordings and Rendered View trace it in full.
+
+**MCP**: `environment` takes `mist_height` (0 to 1; outside that it is brought in and the notes say so: "mist_height goes from 0 to 1: 2 was taken as 1."; not a number: refused by the catalogue, "mist_height should be a number."), and reports `fog.mist_height`, `fog.fills_whole_scene` and `fog.shows` (where the fog is seen). `--look mistheight=`. Checked live in a test copy.
+
+**Not done**: beams in the preview (the key's shadow map could give them by marching along the ray at rest); multiple scattering in the preview; the tooltips are in English only (the neighbouring fog tooltips are not translated either).
 
 ### Order
 

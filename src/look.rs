@@ -1769,6 +1769,10 @@ pub struct Look {
     /// The fog's colour: what it gives back of the light it scatters.
     #[serde(default = "fog_color")]
     pub fog_color: Rgb,
+    /// How high the fog reaches (Mist Height): 1 fills the whole scene, lower
+    /// lays it down by the floor as a mist that thins out going up.
+    #[serde(default = "fog_height")]
+    pub fog_height: f32,
     /// A thin film over the finish (not resin), as oil on water or the
     /// oxide on heat-blued steel and anodised titanium: its reflection takes
     /// on colours that shift with the angle. 0 none, 1 full.
@@ -1983,6 +1987,46 @@ fn fog_color() -> Rgb {
     [0.95, 0.95, 0.95]
 }
 
+fn fog_height() -> f32 {
+    1.0
+}
+
+/// How quickly the lowest mist (Mist Height at 0) thins going up: by e in
+/// every this-much-th of the scene's height.
+const MIST_STEEPEST: f32 = 30.0;
+
+/// How much of the fog that sinks into a mist gathers there, as a power of
+/// the share that sank: 0 none (the mist is only the bottom of the bell, and
+/// thin), 1 all of it (a dense bank). In between, a lowered mist thickens
+/// enough to read as mist without turning into a wall.
+const MIST_GATHER: f32 = 0.5;
+
+/// What the fog's density is multiplied by under a mist (`u` has the bell
+/// and the mist laid out, `fog[0]` not yet multiplied): the fog that sank, as
+/// the fog in a line straight up through the middle from the floor with no
+/// mist over that with it, to the power `MIST_GATHER`. 1 with no mist.
+fn mist_gathered(u: &LookUniform) -> f32 {
+    use crate::render::fog::{Shape, depth};
+    let shape = Shape::of(u);
+    let whole = Shape { at: [u.fog_at[0], u.fog_at[1], u.fog_at[2], 0.0], ..shape };
+    let from = Vec3::new(u.fog_at[0], shape.level, u.fog_at[2]);
+    let up = u.fog_at[1] - shape.level + 6.0 * u.fog[1];
+    let sank = depth(from, Vec3::Y, up, &whole) / depth(from, Vec3::Y, up, &shape).max(1e-12);
+    sank.max(1.0).powf(MIST_GATHER)
+}
+
+/// The mist's k (how quickly it thins going up, per world unit; 0 for the
+/// fog that fills the whole scene) for Mist Height `height` over a scene
+/// `tall` and `radius` (its half diagonal) across. It eases off toward the
+/// top of the slider, so the last steps up to Whole Scene change little.
+pub fn mist_rate(height: f32, tall: f32, radius: f32) -> f32 {
+    let low = 1.0 - clamp01(height);
+    if low <= 1e-4 {
+        return 0.0;
+    }
+    MIST_STEEPEST * low * low / tall.max(radius * 0.25).max(1e-3)
+}
+
 /// How thick the thickest fog is: the light lost on the way through its
 /// middle, as an optical depth (e to the minus this gets through). The
 /// slider gives this times its square, so the low end, where a haze is, has
@@ -2113,6 +2157,7 @@ impl Default for Look {
             fog_spread: fog_spread(),
             fog_toward: fog_toward(),
             fog_color: fog_color(),
+            fog_height: fog_height(),
             oil_slick: 0.0,
             oil_colour: oil_colour(),
             oil_swirl: oil_swirl(),
@@ -2710,6 +2755,13 @@ impl Look {
             u.fog_at = [middle.x, middle.y, middle.z, 0.0];
             let c = linear(self.fog_color.map(clamp01));
             u.fog_color = [c[0], c[1], c[2], 0.0];
+            // Mist Height: laid down from the bottom of the scene, where the
+            // floor is (with the floor off too).
+            u.fog_at[3] = mist_rate(self.fog_height, max.y - min.y, radius);
+            if u.fog_at[3] > 0.0 {
+                u.fog_color[3] = min.y;
+                u.fog[0] *= mist_gathered(&u);
+            }
         }
         if self.glow.on {
             u.glow = self.pack_glow(self.size_of(self.glow.reference, f));
@@ -2998,8 +3050,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// `backdrop` (a grey, 0 black to 1 white); `grain`, `sharpen` (0 to 1);
 /// `lacquer`, `lacquergloss`, `brushed` (0 to 1) and `brushedway`
 /// (follow_shape, straight, around);
-/// `fog`, `fogtoward` (0 to 1), `fogspread` (model sizes) and `fogcolor`
-/// (a grey, 0 to 1); `oil`, `oilcolour`, `oilswirl` (0 to 1);
+/// `fog`, `fogtoward` (0 to 1), `fogspread` (model sizes), `fogcolor`
+/// (a grey, 0 to 1) and `mistheight` (0 a low mist to 1 the whole scene); `oil`, `oilcolour`, `oilswirl` (0 to 1);
 /// `translucency`, `translucencydepth` (0 to 1) and `translucent` (skin, wax,
 /// jade or marble: the whole ready-made material);
 /// `hdri` (a file).
@@ -3057,6 +3109,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "fog" => look.fog = number.unwrap_or(0.0).clamp(0.0, 1.0),
             "fogspread" => look.fog_spread = number.unwrap_or(1.0).clamp(0.25, 6.0),
             "fogtoward" => look.fog_toward = number.unwrap_or(0.5).clamp(0.0, 0.95),
+            "mistheight" => look.fog_height = number.unwrap_or(1.0).clamp(0.0, 1.0),
             "oil" => look.oil_slick = number.unwrap_or(0.0).clamp(0.0, 1.0),
             "oilcolour" => look.oil_colour = number.unwrap_or(0.4).clamp(0.0, 1.0),
             "oilswirl" => look.oil_swirl = number.unwrap_or(0.5).clamp(0.0, 1.0),
@@ -3232,6 +3285,49 @@ mod tests {
         assert!((depth - FOG_DEPTH * 0.25).abs() < 1e-4, "{depth}");
         assert!((u.fog[1] - 48f32.sqrt() * 0.5 * fog_spread()).abs() < 1e-4, "the scene's half diagonal times the spread");
         assert!(u.fog_color[0] < look.fog_color[0], "the colour picker's grey, made linear");
+    }
+
+    #[test]
+    fn mist_height_fills_the_scene_until_lowered_and_lies_on_the_floor() {
+        // A file from before has none: the fog fills the scene as it did.
+        let mut look: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "fog": 0.5 })).unwrap();
+        assert_eq!(look.fog_height, 1.0);
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            orbit: 0.0,
+            scene_min: Vec3::new(-1.0, 0.5, -2.0),
+            scene_max: Vec3::new(3.0, 4.5, 2.0),
+            model_size: 4.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        let whole = look.uniform(&frame);
+        assert_eq!((whole.fog_at[3], whole.fog_color[3]), (0.0, 0.0), "the tracer's plain bell");
+        // Lowered: laid at the bottom of the scene, thinning faster the lower.
+        look.fog_height = 0.5;
+        let half = look.uniform(&frame);
+        assert_eq!(half.fog_color[3], 0.5, "at the floor's height");
+        assert!(half.fog_at[3] > 0.0);
+        look.fog_height = 0.0;
+        let low = look.uniform(&frame);
+        assert!((low.fog_at[3] - MIST_STEEPEST / 4.0).abs() < 1e-4, "by e in a thirtieth of the scene's height");
+        assert!(low.fog_at[3] > half.fog_at[3]);
+        // The rest of the fog is as it was, but thicker: some of what sank
+        // gathers in the mist.
+        assert_eq!((&low.fog[1..], &low.fog_at[..3]), (&whole.fog[1..], &whole.fog_at[..3]));
+        assert!(low.fog[0] > half.fog[0] && half.fog[0] > whole.fog[0]);
+        assert!((mist_gathered(&whole) - 1.0).abs() < 1e-6, "nothing gathers with no mist");
+        // Easing off toward Whole Scene: nearly nothing at the top.
+        assert!(mist_rate(0.99, 4.0, 3.0) < 1e-3);
+        assert_eq!(mist_rate(1.0, 4.0, 3.0), 0.0);
+        // A flat scene keeps the mist a sensible height.
+        assert!(mist_rate(0.0, 0.0, 2.0).is_finite());
     }
 
     #[test]

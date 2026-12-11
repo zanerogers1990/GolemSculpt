@@ -130,7 +130,7 @@ pub static COMMANDS: &[Command] = &[
         name: "environment",
         area: "look",
         about: "The backdrop and the world round the model: an HDRI picture that lights and reflects, the gradient \
-                or plain background, the shadow floor, and fog (Path Traced renders only). Only what is given changes.",
+                or plain background, the shadow floor, and fog or a low mist (Mist Height; previewed in the view, in full with beams in Path Traced renders). Only what is given changes.",
         settings: &[
             text("hdri", "The full path of an .hdr, .exr, .png or .jpg environment picture to light the scene with. Never opens a file box."),
             flag("hdri_on", "Light with the HDRI (once one is loaded)."),
@@ -149,10 +149,11 @@ pub static COMMANDS: &[Command] = &[
             number("floor_shadow", "How dark the model's shadow on the floor gets, 0 to 1."),
             number("floor_reflection", "How strongly the floor reflects the model, 0 to 1."),
             number("floor_blur", "How blurred the reflection is, 0 (a mirror) to 1."),
-            number("fog", "Haze round the model, lit by the lights and cut into beams by the model's shadows, 0 (none) to 1 (thick). Shows only in Path Traced renders; 0.2 to 0.4 is a haze. Beams show best with a light behind the model."),
+            number("fog", "Haze round the model, lit by the lights and cut into beams by the model's shadows, 0 (none) to 1 (thick). The view shows a preview (lit shading only, no beams); Path Traced renders and Rendered View show it in full. 0.2 to 0.4 is a haze. Beams show best with a light behind the model."),
             number("fog_spread", "How far the fog reaches round the model, in model sizes, 0.25 to 6."),
             number("fog_toward_lights", "How much brighter the fog is looking toward a light, 0 (same every way) to 0.95 (a bright halo and strong beams)."),
             Setting { name: "fog_colour", kind: Kind::Colour, about: "The fog's colour, [red, green, blue] each 0 to 255, or \"#rrggbb\"." },
+            number("mist_height", "Mist Height: how high the fog reaches, 1 (the default) fills the whole scene, lower lays it down as a mist on the floor that thins out going up (0 the lowest, hugging the floor). The mist lies at the bottom of the scene with the floor off too. Numbers outside 0 to 1 are brought into it."),
         ],
     },
     Command {
