@@ -264,7 +264,7 @@ impl Running {
             failed += u32::from(!ok);
         };
         let done = match self.ui_demo.lights {
-            true => self.ui_demo_lights_step(play.step, &mut expect),
+            true => self.ui_demo_lights_step(play.step, event_loop, &mut expect),
             false => self.ui_demo_step(play.step, &mut expect),
         };
         play.failed += failed;

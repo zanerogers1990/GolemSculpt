@@ -60,7 +60,8 @@ pub(super) struct Mark {
 
 impl Mark {
     pub(super) fn of(history: &History, scene: &Scene, tools: &Tools) -> Mark {
-        let (undo, redo) = history.steps();
+        // The model's steps: a step of the lights is a change to the look, which does not count (history/lights.rs).
+        let (undo, redo) = history.model_steps();
         Mark { history: (history.edits, undo, redo), kept: kept_print(scene, tools) }
     }
 

@@ -728,6 +728,8 @@ impl Running {
         look.hdri.failed = false;
         look.hdri.status = "No HDRI loaded.".into();
         self.doc.opts.look = look;
+        // The scene's own lights are where undo of the lights starts from: taking them on is no change to undo (app/lights/undo.rs).
+        self.lights_rebase();
         match path {
             Some(path) if saved_picture_is_there(&path, Path::is_file) => self.load_hdri(path),
             Some(path) => {
@@ -1034,6 +1036,8 @@ impl Running {
     pub(super) fn put_in_place(&mut self, saved: io::SavedScene, file: FileState) -> (usize, io::Details) {
         // Unsaved work is about to be one Undo away and nowhere else.
         self.recovery_before_replacing();
+        // A change to this scene's lights that has no undo step yet gets it before the scene is put aside (app/lights/undo.rs).
+        self.lights_step_now();
         let count = saved.objects.len();
         (self.files.repaired_on_open, self.files.left_out_on_open) = (saved.repaired, saved.left_out);
         self.files.lost_on_open = saved.lost;

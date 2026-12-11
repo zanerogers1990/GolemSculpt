@@ -82,8 +82,12 @@ impl Running {
         })
     }
 
-    fn lights_reply(&self, said: Vec<String>) -> Result<String, String> {
+    fn lights_reply(&mut self, said: Vec<String>) -> Result<String, String> {
         let mut notes = said;
+        // What the command changed of the lights is one undo step, made now so that the answer can name it (app/lights/undo.rs).
+        if let Some(step) = self.lights_step_now() {
+            notes.push(format!("One undo step: {step}."));
+        }
         if self.doc.opts.matcap_on {
             notes.push("A matcap carries its own lighting: matcap with on false shows these lights.".into());
         }
@@ -265,6 +269,6 @@ impl Running {
         let at = self.light_named(args)?;
         let gone = self.doc.opts.look.own.remove(at).ok_or("There is no such light.")?;
         self.redraw = true;
-        self.lights_reply(vec![format!("Removed {}. lights with put_back true brings it back.", gone.name)])
+        self.lights_reply(vec![format!("Removed {}. undo, or lights with put_back true, brings it back.", gone.name)])
     }
 }

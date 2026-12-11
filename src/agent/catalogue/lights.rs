@@ -60,7 +60,9 @@ pub static COMMANDS: &[Command] = &[
                 viewport, Rendered View, and ray traced and path traced pictures, where every light casts its own \
                 shadow (the plain viewport draws one shadow: the first light's, or the one change_light's viewport_shadow chose). The preset stays as what is \
                 round them: its soft light from the sky and ground, and how dark shadows get. lighting still sets \
-                brightness, rotation, shadows and softboxes for all of them.",
+                brightness, rotation, shadows and softboxes for all of them. Every change to your lights is one undo \
+                step, named for what it was (the answer says so, and get_state's undo_next names the step undo would \
+                take back): undo puts the lights back as they were, redo brings the change again.",
         settings: &[
             choice("use", &["preset", "own"], "Light the model with the preset's lights, or with your own. Your own are kept while the preset is in use."),
             flag("copy_preset", "True replaces your lights with a copy of the lighting preset's as they stand now (three, or five with five_point)."),
@@ -87,7 +89,7 @@ pub static COMMANDS: &[Command] = &[
     Command {
         name: "remove_light",
         area: "look",
-        about: "Take one of your own lights out of the list. lights with put_back true brings the last one removed back.",
+        about: "Take one of your own lights out of the list. undo brings it back, and so does lights with put_back true (the last one removed).",
         settings: &[LIGHT],
     },
 ];

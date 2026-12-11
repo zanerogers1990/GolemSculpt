@@ -20,6 +20,10 @@ use glam::Vec3;
 
 use super::{clamp01, linear, softbox, Frame, Look, LookUniform, Rgb, ShadowFit, MAX_BRIGHTNESS, MAX_LIGHTS, SOFTBOX_DISTANCE};
 
+// The lighting as an undo step keeps it.
+mod lighting;
+pub use lighting::Lighting;
+
 /// The most lights there can be: what the shaders have room for.
 pub const MOST: usize = MAX_LIGHTS;
 /// The top of a light's Brightness slider (a preset's key is about 1.5).

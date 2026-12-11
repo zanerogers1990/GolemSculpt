@@ -58,6 +58,8 @@ use crate::sculpt::Brush;
 use assets::Assets;
 pub use overlay::{Cursor, brush_wheel_ring, brush_wheel_tile};
 pub use lights::ring as lights_ring;
+/// Where a control of the Lighting card's My Lights is, for the interface's self-check.
+pub use lights::place as lights_place;
 /// The brush's size as the Size slider shows it, for the S key's readout.
 pub use brush_size::shown as brush_size_shown;
 /// The Brushes card's controls, for the interface's self-check.
