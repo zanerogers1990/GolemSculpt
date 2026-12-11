@@ -211,7 +211,14 @@ impl Running {
         json!({
             "finish": finish_word(look.finish), "preset": preset_now(look, look.finish),
             "matcap_on": o.matcap_on,
-            "glow": { "on": look.glow.on, "preset": glow, "cast_light": look.glow_cast },
+            "glow": {
+                "on": look.glow.on, "preset": glow, "cast_light": look.glow_cast,
+                // Of the last path-traced picture, if a glow was painted on
+                // it: "small" (aimed at as a light), "wide" (left to the
+                // bounces) or "none" (nothing painted glows in the picture).
+                "painted": self.renderer.painted_glow().map(crate::render::GlowReach::word),
+                "painted_check_ms": self.renderer.painted_glow_took().map(|t| (t.as_secs_f64() * 1e4).round() / 10.0),
+            },
             "metallic": look.metallic, "smoothness": o.smoothness,
             "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
             "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,

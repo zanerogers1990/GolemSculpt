@@ -328,6 +328,82 @@ Built: light that goes under the surface, in Path Traced pictures and Rendered V
 - **MCP.** `finish` takes `translucent` (skin, wax, jade, marble), `translucency`, `translucency_depth`, `translucency_colour`; `look_info` reports them, whether they show on the finish in use, and lists the ready-made ones. `--look` takes `translucent=`, `translucency=`, `translucencydepth=`.
 - **Not done.** The lure plastic keeps its own thickness trick (Translucency adds to it). Not checked by eye: painted objects with Translucency (their build compiles and runs on the card).
 
+### Stage 2p: a painted glow's reach, told before the first sample (2026-12-11)
+
+Stage 2c left a cost behind. Any picture with a Glow material painted on took the build of the pass that aims at glows from surfaces and the fog (`PT_GLOW_NEAR`), and only on the card, sample by sample, did `pt_glow_small()` find that a glow spread wide is not aimed at. Such a picture ran a fifth to a third slower than with Cast Light at 0, for nothing: in that shader every place a ray is sent from slows the whole pass, reached or not.
+
+Now how far the glows reach is told before the picture's first sample (`render/path/reach.rs`), and the picture takes the build that suits it.
+
+- **How it is told.** The table of glowing triangles is made ahead, by its two passes alone, and its last two rows are read back (32 bytes: all the light, and the two sums the shader's own test reads). `GlowReach::of` is `pt_glow_on` and `pt_glow_small` number for number; a test reads the constants out of path.wgsl so the two cannot drift apart. The table's passes depend on the palette, the finish and the Look's glow and on nothing else of a build (a test walks their calls in naga and holds them to that), so they are made on their own, and `ready` takes the same pair for the build.
+- **What it picks.** `none` (a Glow material in the palette, nothing of it lit in the picture): the build without aiming. `small` (eyes, runes): the build that aims, exactly as before. `wide`: without a floor the build without aiming, the very one Cast Light 0 takes; with a floor the one whose floor alone aims (`PT_GLOW_LIGHTS` without `PT_GLOW_NEAR`), so the pool of light under the model stays.
+- **When.** Once each time the table has to be made again (the objects, the paint, the palette or the glow's settings changed: the table's own key), never while samples add up; the answer is kept with the tracer from picture to picture. It waits for the card: 3 to 13 ms on the Oni (2.1 million triangles painted), 21 ms the first time. `trace` then finds the table made and does not make it twice.
+- **The picture is the same.** In the aiming build the shader's own test had switched the aiming off for a wide glow; the other builds are that build with the unreached code left out. Nothing starts again when the build changes: the build is no part of what a picture is (`scene_key`).
+- **Rendered View does not hitch.** Making a build takes seconds, and the view stands still meanwhile. So the view never has a build made that it would not have had before: while the one wanted is not made and the one that aims is, that one goes on drawing (`Path::build_for`), the same picture only slower, until a render has made the other. A render always takes the build wanted. The first sample after the reach is told goes alone, by the build for bursts where the render uses them (told to take one sample), so no build is made for that one sample. Painting with Rendered View on: after each of three wide strokes the view was at 256 samples again in 0.3 to 0.5 s, and showed the new paint.
+- **MCP.** `finish` and `look_info` report `finish.glow.painted`: `"small"`, `"wide"`, `"none"`, or null when the last path-traced picture had no painted glow that casts light; `painted_check_ms` is how long the telling took.
+
+Measured on the Oni at 1280 x 720, 8192 samples, no denoiser and no Stop When Clean, in seconds; Cast Light 0 and 1 by turns, three of each back to back, the middle one given. "Before" is the commit this started from.
+
+| Picture | Before, Cast Light 0 | Before, Cast Light 1 | Now, Cast Light 0 | Now, Cast Light 1 |
+|---|---|---|---|---|
+| Wide painted glow (the upper head), no floor | 3.85 | 4.57 (19% slower) | 3.84 | 3.84 (the same) |
+| Wide painted glow, floor | 6.74 | 11.63 | 6.85 | 10.86 (7% quicker than before) |
+| Small painted glow (the eyes), no floor | 4.09 | 6.76 | 3.81 | 6.30 |
+| Small painted glow, floor | 7.35 | 12.22 | 6.62 | 12.00 |
+
+The small glow's rows are the same build before and now; they were timed in separate sittings, and what differs is the machine's swing. With Cast Light at 0, or no Glow material in the palette, nothing here runs. The pictures against the ones before, as RMS in 8-bit levels at 8192 samples: wide without a floor 0.015 (two runs of one build differ by 0.014); wide with a floor 0.25, where one such picture's own grain is 0.29 (the build without aiming draws its random numbers in another order: another sample set, not another picture; the worst 16-pixel area's average moved 0.08 of a level); small 0.04 without a floor and 0.11 with. No pixel differed by more than 3 levels.
+
+Not done: builds are still made on the interface thread, so the view goes over to the quicker build only once a render has made it; made on a worker, it could go over by itself. The Look's own glow is as it was (it is always spread, and aims only from the floor). Later the same day: the table's passes bound what the scene's rays meet though they send none, and in the first frame after a scene opened that was not yet built, so the card refused the table once (a warning in the log) and that one picture took the aiming build. They now bind an empty one of their own.
+
+### Stage 2q: Stop When Clean and the picture the denoiser gives (2026-12-11)
+
+Stages 2i and 2o left this open: an area is judged by a fixed allowance for the denoiser and not by what the denoiser makes of it, and fog and Translucency were thought to stop late for that. It was measured before anything was built, and the answer is narrower than expected.
+
+**What was measured.** Oni at 1280 x 720 in nine set-ups (the table below), each with both denoisers: a 16,384-sample denoised picture as the reference, Stop When Clean pictures with a cap of 4096, and pictures of a fixed 64, 100, 156, 243, 378 and 590 samples. Error is the RMS difference from the reference in 8-bit levels, over the whole picture and over each 16-pixel area.
+
+**What it showed.** With the built-in denoiser the rule was not late. The error of the finished picture falls with the samples nearly as the grain does (Jade, whole picture: 3.00 at 64 samples, 2.10 at 156, 1.46 at 378, 1.21 at 590), so an area given fewer samples comes out measurably worse: the filter averages grain, it does not make detail. Letting each area stop at the first of the fixed counts that leaves it within a quarter of a level of what the rule leaves it (a judge that knows the reference; it cannot see past 590 samples) would have taken fog from 353 samples on average to 297, Jade from 719 to 710, Skin from 331 to 313. The halved allowance for Translucency (`CLEAN_UNDER`, stage 2o) is what makes Jade take 719 samples where Intel's takes 338, and it buys what it costs: 0.74 against 0.93. With Intel's denoiser the same judge finds one thing: fog, 353 samples to 125. Its picture of open fog hardly changes after the first hundred samples (areas the rule gave 200 to 600 samples: 1.25 levels out at 64 samples, 0.89 at the 452 they took). Jade 339 to 301, Skin 124 to 108, clay 114 to 98: nothing worth a rule.
+
+**What was built** (`render/path/settle.rs`, `CLEAN_CALM` and the constants beside it in `app/still.rs`). For a picture bound for Intel's denoiser, each look at the noise also runs the built-in filter over the picture as it stands (`Denoiser::filter`, its passes without the last step) and compares the result with the one kept from the look before. How far it moved while the samples grew by a quarter says how far it is from where it settles (a move of `m` between `n0` and `n` samples: `m` squared over `1/n0 - 1/n` for one sample, over `n` for the picture), measured as the grain is, against the square root of the brightness, with the worst 4-pixel square of an area standing for it. An area is clean when its grain is within the allowance, as before; or when it is plain (what the camera's rays first met there is one flat face of one colour, or nothing: open fog before the backdrop, a bare floor), its denoised picture has been compared three times and is within 0.03 of settled, and all but the usual few of its pixels are within twice the allowance for grain (so never fewer than a quarter of the samples it took before). Nothing can take more samples than it did. The built-in filter stands in for Intel's because Intel's takes about a tenth of a second longer than it for a picture this size (clay: 0.55 s against 0.42), more at every look than the looks could save.
+
+With the built-in denoiser, and with Denoise off, the rule is as it was: the same code runs. (An average that differs by one sample between the columns below differed so from run to run before: how many samples a pass holds goes by the clock.)
+
+**Old rule against new** (Stop When Clean, cap 4096; the seconds are from two sittings on a machine other sessions were using, and swing by a fifth; the back-to-back timing is below):
+
+| Scene | Denoiser | Samples: old, new (average; all 64 to 4096 by area but where said) | Seconds: old, new | Error, whole picture: old, new | 99th area of 100: old, new | Worst area: old, new |
+|---|---|---|---|---|---|---|
+| Clay | Intel's | 114, 114 | 0.55, 0.66 | 0.78, 0.78 | 2.37, 2.37 | 3.32, 3.32 |
+| Clay | built-in | 114, 114 | 0.42, 0.50 | 0.82, 0.82 | 2.54, 2.54 | 4.91, 4.91 |
+| Metal (Antique Gold) | Intel's | 116, 116 | 0.56, 0.79 | 1.10, 1.10 | 3.46, 3.45 | 4.54, 4.54 |
+| Metal (Antique Gold) | built-in | 116, 116 | 0.44, 0.51 | 1.16, 1.16 | 3.46, 3.45 | 4.79, 4.79 |
+| Resin (Emerald) | Intel's | 624, 624 | 5.51, 5.38 | 4.41, 4.41 | 18.96, 19.31 | 44.30, 44.30 |
+| Resin (Emerald) | built-in | 624, 624 | 5.07, 5.59 | 5.03, 5.02 | 20.94, 20.77 | 43.37, 43.37 |
+| Fog with light shafts | Intel's | 352, 246 | 1.18, 1.17 | 0.98, 0.99 | 2.78, 2.79 | 5.17, 6.41 |
+| Fog with light shafts | built-in | 352, 352 | 1.09, 1.24 | 1.80, 1.80 | 4.01, 4.01 | 6.02, 6.02 |
+| Fog before a backdrop full of detail | Intel's | 185, 173 | 1.46, 1.29 | 0.98, 0.99 | 2.49, 2.49 | 6.07, 6.70 |
+| Fog before a backdrop full of detail | built-in | 184, 185 | 1.30, 1.22 | 1.45, 1.45 | 3.25, 3.25 | 5.09, 5.09 |
+| Translucency: Jade | Intel's | 338, 338 | 2.47, 2.57 | 0.93, 0.93 | 2.84, 2.84 | 4.76, 4.76 |
+| Translucency: Jade | built-in | 719, 719 | 4.57, 4.69 | 0.74, 0.74 | 2.23, 2.23 | 5.82, 5.81 |
+| Translucency: Skin | Intel's | 124, 124 (64 to 3508) | 1.42, 1.48 | 1.10, 1.10 | 3.26, 3.27 | 4.39, 4.40 |
+| Translucency: Skin | built-in | 330, 331 | 2.86, 3.16 | 0.88, 0.88 | 2.57, 2.58 | 3.49, 3.49 |
+| Small painted glow, floor, moody | Intel's | 81, 81 | 0.79, 0.86 | 0.97, 0.97 | 3.63, 3.62 | 5.30, 5.28 |
+| Small painted glow, floor, moody | built-in | 81, 81 | 0.64, 0.67 | 1.17, 1.17 | 4.23, 4.23 | 6.55, 6.55 |
+| Moody (charcoal clay) | Intel's | 84, 84 | 0.47, 0.53 | 0.87, 0.87 | 3.55, 3.55 | 5.93, 5.93 |
+| Moody (charcoal clay) | built-in | 84, 84 | 0.35, 0.37 | 0.88, 0.88 | 3.45, 3.45 | 6.90, 6.90 |
+
+Timed back to back with Intel's denoiser, unchanged build, new, unchanged, new, four renders each, medians in seconds: fog 1.19, 1.07, 1.18, 1.08 (a tenth quicker for 30% fewer samples: most of such a render's time is the handful of areas that run to the cap, which nothing here touches); fog before the detailed backdrop 1.31, 1.25, 1.31 (the fourth sitting was disturbed: 1.37 then three at 2.10); clay 0.52, 0.53, 0.52, 0.52.
+
+In the fog picture 36% of the areas stopped earlier; their error went from 0.37 to 0.42 of a level on average, and the worst of them from 0.70 to 0.91. The areas whose number rose most (the fog straight above the head, 4.9 to 6.4 levels at a brightness of 180) took all 4096 samples under both rules: Intel's filter reads its neighbours, which are now a little grainier. In the other scenes a handful of areas stop earlier (0.1 to 0.3% of the 3600: a floor's reflection, a flat patch of the model); the most any of them lost is 0.9 of a level (Emerald resin, a dark area under the head, 3.66 to 4.56).
+
+**What the looks cost.** A look was about a hundredth of a second before (most of it waiting for the card to finish the samples sent ahead) and is the same now within what can be measured: over the nine scenes a picture's 19 looks took 107 to 268 ms in all under the old rule and 98 to 242 ms under the new, and for the Intel-bound pictures, the only ones whose looks changed, 107 to 261 ms before and 125 to 233 ms now. What the filter's passes add is lost in the swing from sitting to sitting; clay, where nothing else changed, renders in the same 0.52 s. `render_picture`'s answer now ends with how many looks there were and how long they took in all.
+
+**What was seen**, zoomed in four or five times, reference, old and new side by side: the fog above the head (the area with the largest rise) is a smooth gradient in all three, and old and new cannot be told apart; the white and dark lines of the backdrop behind the fog are as sharp in the new picture as in the old, in an area that went from 477 samples to 128; the dark floor under the fog, brightened twice over, shows the same faint unevenness in old and new (a quarter of a level between areas in both); Jade's reflection in the floor, brightened four times, is the same but for a few specks at the bottom edge.
+
+**Tried and left out.**
+
+- The same rule for every area and both denoisers, at three settings of how settled is settled enough (0.02, 0.03 and 0.04 for the built-in filter; half as much again for Intel's). Samples on average, then error of the whole picture, old rule first: fog with Intel's 352, 186, 128, 110 and 0.98, 1.07, 1.19, 1.26; fog with the built-in 352, 292, 186, 139 and 1.80, 1.89, 2.20, 2.45; Jade with the built-in 719, 631, 401, 266 and 0.74, 0.77, 0.99, 1.28; Skin with the built-in 330, 328, 254, 163 and 0.88, 0.88, 0.98, 1.23; Emerald resin with Intel's 624, 618, 571, 486 and 4.41, 4.42, 4.78, 5.31. Every sample saved is paid for in error, at about the rate a looser allowance for grain would charge. The measure itself is the weak part: where the filter reaches wide, an area's denoised light moves as one, so a look gives one number per area and three looks do not make a steady estimate. With the built-in denoiser, even kept to plain areas, dark patches of floor in the fog closed at 101 samples that the old rule gave 477, and came out 3.7 levels wrong where they had been 1.6. Intel's does not mind: the same early areas come out within a level under it.
+- Plain areas given a looser allowance without the comparing (Intel's; two, three and four times the allowance): fog 352 to 221, 212 and 211, as much as with it; but at three times a floor reflecting Emerald resin closed early too and one area went from 4.2 levels to 9.2 (13.1 at four times). The comparing is what keeps a reflection open, and twice the allowance is where the rule now stops trusting it.
+
+Not done: the built-in filter can say how unsure its own result is (it carries a variance through its passes), which would be a steadier judge than comparing looks; as it stands that number is far too small where the filter reaches wide (the passes' taps overlap and it treats them as apart), and nothing above suggests the built-in denoiser has samples to give back. Recordings and Rendered View are as they were: neither uses Stop When Clean's looks. A real HDRI behind fog was not tried (none is in the repository); the backdrop in the table is a picture of lines and discs made for the purpose. The tooltip's new last sentence is in English only.
+
 ### Stage 4: KeyShot-style Render mode
 
 - **Live path-traced view:** done, Stage 2j.

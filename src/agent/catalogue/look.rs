@@ -43,7 +43,11 @@ pub static COMMANDS: &[Command] = &[
         name: "look_info",
         area: "look",
         about: "What the look is now (finish and its preset, lighting, environment, effects, matcap) and what can \
-                be chosen: the matcaps, the preset names of each finish and of the glow, the lighting presets.",
+                be chosen: the matcaps, the preset names of each finish and of the glow, the lighting presets. \
+                finish.glow.painted says how a glow painted on as a material fared in the last path-traced picture: \
+                \"small\" (a small part of the scene: aimed at as a light), \"wide\" (spread over much of it: left to \
+                the bounces, which light as well for less) or \"none\" (nothing painted glows in the picture); \
+                painted_check_ms is how long finding that out took the last time the paint, the objects or the glow changed.",
         settings: &[],
     },
     Command {
@@ -218,7 +222,7 @@ pub static COMMANDS: &[Command] = &[
             flag("path_traced", "Trace all the light, every bounce, as Blender's Cycles does (slowest, most real; implies ray_traced). Off with ray_traced on gives the quicker ray traced picture. Default: the card's setting."),
             flag("denoise", "With path_traced: smooth away the grain left once the samples are in, keeping edges and detail sharp (a clean picture from far fewer samples). Default: the card's setting (on)."),
             flag("intel_denoiser", "With denoise: use Intel's Open Image Denoise (cleaner, glass included; a moment slower) where its files are beside the app, the built-in denoiser otherwise. Default: the card's setting (on)."),
-            flag("stop_when_clean", "With path_traced: work area by area, each part of the picture taking samples only until it is clean enough (samples are then the most any part takes), so the simple parts finish early and the time goes to the hard ones. The answer says how many samples the areas took. Default: the card's setting (on)."),
+            flag("stop_when_clean", "With path_traced: work area by area, each part of the picture taking samples only until it is clean enough (samples are then the most any part takes), so the simple parts finish early and the time goes to the hard ones. With Intel's denoiser to come, a plain part (open fog before the backdrop or a bare floor) is also clean once its denoised picture has stopped changing. The answer says how many samples the areas took, and how many times and for how long the picture was looked at. Default: the card's setting (on)."),
             flag("sample_map", "With path_traced and stop_when_clean: also save a grey picture of how many samples each area took (black few, white all of them), beside the render as \"<name> samples.png\"; the answer gives its path. Shows where the hard parts of a picture are."),
             text("path", "The full path of the .png to write on this computer's own drives. Default: a new name in Pictures\\Sculpt."),
         ],
