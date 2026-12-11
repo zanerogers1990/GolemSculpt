@@ -117,6 +117,10 @@ pub(super) struct Reach {
     out: Option<wgpu::TextureView>,
     /// Where the table's last rows are read back from.
     read: Option<wgpu::Buffer>,
+    /// Bound where the pass's rays go: the table's passes send none. One of
+    /// its own, empty, since what the scene's rays meet may be built only in
+    /// this frame's work, which goes to the card after the table's.
+    rays: Option<wgpu::Tlas>,
     /// How long the last telling took, the card's work and the wait for it.
     pub(super) took: Option<std::time::Duration>,
 }
@@ -288,7 +292,6 @@ impl Path {
         &mut self,
         gpu: &Gpu,
         inputs: &Inputs,
-        scene: &wgpu::Tlas,
         params: &PathParams,
         variant: Variant,
         paint: Option<PaintInputs>,
@@ -356,6 +359,20 @@ impl Path {
             })
             .clone();
 
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path glow") });
+        if self.reach.rays.is_none() {
+            let rays = device.create_tlas(&wgpu::CreateTlasDescriptor {
+                label: Some("path glow token"),
+                max_instances: 1,
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                    | wgpu::AccelerationStructureFlags::ALLOW_RAY_HIT_VERTEX_RETURN,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            });
+            encoder.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), std::iter::once(&rays));
+            self.reach.rays = Some(rays);
+        }
+        let rays = self.reach.rays.clone()?;
+
         let glow = [tris as u32, blocks as u32, objects as u32, 1];
         gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&PathParams { glow, ..*params }));
         let pool = self.pool.as_ref()?;
@@ -382,14 +399,14 @@ impl Path {
             entries: &shared,
         });
         // The pass's own group, with stand-ins where the table's passes read
-        // and write nothing: the picture (6), its sums (7, the glow table's
+        // and write nothing: what rays meet (0), the picture (6), its sums (7, the glow table's
         // own stand-in, free while the table itself is bound) and its areas
         // (15).
         let group_own = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("path glow"),
             layout: &self.own,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: scene.as_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: rays.as_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: pool.normals.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: pool.curv.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: pool.corners.as_entire_binding() },
@@ -419,7 +436,6 @@ impl Path {
                 wgpu::BindGroupEntry { binding: 15, resource: self.paint_token.as_entire_binding() },
             ],
         });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path glow") });
         // As `trace` lays the two passes out: a group a block of triangles,
         // over two sides when one cannot hold them; then the blocks.
         let across = blocks.min(MOST_GROUPS);
@@ -437,6 +453,7 @@ impl Path {
         let sent = gpu.queue.submit([encoder.finish()]);
         if let Some(e) = pollster::block_on(scope.pop()) {
             log::warn!("the glows' reach could not be told: {e}");
+            self.reach.rays = None;
             return None;
         }
         let slice = read.slice(..);

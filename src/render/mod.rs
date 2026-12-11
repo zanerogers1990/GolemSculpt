@@ -1877,7 +1877,7 @@ impl Renderer {
                     // table is made from is with the card, and the build it
                     // asks for (untold, the one that aims, as it used to be).
                     let paint = (variant.paint != 0).then(|| self.painted.path_inputs());
-                    glow_reach = tracer.settle_glow(gpu, &inputs, scene, &params, variant, paint, || self.painted.path_part());
+                    glow_reach = tracer.settle_glow(gpu, &inputs, &params, variant, paint, || self.painted.path_part());
                     variant.burst = burst_asked;
                     if let Some(reach) = glow_reach {
                         variant = tracer.build_for(reach, variant, floor, self.picture);
