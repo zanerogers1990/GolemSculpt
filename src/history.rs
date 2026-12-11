@@ -10,6 +10,11 @@
 //! Mesh steps remember which mesh they belong to, so undo can bring that
 //! mesh back to hand before stepping.
 //!
+//! A change to the lights the user placed is a step too (`Edit::Lights`), so
+//! that Undo takes it in its turn among the others. It is no change to the
+//! model: it keeps no mesh and no list, its own routines record and step it,
+//! and it is not counted as an edit (history/lights.rs).
+//!
 //! An object-list step holds no mesh. The mesh of an object that was deleted,
 //! joined into another or opened over stays parked in the scene, which owns
 //! every mesh, for as long as a step's list still shows it (`keeps_mesh`).
@@ -44,6 +49,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::io::Details;
+use crate::look::lights::Lighting;
 use crate::mesh::groups::GroupsStep;
 use crate::mesh::layers::LayersStep;
 use crate::mesh::paint::PaintStep;
@@ -52,6 +58,7 @@ use crate::mesh::{Mesh, StrokeDelta, VisibilityDelta};
 use crate::scene::{Object, Scene, SceneState};
 
 mod cap;
+mod lights;
 
 /// The newest steps the memory cap leaves alone until undo holds twice the cap.
 const RECENT: usize = 3;
@@ -81,6 +88,11 @@ pub enum Edit {
     Paint(Box<PaintStep>),
     /// The object list on the other side of this step.
     Scene(Box<SceneState>),
+    /// The lights the user placed, as they were on the other side of this
+    /// step (look/lights/lighting.rs). It is no change to the model and
+    /// belongs to no mesh: it is recorded and stepped by routines of its
+    /// own (history/lights.rs).
+    Lights(Box<Lighting>),
 }
 
 /// The file of the scene on the other side of a step that changed which
@@ -156,6 +168,8 @@ struct Step {
 pub enum Next {
     Mesh(u64),
     Scene,
+    /// The lights (`History::step_lights`).
+    Lights,
 }
 
 impl Edit {
@@ -173,6 +187,7 @@ impl Edit {
             Edit::Groups(_) => "Face Groups",
             Edit::Paint(_) => "Paint Layers",
             Edit::Scene(_) => "Objects",
+            Edit::Lights(_) => "Lights",
         }
     }
 
@@ -189,6 +204,7 @@ impl Edit {
             // The list alone. Its meshes are the scene's: `History::bytes`
             // adds the ones that are kept only for undo.
             Edit::Scene(s) => s.objects.len() * std::mem::size_of::<Object>(),
+            Edit::Lights(lighting) => lighting.bytes(),
         }
     }
 
@@ -232,6 +248,8 @@ pub struct History {
     strokes: HashMap<u64, usize>,
     /// The name the steps recorded now are given (`name_next`).
     naming: Option<String>,
+    /// What is kept count of for the steps of the lights (history/lights.rs).
+    lights: lights::Count,
 }
 
 /// The most steps undo keeps unless told otherwise. It was 100, which a
@@ -254,6 +272,7 @@ impl Default for History {
             edits: 0,
             strokes: HashMap::new(),
             naming: None,
+            lights: lights::Count::default(),
         }
     }
 }
@@ -343,7 +362,8 @@ impl History {
             // Edit after edit that each push a step out is one event, told
             // once. An edit recorded and then settled is one edit, so what
             // its settling drops is told, or not, with what recording it did.
-            let edit = self.edits;
+            // (A step of the lights is recorded without being an edit: it is counted here beside them.)
+            let edit = self.edits + self.lights.recorded;
             let quiet = self.let_go_at.is_some_and(|(at, quiet)| at + 1 == edit || (at == edit && quiet));
             if !quiet {
                 self.let_go += heavy;
@@ -365,6 +385,7 @@ impl History {
         let shown = steps.iter().flat_map(|s| s.edit.listed()).map(|o| o.mesh);
         let spare: Vec<u64> = shown.filter(|mesh| self.spare.contains_key(mesh)).collect();
         self.owed |= spare.iter().any(|&mesh| !self.keeps_mesh(mesh));
+        self.lights_gone(steps);
     }
 
     /// Whether the scene holds a mesh that no step shows any more. Recording
@@ -433,7 +454,11 @@ impl History {
     }
 
     fn next(step: Option<&Step>) -> Option<Next> {
-        step.map(|s| if matches!(s.edit, Edit::Scene(_)) { Next::Scene } else { Next::Mesh(s.mesh) })
+        step.map(|s| match s.edit {
+            Edit::Scene(_) => Next::Scene,
+            Edit::Lights(_) => Next::Lights,
+            _ => Next::Mesh(s.mesh),
+        })
     }
 
     pub fn next_undo(&self) -> Option<Next> {
@@ -680,6 +705,8 @@ impl History {
                 (Edit::Paint(step), false)
             }
             Edit::Scene(state) => (Edit::Scene(state), false),
+            // Never reached: `step_lights` steps these, with the look and no mesh.
+            Edit::Lights(lighting) => (Edit::Lights(lighting), false),
         }
     }
 }
@@ -1429,4 +1456,8 @@ mod tests {
         delete(ids[3], &mut scene, &mut slot, &mut history);
         assert_eq!((history.steps(), history.take_let_go()), ((5, 0), Some(2)));
     }
+
+    // ---- steps of the lights among these (history/tests/lights.rs) -----------
+
+    mod lights;
 }

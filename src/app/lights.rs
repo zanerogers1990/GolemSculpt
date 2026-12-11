@@ -9,6 +9,9 @@ use glam::{Vec2, Vec3};
 use super::{Drag, Running};
 use crate::look::lights::{self, Aim};
 
+// Undo for the lights: each change to them is one undo step.
+mod undo;
+
 impl Running {
     /// Start of a frame, before the interface is built: whether the dots of
     /// My Lights show in it (ui/lights.rs).

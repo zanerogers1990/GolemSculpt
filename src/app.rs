@@ -818,6 +818,8 @@ impl Running {
             if let Some(path) = crate::look::apply_spec(&mut running.doc.opts, &spec, size) {
                 running.load_hdri(path);
             }
+            // Lights asked for on the command line are what the run starts with, not a change to undo.
+            running.lights_rebase();
         }
         if let Some(picture) = running.args.demo_matcap.clone() {
             running.import_matcap(&picture);
@@ -1063,6 +1065,8 @@ impl Running {
         }
         self.input.button = Some(button);
         let on_interface = self.over_ui();
+        // A change to the lights that is waiting to be its undo step is made one before what this press begins (app/lights/undo.rs).
+        self.lights_before_press(on_interface);
         if on_interface || self.ui.radial.is_some() || self.input.gauge.is_some() {
             self.input.drag = Drag::Ui;
             // A held-key gauge is a drag on the view, not a tap on a control:
@@ -1392,6 +1396,11 @@ impl Running {
             return;
         }
         self.redraw = true;
+        // A change to the lights that has no undo step yet gets it before anything the command records;
+        // Undo and Redo wait while a light is still being dragged (app/lights/undo.rs).
+        if self.lights_before(&action) {
+            return;
+        }
         // A Strength slider of the Layers card that is still held is let go first.
         self.layers_before(&action);
         // And so is an Opacity slider of the Paint Layers card (app/paint.rs).
@@ -1418,6 +1427,10 @@ impl Running {
             }
             Action::Undo | Action::Redo => {
                 let undo = action == Action::Undo;
+                // A step of the lights is taken by its own routine: it is no change to the model (app/lights/undo.rs).
+                if self.lights_stepped(undo) {
+                    return;
+                }
                 // What the step is called, for the toast: asked before it is taken.
                 let name = self.doc.history.next_name(undo).map(str::to_owned);
                 // Asked before the step: the step moves what the answer goes by.
@@ -1445,7 +1458,8 @@ impl Running {
                             doc.mesh_replaced |= step == Some(true);
                             step.is_some()
                         }
-                        None => false,
+                        // Taken above; none is ever tied to a step of the model.
+                        Some(Next::Lights) | None => false,
                     };
                     done |= stepped;
                     // One edit of several meshes is taken whole (`History::join_last`),
@@ -2126,6 +2140,8 @@ impl Running {
                 self.repaint_at = Some(self.repaint_at.map_or(at, |t| t.min(at)));
             }
         }
+        // What the card or a dot has changed of the lights, and let go, becomes its undo step (app/lights/undo.rs).
+        self.lights_watch();
         for action in actions {
             self.act(action);
         }

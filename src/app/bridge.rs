@@ -270,6 +270,16 @@ fn key(name: &str) -> String {
     name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// What `undo` and `redo` answer: "Undid one step: Move Light." with the
+/// name the History list has for the step that was taken, or without a name
+/// when none was to be had.
+fn stepped(verb: &str, step: Option<String>) -> String {
+    match step {
+        Some(step) => format!("{verb} one step: {step}."),
+        None => format!("{verb} one step."),
+    }
+}
+
 /// The command a `command` request names: under "command" when one of its
 /// settings is itself called "name" (`agent::prepare` puts it there), and
 /// under "name" otherwise.
@@ -506,10 +516,24 @@ impl Running {
         if self.mid_stroke() {
             return Err("Someone is in the middle of a stroke or drag in the app. Try again in a moment.".into());
         }
+        // A change to the lights that has no undo step yet gets it before the tool runs, and what the
+        // tool changes of them is a step before it answers (app/lights/undo.rs).
+        self.lights_step_now();
         // A deformation left on the model is applied, as before any command (app/deform.rs).
         if tool != "deform" {
             self.deform_commit();
         }
+        let said = self.call_tool(tool, args);
+        // The lights' own commands have named their step. Another that changed them (lighting,
+        // with My Lights in use) has its answer say so too.
+        match self.lights_step_now() {
+            Some(step) => said.map(|answer| lights::with_step_note(answer, &step)),
+            None => said,
+        }
+    }
+
+    /// The tool itself, for [`Self::call`].
+    fn call_tool(&mut self, tool: &str, args: &Value) -> Result<String, String> {
         match tool {
             "set_brush" => self.set_brush(args),
             "stroke" => self.stroke(args),
@@ -720,6 +744,9 @@ impl Running {
             "camera": self.camera_state(),
             "undo_steps": undo,
             "redo_steps": redo,
+            // What one undo would take back and one redo bring back, by name ("Clay Strips", "Move Light").
+            "undo_next": doc.history.next_name(true),
+            "redo_next": doc.history.next_name(false),
             "status": self.ui.status.0,
             "options": {
                 "matcap": doc.opts.matcap_on,
@@ -1059,13 +1086,13 @@ impl Running {
             "undo" if !self.doc.history.can_undo() => return Err("There is nothing to undo.".into()),
             "redo" if !self.doc.history.can_redo() => return Err("There is nothing to redo.".into()),
             // These two say what they did with a toast, not the status line.
-            "undo" => {
-                self.act(Action::Undo);
-                return Ok("Undid one step.".into());
-            }
-            "redo" => {
-                self.act(Action::Redo);
-                return Ok("Redid one step.".into());
+            "undo" | "redo" => {
+                // The step is named in the answer as the History list names it ("Clay Strips", "Move Light").
+                let undo = key(name) == "undo";
+                let (step, before) = (self.doc.history.next_name(undo).map(str::to_owned), self.doc.history.steps());
+                self.act(if undo { Action::Undo } else { Action::Redo });
+                let taken = self.doc.history.steps() != before;
+                return Ok(stepped(if undo { "Undid" } else { "Redid" }, step.filter(|_| taken)));
             }
             "remesh" => {
                 if let Some(resolution) = num(args, "resolution") {

@@ -43,6 +43,19 @@ fn degrees(v: f32) -> String {
     format!("{v:.0}\u{b0}")
 }
 
+/// Notes where a control of the card was drawn, by the word on it, for the
+/// interface's self-check (`app/ui_demo/lights.rs`), which works it the way
+/// a pen would and has no other way to find it.
+fn noted(response: egui::Response, name: &'static str) -> egui::Response {
+    response.ctx.data_mut(|d| d.insert_temp(Id::new(("my_lights_place", name)), response.rect));
+    response
+}
+
+/// Where the control called `name` was last drawn (`noted`).
+pub fn place(ctx: &egui::Context, name: &'static str) -> Option<Rect> {
+    ctx.data(|d| d.get_temp(Id::new(("my_lights_place", name))))
+}
+
 /// The top of the Lighting card: Presets or My Lights, and with My Lights
 /// the lights and everything set of them. True when it drew the user's
 /// lights, so the card leaves the preset's own rows out.
@@ -132,7 +145,7 @@ fn list(ui: &mut egui::Ui, look: &mut Look, tips: bool) {
     }
     let full = look.own.lights.len() >= lights::MOST;
     ui.add_enabled_ui(!full, |ui| {
-        let add = theme::button(ui, ui.available_width(), "Add Light", ButtonStyle::default());
+        let add = noted(theme::button(ui, ui.available_width(), "Add Light", ButtonStyle::default()), "Add Light");
         let help = "One more light, from the upper side of the view where no light stands yet. Then drag its dot, or use \
                     the buttons and sliders below.";
         if tip(add, tips, help).clicked() {
@@ -160,7 +173,7 @@ fn one(ui: &mut egui::Ui, look: &mut Look, at: usize, tips: bool) {
     let aiming = look.own.aiming;
     let heading = format!("Light {}: {}", at + 1, look.own.lights[at].name);
     theme::heading(ui, &heading);
-    theme::labelled_field(ui, "Name", &mut look.own.lights[at].name);
+    noted(theme::labelled_field(ui, "Name", &mut look.own.lights[at].name), "Name");
 
     // Where it stands, by what it should light: a click on the model.
     let mut arm = None;
@@ -193,7 +206,7 @@ fn one(ui: &mut egui::Ui, look: &mut Look, at: usize, tips: bool) {
 
     let light = &mut look.own.lights[at];
     tip(
-        theme::slider(ui, "Brightness", &mut light.brightness, 0.0..=lights::BRIGHTEST, two),
+        noted(theme::slider(ui, "Brightness", &mut light.brightness, 0.0..=lights::BRIGHTEST, two), "Brightness"),
         tips,
         "How strong this light is. 1 is about a main light; a fill light is nearer 0.4.",
     );
@@ -245,7 +258,7 @@ fn one(ui: &mut egui::Ui, look: &mut Look, at: usize, tips: bool) {
             }
         });
         let remove = theme::button(ui, w, "Remove", ButtonStyle::default());
-        if tip(remove, tips, "Take this light away. Put Back, under the list, brings it back.").clicked() {
+        if tip(remove, tips, "Take this light away. Undo (Ctrl+Z) brings it back, and so does Put Back, under the list.").clicked() {
             look.own.remove(at);
         }
     });
@@ -311,7 +324,9 @@ fn all(ui: &mut egui::Ui, o: &mut Options) {
 }
 
 /// The button that replaces the user's lights with the preset's. It throws
-/// work away and Look settings have no undo, so it asks for a second click.
+/// every light away at once, so it asks for a second click, as the bin asks
+/// before it deletes an object. It is one undo step like every change to the
+/// lights (app/lights/undo.rs), and the tooltip says that Undo brings them back.
 fn start_again(ui: &mut egui::Ui, look: &mut Look, tips: bool) {
     const WAIT: f64 = 5.0;
     let id = Id::new("my_lights_start_again");
@@ -326,7 +341,7 @@ fn start_again(ui: &mut egui::Ui, look: &mut Look, tips: bool) {
     let style = ButtonStyle { active: waiting.then_some(theme::ERROR), ..Default::default() };
     let button = theme::button(ui, ui.available_width(), &label, style);
     let help = "Throws your lights away and starts again from the preset's lights (the preset picked under Presets). \
-                It asks for a second click first, because this cannot be undone.";
+                It asks for a second click first. Undo (Ctrl+Z) brings your lights back.";
     if tip(button, tips, help).clicked() {
         if waiting {
             look.copy_preset_lights();

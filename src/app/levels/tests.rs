@@ -82,6 +82,7 @@ impl Bench {
                     self.scene.focus_mesh(id, &mut self.mesh);
                     assert!(self.history.undo(&mut self.mesh).is_some());
                 }
+                Some(Next::Lights) => panic!("no test here changes the lights"),
                 None => panic!("nothing left to undo"),
             }
             self.history.target = self.scene.active_mesh();

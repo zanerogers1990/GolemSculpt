@@ -401,7 +401,8 @@ pub(crate) struct Of {
 
 impl Of {
     fn now(repair: Repair, mesh: u64, uid: u64, history: &History) -> Of {
-        Of { repair, mesh, uid, edits: history.edits, steps: history.steps() }
+        // The model's steps: a step of the lights, made or undone meanwhile, leaves the model the one the job began on.
+        Of { repair, mesh, uid, edits: history.edits, steps: history.model_steps() }
     }
 
     /// Whether the scene's mesh `mesh`, which is `slot`, recorded in
