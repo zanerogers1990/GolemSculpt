@@ -196,6 +196,11 @@ impl Running {
             "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,
             "brushed": look.brushed, "brushed_way": look.brushed_way.key(),
             "oil_slick": look.oil_slick, "oil_colour": look.oil_colour, "oil_swirl": look.oil_swirl,
+            "translucency": look.translucency, "translucency_depth": look.translucency_depth,
+            "translucency_colour": rgb255(look.translucency_colour),
+            // Whether it shows: not on metal or resin, whatever it is set to.
+            "translucency_shows": look.translucent(),
+            "translucent": look::translucent_now(o).map(|i| look::TRANSLUCENTS[i].id),
             "colour": rgb255(o.base_color),
         })
     }
@@ -255,6 +260,8 @@ impl Running {
             })
             .collect();
         let glows: Vec<Value> = look::GLOWS.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
+        let translucents: Vec<Value> =
+            look::TRANSLUCENTS.iter().map(|p| json!({ "id": p.id, "name": p.name, "about": p.description })).collect();
         let lights: Vec<Value> = look::LIGHTING.iter().map(|p| json!({ "id": p.id, "name": p.name })).collect();
         let still = &self.doc.still;
         let (shown, of) = still.live.progress.unwrap_or((0, still.settings.samples));
@@ -276,7 +283,7 @@ impl Running {
                 // Clean the share of the picture's areas already clean.
                 "progress": still.progress.map(|p| json!({ "samples": p.samples, "of": p.total, "clean_share": p.clean })),
             },
-            "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights },
+            "choices": { "matcaps": matcaps, "finishes": finishes, "glows": glows, "lighting": lights, "translucents": translucents },
         })
     }
 
@@ -362,6 +369,17 @@ impl Running {
             None => None,
         };
         let base = colour(args, "colour")?;
+        let inner = colour(args, "translucency_colour")?;
+        let translucent = match text(args, "translucent") {
+            Some(word) => Some(look::TRANSLUCENTS.iter().find(|p| key(p.id) == key(word) || key(p.name) == key(word)).ok_or_else(|| {
+                let ids: Vec<&str> = look::TRANSLUCENTS.iter().map(|p| p.id).collect();
+                format!("There is no translucent material \"{word}\". They are: {}.", ids.join(", "))
+            })?),
+            None => None,
+        };
+        if translucent.is_some() && (preset.is_some() || wanted.is_some_and(|f| f != Finish::None)) {
+            return Err("translucent makes the whole material, on the plain finish: leave finish and preset out.".to_owned());
+        }
         let brushed_way = match text(args, "brushed_way") {
             Some(word) => Some(
                 look::BrushedWay::ALL
@@ -377,6 +395,14 @@ impl Running {
             (Some(at), _) => o.look.pick_preset(target, at, size),
             (None, Some(finish)) => o.look.set_finish(finish, size),
             (None, None) => {}
+        }
+        if let Some(made) = translucent {
+            // The whole material; what else is given changes it after.
+            look::apply_translucent(o, made);
+            if o.matcap_on {
+                o.matcap_on = false;
+                said.push("Matcap shading is off now, so the material shows.".to_owned());
+            }
         }
         if (preset.is_some() || wanted.is_some()) && o.look.finish != Finish::None && o.matcap_on {
             o.matcap_on = false;
@@ -421,8 +447,24 @@ impl Running {
         if let Some(v) = between(args, "oil_swirl", 0.0, 1.0) {
             o.look.oil_swirl = v;
         }
+        if let Some(v) = between(args, "translucency", 0.0, 1.0) {
+            o.look.translucency = v;
+        }
+        if let Some(v) = between(args, "translucency_depth", 0.0, 1.0) {
+            o.look.translucency_depth = v;
+        }
+        if let Some(inner) = inner {
+            o.look.translucency_colour = inner;
+        }
         if let Some(base) = base {
             o.base_color = base;
+        }
+        if o.look.translucency > 0.0 && !o.look.translucent() {
+            said.push(format!("Translucency does not show on {}: light does not go under it.", finish_word(o.look.finish)));
+        } else if o.look.translucent() && o.matcap_on {
+            said.push("Translucency needs matcap shading off to show.".to_owned());
+        } else if o.look.translucent() {
+            said.push("Translucency shows in full in a Path Traced picture (render_picture path_traced) and in Rendered View; the plain view only hints at it.".to_owned());
         }
         self.redraw = true;
         Ok(json!({ "notes": said, "finish": self.finish_state() }).to_string())

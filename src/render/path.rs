@@ -380,6 +380,9 @@ pub struct Variant {
     /// Several samples to a pass (`PT_BURST`): its own build, since the
     /// one-sample pass runs faster without the room for them.
     pub burst: bool,
+    /// Light that goes under the surface (`PT_UNDER`, the Look's
+    /// Translucency): its own build too, for the same reason.
+    pub under: bool,
 }
 
 impl Variant {
@@ -390,6 +393,7 @@ impl Variant {
             fog: look.fog[3] > 0.5 && look.fog[0] > 0.0,
             paint: 0,
             burst: false,
+            under: look.under[0] > 0.0,
         }
     }
 }
@@ -739,6 +743,7 @@ impl Path {
             ("PT_GLOW_LIGHTS", if lights { 1.0 } else { 0.0 }),
             ("PT_FOG", if variant.fog { 1.0 } else { 0.0 }),
             ("PT_BURST", if variant.burst { 1.0 } else { 0.0 }),
+            ("PT_UNDER", if variant.under { 1.0 } else { 0.0 }),
         ];
         if variant.paint != 0 {
             // The Look's own finish under the paint, as the painted
@@ -1538,7 +1543,7 @@ mod tests {
             for (glow, fog) in [(false, false), (true, false), (false, true), (true, true)] {
                 for paint in [0, 7] {
                     let started = std::time::Instant::now();
-                    let variant = Variant { finish, glow, fog, paint, burst: false };
+                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
@@ -1546,9 +1551,17 @@ mod tests {
         }
         // The builds that take several samples to a pass: each finish, and
         // one with everything else on as well.
-        let plain = (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true });
-        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true };
-        for variant in plain.chain([full]) {
+        let plain =
+            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false };
+        // The builds with light under the surface: each finish it goes on
+        // (not resin), a sample to a pass and several, and one with
+        // everything else on as well.
+        let under = (0..=4).flat_map(|finish| {
+            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true })
+        });
+        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true };
+        for variant in plain.chain([full]).chain(under).chain([under_full]) {
             let started = std::time::Instant::now();
             assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
             println!("{variant:?}: made in {:.0?}", started.elapsed());

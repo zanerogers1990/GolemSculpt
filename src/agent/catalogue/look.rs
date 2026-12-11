@@ -10,6 +10,7 @@ use super::{choice, flag, number, text};
 
 pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cinematic", "golden", "moody", "dramatic", "strip_studio", "rim_strips", "neon_strips", "top_bar"];
 pub const FINISHES: &[&str] = &["none", "lure", "metal", "clay", "wood", "resin"];
+pub const TRANSLUCENTS: &[&str] = &["skin", "wax", "jade", "marble"];
 pub const TONEMAPS: &[&str] = &["pbr_neutral", "agx", "aces", "neutral", "none"];
 
 // The 360 loop's settings, which `turntable` sets and `record_turntable` takes too.
@@ -63,7 +64,8 @@ pub static COMMANDS: &[Command] = &[
         name: "finish",
         area: "look",
         about: "The surface finish: None (the matcap or plain lit shading), Lure Plastic, Metal, Clay, Wood or \
-                Resin, with a preset of it, and the Glow layer. Only what is given changes. A finish needs matcap \
+                Resin, with a preset of it, the Glow layer, and Translucency (light under the surface: skin, wax, \
+                jade, marble). Only what is given changes. A finish needs matcap \
                 shading off to show, which picking one does for you. Pattern sizes are measured against the model's size \
                 when a preset is picked. finish_adjust changes the finish's own sliders.",
         settings: &[
@@ -82,6 +84,10 @@ pub static COMMANDS: &[Command] = &[
             number("oil_slick", "A thin film over any finish but resin, 0 (none) to 1: rainbow colours in the shine, as oil on water or heat-tinted metal."),
             number("oil_colour", "The film's thickness, 0 to 1, which picks its colours: straw, bronze, purple, blue (heat-blued steel near 0.4), then gold, pink, green."),
             number("oil_swirl", "How much the film's colours wander over the surface, 0 (an even tint) to 1 (oil swirls)."),
+            choice("translucent", TRANSLUCENTS, "A ready-made translucent material for the whole model: the plain finish in its colour and shine, with light going under the surface. Not with finish or preset; the other settings given change it after."),
+            number("translucency", "How much of the matte light goes under the surface and comes back out somewhere else, 0 (none) to 1 (all), as in skin, wax, jade and marble: softer shadows, thin parts glow. On any finish but metal and resin. Shows in full in a Path Traced picture and in Rendered View."),
+            number("translucency_depth", "How deep that light gets, 0 (a hair's breadth) to 1 (a good part of the model's size). Skin about 0.2, marble 0.3, wax 0.5. Default 0.3."),
+            Setting { name: "translucency_colour", kind: Kind::Colour, about: "The colour of the light that gets deepest, [red, green, blue] each 0 to 255, or \"#rrggbb\": red under skin, warm yellow in wax." },
             Setting { name: "colour", kind: Kind::Colour, about: "The base colour, [red, green, blue] each 0 to 255, or \"#rrggbb\"." },
         ],
     },

@@ -114,6 +114,12 @@ struct Look {
     // none), y how thick in nanometres, z how much that wanders, w how fine
     // its swirls are (per world unit).
     film: vec4<f32>,
+    // Light under the surface (skin, wax, jade; look.rs `translucency`): x
+    // how much of the matte light goes under (0 none), y how far it gets
+    // (world units); and how far each of red, green and blue gets, as a
+    // share of that (rgb). Traced in path.wgsl; hinted at here.
+    under: vec4<f32>,
+    under_tint: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;
@@ -1000,7 +1006,19 @@ fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, 
 // what the sample gives off on top.
 fn light_sample(s: Surface, m: MaterialSample) -> vec3<f32> {
     var color = physically_shade(s, m.normal, m.albedo, m.metallic, m.smoothness, m.occlusion);
-    if (m.sheen_amount != 0.0 || any(m.scatter_color != vec3<f32>(0.0))) {
+    var scatter_color = m.scatter_color;
+    var scatter_wrap = m.scatter_wrap;
+    var scatter_shadow = m.scatter_shadow;
+    if (look.under.x > 0.0) {
+        // Light under the surface, which only a Path Traced picture
+        // follows: here a hint of it, as light that gets a little past the
+        // shadow line in the colour that goes deepest.
+        let deep = m.albedo * (1.0 - saturate(m.metallic)) * look.under_tint.rgb * (0.6 * look.under.x);
+        scatter_color = max(scatter_color, deep);
+        scatter_wrap = max(scatter_wrap, 0.6);
+        scatter_shadow = max(scatter_shadow, 0.5);
+    }
+    if (m.sheen_amount != 0.0 || any(scatter_color != vec3<f32>(0.0))) {
         var sheen = vec3<f32>(0.0);
         var scatter = vec3<f32>(0.0);
         let count = light_count();
@@ -1015,10 +1033,10 @@ fn light_sample(s: Surface, m: MaterialSample) -> vec3<f32> {
             sheen += light.color * light.shadow * (spec * fresnel * saturate(ndl));
             // Scattered light gets a little past the terminator: the extra a
             // wrapped Lambert gets over the plain one.
-            let wrapped = saturate((ndl + m.scatter_wrap) / (1.0 + m.scatter_wrap));
-            scatter += light.color * mix(1.0, light.shadow, m.scatter_shadow) * max(wrapped - saturate(ndl), 0.0);
+            let wrapped = saturate((ndl + scatter_wrap) / (1.0 + scatter_wrap));
+            scatter += light.color * mix(1.0, light.shadow, scatter_shadow) * max(wrapped - saturate(ndl), 0.0);
         }
-        color += sheen * m.sheen_amount + scatter * m.scatter_color;
+        color += sheen * m.sheen_amount + scatter * scatter_color;
     }
     if (look.layers.x > 0.0) {
         color = lacquer_over(s, color);

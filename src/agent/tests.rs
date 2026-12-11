@@ -181,9 +181,11 @@ fn a_hosted_command_is_named_after_its_tool_and_clashes_with_no_other() {
 /// The choices the look commands list are the app's own presets.
 #[test]
 fn the_look_choices_are_the_presets_the_app_has() {
-    use crate::agent::catalogue::look::{FINISHES, LIGHTING, TONEMAPS};
+    use crate::agent::catalogue::look::{FINISHES, LIGHTING, TONEMAPS, TRANSLUCENTS};
     let ids: Vec<&str> = crate::look::LIGHTING.iter().map(|p| p.id).collect();
     assert_eq!(LIGHTING, ids.as_slice());
+    let ids: Vec<&str> = crate::look::TRANSLUCENTS.iter().map(|p| p.id).collect();
+    assert_eq!(TRANSLUCENTS, ids.as_slice());
     assert_eq!(FINISHES.len(), crate::look::Finish::ALL.len());
     for (word, finish) in FINISHES.iter().zip(crate::look::Finish::ALL) {
         assert!(key(finish.name()).starts_with(&key(word)), "{word} is not {}", finish.name());

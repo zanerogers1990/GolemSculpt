@@ -26,8 +26,23 @@ const SCRIPT_LEAD_IN: u32 = 12;
 /// may be unsurer than that when the area is found clean (two of the 256).
 const CLEAN_FIRST: u32 = 64;
 const CLEAN_DENOISED: f32 = 0.07;
+/// What that limit is multiplied by for the built-in denoiser when light
+/// goes under the surface (Translucency): that light's grain is of a kind it
+/// takes less of than Intel's does, so the picture is cleaner before it.
+const CLEAN_UNDER: f32 = 0.5;
 const CLEAN_RAW: f32 = 0.02;
 const CLEAN_SHARE: f32 = 0.008;
+
+/// How unsure a pixel may still be for its area to be found clean: with a
+/// denoiser to come (Intel's or the built-in one) or none, and with light
+/// under the surface or not.
+fn clean_limit(denoise: bool, intel: bool, under: bool) -> f32 {
+    match (denoise, intel, under) {
+        (false, ..) => CLEAN_RAW,
+        (true, false, true) => CLEAN_DENOISED * CLEAN_UNDER,
+        (true, ..) => CLEAN_DENOISED,
+    }
+}
 /// A path-traced render's passes take several samples each (a burst,
 /// path.wgsl) when one sample is quick: setting a pass going costs the
 /// same whatever it holds, which is most of a quick pass's time (a small
@@ -427,7 +442,7 @@ impl Running {
             // open, one sample more is the last (the built-in denoiser runs
             // as the last goes in).
             if measured && !done && run.shown >= run.next_check {
-                let limit = if run.denoise { CLEAN_DENOISED } else { CLEAN_RAW };
+                let limit = clean_limit(run.denoise, run.for_intel(), self.doc.opts.look.translucent());
                 if let Some(left) = self.renderer.path_noise(&self.gpu, run.target.size, run.shown, limit, CLEAN_SHARE)
                 {
                     run.clean = Some(1.0 - left.open as f32 / left.areas.max(1) as f32);
@@ -743,6 +758,20 @@ pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Den
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture bound for a denoiser may stop noisier than one that is not,
+    /// and with light under the surface the built-in denoiser asks for a
+    /// cleaner one than Intel's does.
+    #[test]
+    fn a_picture_is_clean_at_the_limit_its_denoiser_can_take() {
+        assert_eq!(clean_limit(false, false, false), CLEAN_RAW);
+        assert_eq!(clean_limit(false, true, true), CLEAN_RAW);
+        assert_eq!(clean_limit(true, true, false), CLEAN_DENOISED);
+        assert_eq!(clean_limit(true, false, false), CLEAN_DENOISED);
+        assert_eq!(clean_limit(true, true, true), CLEAN_DENOISED);
+        let under = clean_limit(true, false, true);
+        assert!(under < CLEAN_DENOISED && under > CLEAN_RAW);
+    }
     use crate::render::SamplesTaken;
 
     #[test]

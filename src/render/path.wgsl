@@ -153,6 +153,9 @@ override PT_BURST: bool = false;
 // Paint on some object (`pt_painted`, made for the scene's palette by
 // path.rs); only in a build with the paint's code.
 override PT_PAINT: bool = false;
+// Light that goes under the surface (look.under, `pt_walk`). A build of its
+// own, as bursts are: every other picture runs as it did without it.
+override PT_UNDER: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -626,6 +629,13 @@ struct PtBsdf {
     p_spec: f32,
     p_sheen: f32,
     p_coat: f32,
+    // Light that goes under the surface in place of some of the matte
+    // light (`pt_go_under`): how likely a path takes that way, what a path
+    // that does carries on with, and the colour the surface would have
+    // been as plain matte, which the walk inside gives the light.
+    p_under: f32,
+    under_gain: f32,
+    under_albedo: vec3<f32>,
 };
 
 // `least_a` the least roughness a highlight may have here: highlights seen
@@ -679,6 +689,9 @@ fn pt_bsdf(m: MaterialSample, s: Surface, v: vec3<f32>, geo: vec3<f32>, least_a:
     let w_diffuse = luminance(b.diffuse) * (1.0 - luminance(fresnel)) * b.coat_through;
     let w_sheen = b.sheen * (0.04 + 0.96 * pow5(1.0 - nv)) * b.coat_through;
     let total = w_spec + w_diffuse + w_sheen + w_coat;
+    b.p_under = 0.0;
+    b.under_gain = 0.0;
+    b.under_albedo = vec3<f32>(0.0);
     if (total <= 1e-6) {
         b.p_diffuse = 1.0;
         b.p_spec = 0.0;
@@ -760,13 +773,23 @@ fn pt_eval_parts(b: PtBsdf, v: vec3<f32>, l: vec3<f32>) -> PtParts {
 struct PtSampled {
     dir: vec3<f32>,
     glossy: bool,
+    // The way under the surface was picked: no direction yet (`pt_walk`).
+    under: bool,
 };
 
 fn pt_sample(b: PtBsdf, v: vec3<f32>) -> PtSampled {
     var s: PtSampled;
-    let pick = pt_random();
+    var pick = pt_random();
     let u = pt_random2();
     s.glossy = true;
+    s.under = false;
+    if (pick < b.p_under) {
+        s.under = true;
+        s.glossy = false;
+        s.dir = b.n;
+        return s;
+    }
+    pick -= b.p_under;
     if (pick < b.p_diffuse) {
         s.dir = pt_cosine(b.n, u);
         s.glossy = false;
@@ -1714,6 +1737,201 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(pt_out, pixel, total / f32(burst));
 }
 
+// ---- light under the surface ------------------------------------------------
+//
+// Skin, wax, jade, marble: some of the light that would have left as matte
+// light where it arrived goes in instead, wanders about inside and comes
+// out somewhere else, tinted by what it passed through. Followed as it
+// happens (Cycles' Random Walk): into the surface, then flight after flight
+// of a random length in a random direction, each losing a little to the
+// material, until one meets the surface from inside. How far a flight goes
+// and how much it loses come from the surface's own colour and how deep
+// light is to get (Christensen and Burley's fit, as Cycles had it), so the
+// surface still shows the colour it was given.
+
+// The most flights a walk takes before it is given up (a white material
+// loses next to nothing at each, and walks on for hundreds: cut short, it
+// comes out darker than it should), and the flight from which one that
+// carries little ends early.
+const PT_WALK_FLIGHTS: u32 = 256u;
+const PT_WALK_ROULETTE_FROM: u32 = 8u;
+// Where the numbers of a walk and its way out start, in bounces' worth:
+// past the last bounce a path can have (two bounces' worth to each walk).
+const PT_WALK_DIMS: u32 = 128u;
+
+// The walk's own random numbers: it takes far more than a bounce's share of
+// the even sequence, whose evenness is lost on so many steps anyway. Only
+// its way in and its first flights, which say most about where it comes
+// out, take theirs from the even sequence (`PT_WALK_EVEN` pairs of them).
+var<private> pt_walk_state: u32;
+const PT_WALK_EVEN: u32 = 2u;
+
+fn pt_walk_seed(bounce: u32) {
+    pt_walk_state = pt_hash(pt_rng ^ pt_hash(pt_index * 0x9E3779B9u + bounce * 0x85EBCA6Bu + 0x632BE5ABu));
+}
+
+fn pt_walk_random() -> f32 {
+    pt_walk_state = pt_walk_state * 747796405u + 2891336453u;
+    let word = ((pt_walk_state >> ((pt_walk_state >> 28u) + 4u)) ^ pt_walk_state) * 277803737u;
+    return f32(((word >> 22u) ^ word) >> 8u) / 16777216.0;
+}
+
+// The surface as plain matte light would leave it with only `1 - share` of
+// that light, the rest going under the surface: a way of its own for a path
+// to take (`pt_sample`), as likely as that share of the matte way was.
+fn pt_go_under(b: PtBsdf, share_in: f32) -> PtBsdf {
+    var o = b;
+    let share = saturate(share_in);
+    let moved = b.p_diffuse * share;
+    if (moved <= 0.0) {
+        return o;
+    }
+    o.p_under = moved;
+    o.p_diffuse = b.p_diffuse - moved;
+    // The share that goes under, past the lacquer, over how likely the way
+    // is picked.
+    o.under_gain = b.coat_through / b.p_diffuse;
+    o.under_albedo = b.diffuse;
+    o.diffuse = b.diffuse * (1.0 - share);
+    // The real thing, in place of the wrapped light that stood in for it.
+    o.scatter = vec3<f32>(0.0);
+    return o;
+}
+
+// A plain white matte surface facing `n`: what light from under the
+// surface leaves through (its colour it has from the walk).
+fn pt_matte(n: vec3<f32>) -> PtBsdf {
+    var b: PtBsdf;
+    b.n = n;
+    b.diffuse = vec3<f32>(1.0);
+    b.f0 = vec3<f32>(0.0);
+    b.al = vec2<f32>(1.0);
+    b.frame = pt_frame(n);
+    b.energy = vec3<f32>(0.0);
+    b.sheen = 0.0;
+    b.sheen_a = 1.0;
+    b.scatter = vec3<f32>(0.0);
+    b.wrap = 0.0;
+    b.scatter_shadow = 0.0;
+    b.coat = 0.0;
+    b.coat_a = 1.0;
+    b.coat_n = n;
+    b.coat_through = 1.0;
+    b.p_diffuse = 1.0;
+    b.p_spec = 0.0;
+    b.p_sheen = 0.0;
+    b.p_coat = 0.0;
+    b.p_under = 0.0;
+    b.under_gain = 0.0;
+    b.under_albedo = vec3<f32>(0.0);
+    return b;
+}
+
+struct PtWalked {
+    // It came back out; what it carries of the light; and the surface it
+    // met from inside (so its normals face inward).
+    out: bool,
+    carried: vec3<f32>,
+    h: PtHit,
+};
+
+// A walk under the surface from `entry` (met from outside), whose matte
+// colour would have been `albedo`, light getting `reach` deep (per colour,
+// world units). Pieces pushed into each other count as one body: the walk
+// is out when it has left as many surfaces as it has entered.
+fn pt_walk(entry: PtHit, albedo: vec3<f32>, reach: vec3<f32>, bounce: u32) -> PtWalked {
+    var w: PtWalked;
+    w.out = false;
+    w.carried = vec3<f32>(0.0);
+    // What each scattering keeps of the light, and how thick the material
+    // is to it, for the surface to come out `albedo` and the light to get
+    // `reach` deep.
+    let a = clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    let kept = vec3<f32>(1.0) - exp(a * (vec3<f32>(-5.09406) + a * (vec3<f32>(2.61188) - a * 4.31805)));
+    let fit = vec3<f32>(1.9) - a + 3.5 * (a - vec3<f32>(0.8)) * (a - vec3<f32>(0.8));
+    let thick = vec3<f32>(1.0) / max(reach * fit, vec3<f32>(1e-7));
+
+    pt_walk_seed(bounce);
+    var at = entry.at - entry.geo * pt_offset(entry.at);
+    var dir = pt_cosine(-entry.geo, pt_random2());
+    var carried = vec3<f32>(1.0);
+    var deep = 1;
+    for (var flight = 0u; flight < PT_WALK_FLIGHTS; flight++) {
+        // The flight's length is drawn for one colour, picked as often as
+        // it still matters, and weighed for all three.
+        let matters = carried * kept;
+        let all = matters.x + matters.y + matters.z;
+        if (!(all > 0.0)) {
+            return w;
+        }
+        let share = matters / all;
+        var flown = vec2<f32>(0.0);
+        var turned = vec2<f32>(0.0);
+        if (flight < PT_WALK_EVEN) {
+            flown = pt_random2();
+            turned = pt_random2();
+        } else {
+            flown = vec2<f32>(pt_walk_random(), pt_walk_random());
+            turned = vec2<f32>(pt_walk_random(), pt_walk_random());
+        }
+        let pick = flown.x;
+        var rate = thick.z;
+        if (pick < share.x) {
+            rate = thick.x;
+        } else if (pick < share.x + share.y) {
+            rate = thick.y;
+        }
+        let far = -log(max(1.0 - flown.y, 1e-12)) / rate;
+        var left = far;
+        var gone = 0.0;
+        var met = false;
+        for (var crossed = 0; crossed < 6; crossed++) {
+            let h = pt_closest(at, dir, left);
+            if (h.kind == 0u) {
+                at += dir * left;
+                break;
+            }
+            gone += h.t;
+            deep += select(-1, 1, h.front);
+            if (deep <= 0) {
+                met = true;
+                w.h = h;
+                break;
+            }
+            // Into, or out of, a piece that lies inside this one: on.
+            let past = h.t + pt_offset(h.at) * 2.0;
+            at += dir * past;
+            left -= past;
+            if (left <= 0.0) {
+                break;
+            }
+        }
+        if (met) {
+            let through = exp(-thick * gone);
+            w.carried = carried * through / max(dot(share, through), 1e-20);
+            w.out = true;
+            return w;
+        }
+        let through = exp(-thick * far);
+        carried *= kept * thick * through / max(dot(share, thick * through), 1e-20);
+        if (flight >= PT_WALK_ROULETTE_FROM) {
+            let keep = clamp(pt_max3(carried), 0.02, 1.0);
+            if (pt_walk_random() > keep) {
+                return w;
+            }
+            carried /= keep;
+        }
+        // Scattered every way alike.
+        let z = 1.0 - 2.0 * turned.x;
+        let r = sqrt(max(1.0 - z * z, 0.0));
+        let turn = TAU * turned.y;
+        dir = vec3<f32>(r * cos(turn), r * sin(turn), z);
+    }
+    return w;
+}
+
+// ---- one sample ----------------------------------------------------------------
+
 // One sample of `pixel`, numbered `sample`: its light, and whether it met
 // anything (the picture's alpha); added to the pixel's sums while they are
 // kept. With `own_shift` the sample moves the view its own fraction of a
@@ -2086,9 +2304,15 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         }
         var add = carried * given_off;
         carried *= dim;
-        let b = pt_bsdf(m, s, v, h.geo, least_a);
+        var b = pt_bsdf(m, s, v, h.geo, least_a);
         if (bounce == 0u) {
             guide = PtGuide(min((b.diffuse + b.f0) * dim, vec3<f32>(1.0)), b.n, h.t);
+        }
+        if (PT_UNDER && h.front && !matte) {
+            // Some of its matte light goes under the surface. Only where
+            // the surface is seen or mirrored: what a matte bounce gathers
+            // from it is as bright either way, and much sooner had plain.
+            b = pt_go_under(b, look.under.x);
         }
         add += carried * pt_direct(b, h.at, lifted, h.geo, v);
         if (PT_GLOW_LIGHTS) {
@@ -2100,11 +2324,36 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         light += add;
 
         // On, in a direction the surface scatters light into.
-        let next = pt_sample(b, v);
-        if (dot(next.dir, h.geo) <= 0.0) {
+        var next = pt_sample(b, v);
+        var leave = lifted;
+        var facing = h.geo;
+        var toward = v;
+        if (PT_UNDER && next.under) {
+            // Under the surface, and out again somewhere else: lit there
+            // as a matte surface is, and on from there.
+            // The walk, the lights where it comes out and the way on from
+            // there take numbers of their own, past every bounce's.
+            pt_bounce_dims(PT_WALK_DIMS + bounce * 2u);
+            let walked = pt_walk(h, b.under_albedo, look.under.y * look.under_tint.rgb, bounce);
+            if (!walked.out) {
+                break;
+            }
+            carried *= walked.carried * b.under_gain;
+            facing = -walked.h.geo;
+            toward = -walked.h.smooth_n;
+            leave = walked.h.at + facing * pt_offset(walked.h.at);
+            b = pt_matte(toward);
+            var lit = carried * pt_direct(b, walked.h.at, leave, facing, toward);
+            if (clamp_indirect > 0.0 && bounce > 0u) {
+                lit *= min(1.0, clamp_indirect / max(luminance(lit), 1e-6));
+            }
+            light += lit;
+            next = pt_sample(b, toward);
+        }
+        if (dot(next.dir, facing) <= 0.0) {
             break;
         }
-        let parts = pt_eval_parts(b, v, next.dir);
+        let parts = pt_eval_parts(b, toward, next.dir);
         let f = vec4<f32>(parts.matte + parts.gloss, parts.pdf);
         if (f.a <= 0.0) {
             break;
@@ -2113,7 +2362,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         env_mix = (parts.matte * pt.more.z + parts.gloss * look.env_params.y) / max(f.rgb, vec3<f32>(1e-12));
         aimed = true;
         counted = false;
-        origin = lifted;
+        origin = leave;
         dir = next.dir;
         seen = false;
         matte = !next.glossy;

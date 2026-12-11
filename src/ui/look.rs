@@ -21,11 +21,12 @@ fn to_color(c: Rgb) -> Color32 {
 }
 
 /// A caption with a colour well that opens a picker.
-pub(super) fn color_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb) {
+pub(super) fn color_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb) -> egui::Response {
     ui.horizontal(|ui| {
         ui.color_edit_button_rgb(color);
         ui.label(egui::RichText::new(label).font(theme::font(12.0)).color(theme::TEXT()));
-    });
+    })
+    .response
 }
 
 /// A grid of preset buttons, each with a dot of the preset's colour. Returns
@@ -215,6 +216,39 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
                 "How much the colours wander over the surface: none for an even heat tint, high for swirls of oil.",
             );
         }
+    }
+
+    theme::heading(ui, "Translucency");
+    theme::hint(ui, "Light that sinks into the surface and comes back out soft, as in skin, wax and jade.");
+    let made = look::TRANSLUCENTS.iter().map(|p| (p.name, p.description, p.colour));
+    if let Some(i) = preset_grid(ui, tips, look::translucent_now(o), made) {
+        look::apply_translucent(o, &look::TRANSLUCENTS[i]);
+        if o.matcap_on {
+            o.matcap_on = false;
+        }
+    }
+    // Resin is glass with a depth of its own, and metal lets no light in.
+    if Look::takes_translucency(o.look.finish) {
+        tip(
+            theme::slider(ui, "Translucency", &mut o.look.translucency, 0.0..=1.0, percent),
+            tips,
+            "How much of the light goes under the surface before it comes back: none for stone or paint, full for skin, wax or jade. It softens shadows and lets thin parts glow.",
+        );
+        if o.look.translucency > 0.0 {
+            tip(
+                theme::slider(ui, "Depth", &mut o.look.translucency_depth, 0.0..=1.0, percent),
+                tips,
+                "How deep the light gets: low for skin and stone, high for wax and thin jade that light shines right through.",
+            );
+            tip(
+                color_row(ui, "Inner Colour", &mut o.look.translucency_colour),
+                tips,
+                "The colour of the light that gets deepest: red under skin, warm yellow in wax.",
+            );
+            theme::hint(ui, "Shows in full in a Path Traced picture and in Rendered View.");
+        }
+    } else {
+        theme::hint(ui, "Picking one switches to the plain finish.");
     }
 
     theme::heading(ui, "Glow");

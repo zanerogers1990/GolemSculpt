@@ -1778,6 +1778,110 @@ pub struct Look {
     /// 0 an even film (heat tint), 1 an oil slick.
     #[serde(default = "oil_swirl")]
     pub oil_swirl: f32,
+    /// Light that goes a little way under the surface and comes back out
+    /// somewhere else: what makes skin, wax, jade and marble look soft and
+    /// not like painted stone. How much of the matte light does so, 0 none,
+    /// 1 all of it. Traced in a Path Traced picture (render/path.wgsl's
+    /// `pt_walk`), hinted at in the viewport. Not on resin, which is glass.
+    #[serde(default)]
+    pub translucency: f32,
+    /// How deep that light gets, 0 to 1: from a hair's breadth to a good
+    /// part of the model's size (`reach`).
+    #[serde(default = "translucency_depth")]
+    pub translucency_depth: f32,
+    /// The colour of the light that gets deepest (sRGB): the red under
+    /// skin, the warm glow of wax. Red, green and blue each get as deep as
+    /// their share of it.
+    #[serde(default = "translucency_colour")]
+    pub translucency_colour: Rgb,
+}
+
+/// A translucent material ready made: the plain finish in its colour and
+/// shine, and how light travels inside it (`apply_translucent`).
+pub struct TranslucentPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// The surface colour (sRGB) and shine.
+    pub colour: Rgb,
+    pub smoothness: f32,
+    /// `Look::translucency`, `translucency_depth` and `translucency_colour`.
+    pub translucency: f32,
+    pub depth: f32,
+    pub inner: Rgb,
+}
+
+pub const TRANSLUCENTS: [TranslucentPreset; 4] = [
+    TranslucentPreset {
+        id: "skin",
+        name: "Skin",
+        description: "Skin: light sinks in a little and comes back warm, with red showing through thin parts such as ears and nostrils.",
+        colour: [0.83, 0.63, 0.53],
+        smoothness: 0.45,
+        translucency: 1.0,
+        depth: 0.22,
+        inner: [1.0, 0.3, 0.17],
+    },
+    TranslucentPreset {
+        id: "wax",
+        name: "Wax",
+        description: "Candle wax: creamy and soft, glowing where it is thin.",
+        colour: [0.93, 0.85, 0.64],
+        smoothness: 0.55,
+        translucency: 1.0,
+        depth: 0.5,
+        inner: [1.0, 0.78, 0.5],
+    },
+    TranslucentPreset {
+        id: "jade",
+        name: "Jade",
+        description: "Polished jade: deep green stone that light travels well into.",
+        colour: [0.34, 0.66, 0.44],
+        smoothness: 0.85,
+        translucency: 1.0,
+        depth: 0.42,
+        inner: [0.62, 1.0, 0.58],
+    },
+    TranslucentPreset {
+        id: "marble",
+        name: "Marble",
+        description: "White marble: stone with a soft, slightly warm depth, as carved statues have.",
+        colour: [0.91, 0.9, 0.87],
+        smoothness: 0.72,
+        translucency: 1.0,
+        depth: 0.3,
+        inner: [1.0, 0.9, 0.78],
+    },
+];
+
+/// The ready-made translucent material the look is now, if it is one as
+/// `apply_translucent` left it.
+pub fn translucent_now(opts: &crate::doc::Options) -> Option<usize> {
+    let look = &opts.look;
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let same = |a: Rgb, b: Rgb| (0..3).all(|i| near(a[i], b[i]));
+    TRANSLUCENTS.iter().position(|p| {
+        look.finish == Finish::None
+            && near(look.metallic, 0.0)
+            && same(opts.base_color, p.colour)
+            && near(opts.smoothness, p.smoothness)
+            && near(look.translucency, p.translucency)
+            && near(look.translucency_depth, p.depth)
+            && same(look.translucency_colour, p.inner)
+    })
+}
+
+/// Makes the whole model `preset`: the plain finish (no metal) in its
+/// colour and shine, with its light under the surface.
+pub fn apply_translucent(opts: &mut crate::doc::Options, preset: &TranslucentPreset) {
+    opts.base_color = preset.colour;
+    opts.smoothness = preset.smoothness;
+    let look = &mut opts.look;
+    look.finish = Finish::None;
+    look.metallic = 0.0;
+    look.translucency = preset.translucency;
+    look.translucency_depth = preset.depth;
+    look.translucency_colour = preset.inner;
 }
 
 /// Which way a brushed surface's grooves run.
@@ -1832,6 +1936,20 @@ fn oil_colour() -> f32 {
 fn oil_swirl() -> f32 {
     0.5
 }
+
+fn translucency_depth() -> f32 {
+    0.3
+}
+
+fn translucency_colour() -> Rgb {
+    [1.0, 0.55, 0.4]
+}
+
+/// How far light gets under the surface at the two ends of Depth, in the
+/// model's sizes (the walk's radius, `pt_walk`: light fades out within a
+/// few times that).
+pub const REACH_LEAST: f32 = 0.0015;
+pub const REACH_MOST: f32 = 0.12;
 
 /// The film's thickness, in nanometres, at the two ends of Colour (which
 /// goes as its 1.5th power, so the first colours, each a few nanometres
@@ -1986,6 +2104,9 @@ impl Default for Look {
             oil_slick: 0.0,
             oil_colour: oil_colour(),
             oil_swirl: oil_swirl(),
+            translucency: 0.0,
+            translucency_depth: translucency_depth(),
+            translucency_colour: translucency_colour(),
         }
     }
 }
@@ -2155,6 +2276,12 @@ pub struct LookUniform {
     /// thick in nanometres, z how much that wanders (0 to 1), w how fine its
     /// swirls are (per world unit).
     pub film: [f32; 4],
+    /// Light under the surface (`translucency`): x how much of the matte
+    /// light goes under (0 none), y how far it gets (world units, `reach`).
+    pub under: [f32; 4],
+    /// How far each of red, green and blue gets, as a share of that (rgb,
+    /// the most 1).
+    pub under_tint: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2543,6 +2670,16 @@ impl Look {
                 u.film = [clamp01(self.oil_slick), thick, clamp01(self.oil_swirl), fine];
             }
         }
+        if self.translucent() {
+            u.under = [clamp01(self.translucency), self.reach(f), 0.0, 0.0];
+            // As the colour is written, not turned to linear light: the
+            // three then stay near enough to one another for a walk to
+            // carry them together (less coloured grain).
+            let inner = self.translucency_colour;
+            let most = inner[0].max(inner[1]).max(inner[2]).max(1e-3);
+            let share = |c: f32| (c / most).clamp(0.02, 1.0);
+            u.under_tint = [share(inner[0]), share(inner[1]), share(inner[2]), 0.0];
+        }
         if self.fog > 0.0 && f.scene_min.is_finite() && f.scene_max.is_finite() {
             // A bell of fog round the middle of everything shown, as wide as
             // the scene times the spread; its density set so a line through
@@ -2568,6 +2705,26 @@ impl Look {
     /// against, or the model's now if it never was.
     fn size_of(&self, reference: f32, f: &Frame) -> f32 {
         if reference > 0.0 { reference } else { f.model_size }
+    }
+
+    /// Whether light goes under the surface: Translucency is up, on a
+    /// finish it means something on. Resin is glass and has its own depth;
+    /// metal lets no light in.
+    pub fn translucent(&self) -> bool {
+        self.translucency > 0.0 && Self::takes_translucency(self.finish)
+    }
+
+    /// The finishes Translucency goes on.
+    pub fn takes_translucency(finish: Finish) -> bool {
+        !matches!(finish, Finish::Resin | Finish::Metal)
+    }
+
+    /// How far light gets under the surface, in world units: Depth's
+    /// square between `REACH_LEAST` and `REACH_MOST` of the model's size,
+    /// so the low end of the slider (skin, stone) has the finer steps.
+    pub fn reach(&self, f: &Frame) -> f32 {
+        let depth = clamp01(self.translucency_depth);
+        self.size_of(0.0, f).max(1e-6) * (REACH_LEAST + (REACH_MOST - REACH_LEAST) * depth * depth)
     }
 
     /// `finish`'s settings as its shader function reads them.
@@ -2825,6 +2982,8 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// (follow_shape, straight, around);
 /// `fog`, `fogtoward` (0 to 1), `fogspread` (model sizes) and `fogcolor`
 /// (a grey, 0 to 1); `oil`, `oilcolour`, `oilswirl` (0 to 1);
+/// `translucency`, `translucencydepth` (0 to 1) and `translucent` (skin, wax,
+/// jade or marble: the whole ready-made material);
 /// `hdri` (a file).
 pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Option<PathBuf> {
     let mut hdri = None;
@@ -2883,6 +3042,12 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "oil" => look.oil_slick = number.unwrap_or(0.0).clamp(0.0, 1.0),
             "oilcolour" => look.oil_colour = number.unwrap_or(0.4).clamp(0.0, 1.0),
             "oilswirl" => look.oil_swirl = number.unwrap_or(0.5).clamp(0.0, 1.0),
+            "translucency" => look.translucency = number.unwrap_or(1.0).clamp(0.0, 1.0),
+            "translucencydepth" => look.translucency_depth = number.unwrap_or(0.3).clamp(0.0, 1.0),
+            "translucent" => match TRANSLUCENTS.iter().find(|p| p.id == value) {
+                Some(preset) => apply_translucent(opts, preset),
+                None => eprintln!("unknown translucent material {value}"),
+            },
             "fogcolor" => look.fog_color = [number.unwrap_or(0.95).clamp(0.0, 1.0); 3],
             "brushedway" => {
                 if let Some(way) = BrushedWay::ALL.into_iter().find(|w| w.key() == value) {
@@ -3083,6 +3248,103 @@ mod tests {
         let before = hdri.rotation;
         hdri.settle_aim(forward, right);
         assert_eq!(hdri.rotation, before, "no picture: nothing to turn");
+    }
+
+    /// Translucency: off in a file from before it, off on resin and metal,
+    /// its depth measured against the model, and each colour's reach a share
+    /// of the deepest.
+    #[test]
+    fn light_under_the_surface_is_measured_against_the_model_and_off_where_it_means_nothing() {
+        let sized = |model_size: f32| Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            orbit: 0.0,
+            scene_min: Vec3::ZERO,
+            scene_max: Vec3::ONE,
+            model_size,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        let frame = sized(2.0);
+        // A file from before has none, and the depth and colour it would start with.
+        let mut look: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "shadows": true })).unwrap();
+        assert_eq!((look.translucency, look.translucency_depth), (0.0, translucency_depth()));
+        assert_eq!(look.translucency_colour, translucency_colour());
+        look.finish = Finish::None;
+        assert_eq!(look.uniform(&frame).under, [0.0; 4], "off: the shaders skip it");
+
+        look.translucency = 0.8;
+        look.translucency_depth = 0.0;
+        let shallow = look.uniform(&frame);
+        assert_eq!(shallow.under[0], 0.8);
+        assert!((shallow.under[1] - 2.0 * REACH_LEAST).abs() < 1e-6);
+        look.translucency_depth = 1.0;
+        assert!((look.uniform(&frame).under[1] - 2.0 * REACH_MOST).abs() < 1e-6);
+        // Deeper with every step of the slider, and with the model's size.
+        let mut last = 0.0;
+        for step in 0..=10 {
+            look.translucency_depth = step as f32 / 10.0;
+            let reach = look.reach(&frame);
+            assert!(reach > last);
+            last = reach;
+        }
+        let big = sized(20.0);
+        assert!((look.reach(&big) - 10.0 * look.reach(&frame)).abs() < 1e-4);
+
+        // The deepest colour gets the whole reach, the others their share.
+        look.translucency_colour = [1.0, 0.5, 0.25];
+        let tint = look.uniform(&frame).under_tint;
+        assert_eq!(tint[0], 1.0);
+        assert!(tint[1] < 1.0 && tint[2] < tint[1] && tint[2] >= 0.02);
+        look.translucency_colour = [0.0, 0.0, 0.0];
+        let tint = look.uniform(&frame).under_tint;
+        assert!(tint[..3].iter().all(|c| c.is_finite() && *c >= 0.02 && *c <= 1.0));
+
+        for finish in Finish::ALL {
+            look.finish = finish;
+            let on = !matches!(finish, Finish::Resin | Finish::Metal);
+            assert_eq!(look.translucent(), on, "{finish:?}");
+            assert_eq!(look.uniform(&frame).under[0] > 0.0, on, "{finish:?}");
+        }
+    }
+
+    /// Each ready-made translucent material sets the whole look, and is
+    /// known again afterwards until something of it is changed.
+    #[test]
+    fn a_ready_made_translucent_material_sets_the_plain_finish_and_is_known_again() {
+        let ids: std::collections::HashSet<&str> = TRANSLUCENTS.iter().map(|p| p.id).collect();
+        assert_eq!(ids.len(), TRANSLUCENTS.len());
+        for (i, preset) in TRANSLUCENTS.iter().enumerate() {
+            let mut opts = crate::doc::Options::default();
+            opts.look.finish = Finish::Clay;
+            opts.look.metallic = 0.7;
+            assert_eq!(translucent_now(&opts), None);
+            apply_translucent(&mut opts, preset);
+            assert_eq!(opts.look.finish, Finish::None);
+            assert_eq!(opts.look.metallic, 0.0);
+            assert_eq!(opts.base_color, preset.colour);
+            assert!(opts.look.translucent());
+            assert_eq!(translucent_now(&opts), Some(i));
+            opts.look.translucency_depth += 0.1;
+            assert_eq!(translucent_now(&opts), None);
+            for c in preset.colour.iter().chain(&preset.inner) {
+                assert!((0.0..=1.0).contains(c));
+            }
+            assert!((0.0..=1.0).contains(&preset.depth) && (0.0..=1.0).contains(&preset.translucency));
+            assert!(preset.description.ends_with('.'));
+        }
+        // By its name in a look written out as text.
+        let mut opts = crate::doc::Options::default();
+        apply_spec(&mut opts, "translucent=jade,translucencydepth=0.6", 1.0);
+        assert_eq!(opts.base_color, TRANSLUCENTS[2].colour);
+        assert_eq!(opts.look.translucency_depth, 0.6);
+        apply_spec(&mut opts, "translucency=0.25", 1.0);
+        assert_eq!(opts.look.translucency, 0.25);
     }
 
     #[test]

@@ -311,9 +311,17 @@ For an agent: `stop_when_clean` on `render_picture` and `render_shots` as before
 
 Not done: an area is still judged by the fixed allowance for the denoiser and not by what the denoiser makes of it; Rendered View and the recordings take no areas or bursts (recordings do get the accumulate-only samples).
 
-### Stage 3: subsurface scattering and plastic
+### Stage 3: subsurface scattering (2026-12-10)
 
-A random-walk subsurface scattering lobe for skin, wax, jade, clay with translucency, and the lure plastic (in place of its raster thickness trick). Adds a "Translucency" slider where finishes have one.
+Built: light that goes under the surface, in Path Traced pictures and Rendered View.
+
+- **What it is.** Translucency (Material card, under Oil Slick): how much of a surface's matte light goes under it and comes back out somewhere else. With it Depth (how far the light gets, from a hair's breadth to about an eighth of the model's size) and Inner Colour (the colour that gets deepest: red, green and blue each get as deep as their share of it). Four ready-made materials set the whole look on the plain finish: Skin, Wax, Jade, Marble. It goes on every finish but Metal and Resin (metal lets no light in; resin is glass with a depth of its own). Off by default and in files from before.
+- **How it is traced.** A random walk, as Cycles' Random Walk: where a path meets a surface it may go in (as likely as the share of its matte light that does), then flies and scatters inside until it meets the surface from within, losing a little to the material at each scattering. How far a flight goes and how much is lost come from the surface's own colour and the depth (Christensen and Burley's fit, as Cycles has it), so the surface still shows the colour it was given: on a sphere with next to no depth the picture matches the plain one to within a few percent. Where it comes out it is lit as a white matte surface and carries on from there. Pieces pushed into one another count as one body (the walk is out when it has left as many surfaces as it entered). Only surfaces seen directly or in a mirror walk; after a matte bounce a surface is plain matte, which looks the same and is far sooner had. The finishes' own wrapped "light under the surface" (clay, wood, lure) gives way to the walk where Translucency is on.
+- **Its build.** `PT_UNDER`, a build of the pass of its own as bursts are, so pictures without Translucency run exactly as before. The walk's way in and first two flights take evenly spread numbers; the rest plain random ones.
+- **Cost and grain.** About two and a half times the time of the same picture without it, and grainier at the same samples (the light comes out at a different place for each sample). Close on the Oni at 1920 x 1080 as Skin: 1024 samples 8.2 s (3.3 s without); Stop When Clean with Intel's denoiser 1.6 s (about 100 samples on average), closer to a long reference than 1024 samples with no denoiser; with the built-in denoiser 3.5 s, since under Translucency it waits for a cleaner picture (`CLEAN_UNDER`: its limit halved; it takes less of this grain than Intel's does).
+- **The viewport** only hints at it (light a little past the shadow line in the inner colour); the card says so.
+- **MCP.** `finish` takes `translucent` (skin, wax, jade, marble), `translucency`, `translucency_depth`, `translucency_colour`; `look_info` reports them, whether they show on the finish in use, and lists the ready-made ones. `--look` takes `translucent=`, `translucency=`, `translucencydepth=`.
+- **Not done.** The lure plastic keeps its own thickness trick (Translucency adds to it). Not checked by eye: painted objects with Translucency (their build compiles and runs on the card).
 
 ### Stage 4: KeyShot-style Render mode
 
