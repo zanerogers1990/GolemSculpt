@@ -29,6 +29,35 @@ pub(super) fn color_row(ui: &mut egui::Ui, label: &str, color: &mut Rgb) -> egui
     .response
 }
 
+/// The glow's colour: its own (a tick and a colour box) or the preset's,
+/// turned by Hue Shift. For the Glow card and glows painted on alike.
+pub(super) fn glow_colour(ui: &mut egui::Ui, tips: bool, g: &mut look::GlowSettings) {
+    ui.horizontal(|ui| {
+        tip(
+            theme::checkbox(ui, &mut g.colour_on, "Own Colour", ACCENT()),
+            tips,
+            "Glow in a colour you pick instead of the preset's. The strongest parts stay that colour, a little brighter, \
+             instead of going white: pick deep red for molten rock glowing in the recesses.",
+        );
+        if g.colour_on {
+            // As written, as the presets' colours and "#rrggbb" are, so the
+            // box shows the colour that glows (the linear-light box would
+            // show deep red as orange).
+            let mut srgb = g.colour.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+            if tip(ui.color_edit_button_srgb(&mut srgb), tips, "The glow's colour. Click to pick another.").changed() {
+                g.colour = srgb.map(|c| c as f32 / 255.0);
+            }
+        }
+    });
+    if !g.colour_on {
+        tip(
+            theme::slider(ui, "Hue Shift", &mut g.hue_shift, 0.0..=1.0, percent),
+            tips,
+            "Turns the preset's colours round the colour wheel. Tick Own Colour to pick one outright.",
+        );
+    }
+}
+
 /// A grid of preset buttons, each with a dot of the preset's colour. Returns
 /// the one clicked.
 pub(super) fn preset_grid(
@@ -287,7 +316,7 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
         theme::slider(ui, "Speed", &mut g.speed, 0.0..=3.0, two);
         theme::slider(ui, "Pulse", &mut g.pulse, 0.0..=2.0, two);
         theme::slider(ui, "Dim Surface", &mut g.dim, 0.0..=2.0, two);
-        theme::slider(ui, "Hue Shift", &mut g.hue_shift, 0.0..=1.0, percent);
+        glow_colour(ui, tips, g);
     }
     // For this glow and for glows painted on as materials alike, so it
     // shows whether this one is on or not. The track is curved (the value

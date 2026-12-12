@@ -426,6 +426,7 @@ impl Material {
                 s.pulse = fit(s.pulse, 0.0, 2.0, 1.0);
                 s.dim = fit(s.dim, 0.0, 2.0, 1.0);
                 s.hue_shift = unit(s.hue_shift, 0.0);
+                s.colour = s.colour.map(|c| unit(c, 0.5));
                 plain(&mut g.base);
             }
             Settings::Custom(c) => {

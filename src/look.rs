@@ -1438,6 +1438,19 @@ pub struct GlowSettings {
     pub dim: f32,
     pub hue_shift: f32,
     pub reference: f32,
+    /// The glow's own colour in place of the preset's (Glow Colour): off,
+    /// the preset's two colours with Hue Shift, as before there was one.
+    /// Scenes and materials saved before it load with it off.
+    #[serde(default)]
+    pub colour_on: bool,
+    /// That colour, as the colour box writes it (not linear light).
+    #[serde(default = "glow_colour")]
+    pub colour: Rgb,
+}
+
+/// The Glow Colour a glow starts with: deep molten red.
+pub fn glow_colour() -> Rgb {
+    [0.85, 0.08, 0.02]
 }
 
 /// The floor under the model: the backdrop itself, catching the key light's
@@ -2115,6 +2128,8 @@ impl Default for Look {
                 dim: 1.0,
                 hue_shift: 0.0,
                 reference: 0.0,
+                colour_on: false,
+                colour: glow_colour(),
             },
             lighting: 0,
             five_point: false,
@@ -2541,6 +2556,31 @@ const fn idx(i: usize, len: usize) -> usize {
 
 fn clamp01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
+}
+
+/// The glow's hot and cool colours in linear light, as `finish_glow` mixes
+/// them (cool where the glow is faint, hot where it is strongest): the
+/// preset's, turned by Hue Shift, or with Glow Colour on the picked colour
+/// for cool and for hot a brighter, slightly warmer one of the same hue.
+/// The preset's hot colours are near white, so its strongest parts read
+/// white whatever the hue; this keeps them the picked colour, so Inner
+/// Light picked deep red gives red recesses rather than pink-white ones.
+fn glow_colours(s: &GlowSettings, p: &GlowPreset) -> ([f32; 4], [f32; 4]) {
+    if !s.colour_on {
+        return (rgba(shift_hue(p.hot, s.hue_shift), 1.0), rgba(shift_hue(p.cool, s.hue_shift), 1.0));
+    }
+    let cool = linear(s.colour.map(clamp01));
+    // A little warm white in proportion to the colour's strongest part, so
+    // the hue stays (red stays red, blue stays blue) and a black glow stays
+    // black.
+    let most = cool[0].max(cool[1]).max(cool[2]);
+    let warm = [0.12, 0.09, 0.05];
+    let hot = [0, 1, 2].map(|i| cool[i] * 1.6 + warm[i] * most);
+    (rgba_linear(hot), rgba_linear(cool))
+}
+
+fn rgba_linear(c: [f32; 3]) -> [f32; 4] {
+    [c[0], c[1], c[2], 1.0]
 }
 
 fn shift_hue(c: Rgb, shift: f32) -> Rgb {
@@ -2978,9 +3018,10 @@ impl Look {
     pub fn pack_glow(&self, size: f32) -> FinishParams {
         let s = &self.glow;
         let p = &GLOWS[idx(s.preset, GLOWS.len())];
+        let (hot, cool) = glow_colours(s, p);
         FinishParams::of::<GLOW_SLOTS>([
-            rgba(shift_hue(p.hot, s.hue_shift), 1.0),
-            rgba(shift_hue(p.cool, s.hue_shift), 1.0),
+            hot,
+            cool,
             // Additive around the preset (1 = the preset), so a slider at 2
             // gives a rim, a pulse or a dim to presets that have none.
             [1.0, p.pattern as f32, p.intensity * s.intensity, (p.coverage + (s.coverage - 1.0) * 0.5).clamp(0.0, 1.5)],
@@ -3699,5 +3740,44 @@ mod tests {
         let look: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "shadows": false })).unwrap();
         assert_eq!(look.shadow_softness, 1.0);
         assert!(!look.shadows);
+    }
+
+    #[test]
+    fn a_glow_colour_keeps_its_hue_where_the_glow_is_strongest_and_old_files_keep_the_preset() {
+        // A glow saved before there was a Glow Colour: the preset's colours.
+        let mut old = serde_json::to_value(Look::default()).unwrap();
+        let glow = old["glow"].as_object_mut().unwrap();
+        assert!(glow.remove("colour_on").is_some() && glow.remove("colour").is_some());
+        glow.insert("on".into(), serde_json::json!(true));
+        glow.insert("hue_shift".into(), serde_json::json!(0.3));
+        let mut look: Look = serde_json::from_value(old).unwrap();
+        assert!(!look.glow.colour_on);
+        assert_eq!(look.glow.colour, glow_colour());
+        look.glow.preset = GLOWS.iter().position(|p| p.id == "inner").unwrap();
+        let p = &GLOWS[look.glow.preset];
+        let before = look.pack_glow(1.0);
+        assert_eq!(before.v[0], rgba(shift_hue(p.hot, 0.3), 1.0));
+        assert_eq!(before.v[1], rgba(shift_hue(p.cool, 0.3), 1.0));
+
+        // Deep red: both ends red, the hot one brighter, hue shift ignored.
+        look.glow.colour_on = true;
+        look.glow.colour = [0.8, 0.08, 0.02];
+        let red = look.pack_glow(1.0);
+        let (hot, cool) = (red.v[0], red.v[1]);
+        assert_eq!([cool[0], cool[1], cool[2]], linear([0.8, 0.08, 0.02]));
+        assert!(hot[0] > cool[0] * 1.5, "{hot:?} {cool:?}");
+        assert!(hot[0] > hot[1] * 8.0 && hot[0] > hot[2] * 8.0, "hot stays red, not near white: {hot:?}");
+        // The rest of the glow is the preset's still.
+        assert_eq!(red.v[2..], before.v[2..]);
+        // A blue stays blue: the warmth is a touch, not a turn of hue.
+        look.glow.colour = [0.05, 0.2, 0.9];
+        let blue = look.pack_glow(1.0).v[0];
+        assert!(blue[2] > blue[1] * 2.0 && blue[2] > blue[0] * 4.0, "{blue:?}");
+        // Black gives no light at all.
+        look.glow.colour = [0.0; 3];
+        assert_eq!(look.pack_glow(1.0).v[0], [0.0, 0.0, 0.0, 1.0]);
+        // Off again: the preset's colours, the picked one kept for next time.
+        look.glow.colour_on = false;
+        assert_eq!(look.pack_glow(1.0), before);
     }
 }

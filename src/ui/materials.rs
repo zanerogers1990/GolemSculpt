@@ -237,7 +237,7 @@ fn settings(ui: &mut Ui, state: &State, m: &mut Material, tips: bool) {
             theme::slider(ui, "Speed", &mut s.speed, 0.0..=3.0, look::two);
             theme::slider(ui, "Pulse", &mut s.pulse, 0.0..=2.0, look::two);
             theme::slider(ui, "Dim Surface", &mut s.dim, 0.0..=2.0, look::two);
-            theme::slider(ui, "Hue Shift", &mut s.hue_shift, 0.0..=1.0, look::percent);
+            look::glow_colour(ui, tips, s);
             look::color_row(ui, "Surface Colour", &mut g.base.base_color);
         }
         Settings::Custom(c) => {

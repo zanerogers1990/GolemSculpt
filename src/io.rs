@@ -2889,6 +2889,8 @@ f -3 -2 -1
         look.glow.on = true;
         look.glow.preset = 4;
         look.glow.hue_shift = 0.25;
+        look.glow.colour_on = true;
+        look.glow.colour = [0.7, 0.1, 0.05];
         look.lighting = 5;
         look.five_point = true;
         look.brightness = 1.4;

@@ -213,6 +213,9 @@ impl Running {
             "matcap_on": o.matcap_on,
             "glow": {
                 "on": look.glow.on, "preset": glow, "cast_light": look.glow_cast,
+                // Its own colour (Own Colour on the card), or null for the
+                // preset's turned by hue_shift.
+                "colour": look.glow.colour_on.then(|| rgb255(look.glow.colour)),
                 // Of the last path-traced picture, if a glow was painted on
                 // it: "small" (aimed at as a light), "wide" (left to the
                 // bounces) or "none" (nothing painted glows in the picture).
@@ -406,6 +409,7 @@ impl Running {
         };
         let base = colour(args, "colour")?;
         let inner = colour(args, "translucency_colour")?;
+        let glow_colour = colour(args, "glow_colour")?;
         let translucent = match text(args, "translucent") {
             Some(word) => Some(look::TRANSLUCENTS.iter().find(|p| key(p.id) == key(word) || key(p.name) == key(word)).ok_or_else(|| {
                 let ids: Vec<&str> = look::TRANSLUCENTS.iter().map(|p| p.id).collect();
@@ -449,6 +453,16 @@ impl Running {
         }
         if let Some(on) = flag(args, "glow") {
             o.look.set_glow(on, size);
+        }
+        if let Some(c) = glow_colour {
+            o.look.glow.colour = c;
+            o.look.glow.colour_on = true;
+        }
+        if let Some(on) = flag(args, "glow_own_colour") {
+            o.look.glow.colour_on = on;
+        }
+        if o.look.glow.colour_on && (glow_colour.is_some() || flag(args, "glow_own_colour").is_some()) && !o.look.glow.on {
+            said.push("The glow's colour is set, but the Glow is off: give glow true or a glow_preset to see it.".to_owned());
         }
         if let Some(v) = between(args, "cast_light", 0.0, look::GLOW_CAST_MOST) {
             o.look.glow_cast = v;
