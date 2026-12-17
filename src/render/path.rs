@@ -1470,6 +1470,27 @@ pub fn validate(source: &str) -> Result<naga::valid::ModuleInfo, String> {
 mod tests {
     use super::*;
 
+    // The old Sobol recurrence gives one direction number for each bit
+    // of the index. Both transforms are linear over XOR, so agreement on
+    // those 32 inputs covers all u32 indices. Have naga evaluate the
+    // actual shader expressions as constants, without a graphics card.
+    #[test]
+    fn sobol_directions_match_the_recurrence() {
+        let body = include_str!("path.wgsl")
+            .split_once("fn pt_sobol1(i: u32) -> u32 {").unwrap().1
+            .split_once('}').unwrap().0;
+        let (steps, result) = body.split_once("return ").unwrap();
+        let steps = steps.replace("let ", "const ");
+        let result = result.trim().trim_end_matches(';');
+        let mut direction = 1u32 << 31;
+        for bit in 0..32 {
+            let index = 1u32 << bit;
+            let check = format!("const i = {index}u; {steps} const_assert {result} == {direction}u;");
+            naga::front::wgsl::parse_str(&check).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&check)));
+            direction ^= direction >> 1;
+        }
+    }
+
     #[test]
     fn the_path_shader_is_valid() {
         if let Err(why) = validate(&shader_source()) {

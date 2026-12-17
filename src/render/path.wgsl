@@ -249,22 +249,16 @@ fn pt_owen(x_in: u32, seed: u32) -> u32 {
     return reverseBits(x);
 }
 
-// The Sobol sequence's second dimension (its first is the bits reversed).
-fn pt_sobol1(i_in: u32) -> u32 {
-    var i = i_in;
-    var v = 0x80000000u;
-    var x = 0u;
-    loop {
-        if (i == 0u) {
-            break;
-        }
-        if ((i & 1u) != 0u) {
-            x ^= v;
-        }
-        i >>= 1u;
-        v ^= v >> 1u;
-    }
-    return x;
+// Sobol's second dimension. Start at bit j of the index. Before
+// reversing the bits, the recurrence v ^= v >> 1 sets each bit whose
+// position is a subset of j's bits. Fold those subsets together for all
+// 32 positions at once, one bit of the position per step.
+fn pt_sobol1(i: u32) -> u32 {
+    let a = i ^ ((i & 0xaaaaaaaau) >> 1u);
+    let b = a ^ ((a & 0xccccccccu) >> 2u);
+    let c = b ^ ((b & 0xf0f0f0f0u) >> 4u);
+    let d = c ^ ((c & 0xff00ff00u) >> 8u);
+    return reverseBits(d ^ (d >> 16u));
 }
 
 // This dimension's sample number, its samples shuffled for this pixel.
@@ -1095,7 +1089,7 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
         var l: vec3<f32>;
         var far: f32;
         var strength: vec3<f32>;
-        var weight = 1.0;
+        var box_pdf = 0.0;
         let glows = i >= count;
         var softbox = false;
         if (!glows) {
@@ -1117,9 +1111,8 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             if (facing <= 0.0) {
                 continue;
             }
-            let pdf = pt_softbox_pdf(i, d, facing);
-            strength = pt_softbox_radiance(i) / pdf;
-            weight = pt_mis(pdf, pt_eval(b, v, l).a);
+            box_pdf = pt_softbox_pdf(i, d, facing);
+            strength = pt_softbox_radiance(i) / box_pdf;
         } else {
             l = pt_distant_toward(i);
             far = pt.params.w;
@@ -1155,7 +1148,11 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             // A shadow as dark as the lighting's Shadow strength makes it,
             // as the viewport has it: a studio's bounce cards lift it.
             let shade = mix(vec3<f32>(1.0), lit, look.light_params.z);
-            sum += pt_eval(b, v, l).rgb * strength * shade * weight;
+            // For a softbox the same evaluation gives both the reflected
+            // light and the probability needed to weigh it against a bounce.
+            let f = pt_eval(b, v, l);
+            let weight = select(1.0, pt_mis(box_pdf, f.a), softbox);
+            sum += f.rgb * strength * shade * weight;
         }
         if (wraps) {
             // Scattered light gets a little past the terminator, as
