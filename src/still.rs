@@ -267,6 +267,8 @@ pub struct Still {
     pub rays: bool,
     /// The card was open this frame: the view shows the picture's frame.
     pub card_open: bool,
+    /// The render or shots card is open and a path traced picture is selected.
+    pub warm_picture: bool,
     /// For visual checks: keep the card open and scrolled into view.
     pub pinned: bool,
 }
@@ -316,6 +318,7 @@ pub fn frame_guide(ctx: &egui::Context, doc: &mut Doc) {
     let still = &mut doc.still;
     let open = std::mem::take(&mut still.card_open) | std::mem::take(&mut doc.shots.card_open);
     let travel = std::mem::take(&mut doc.shots.travel_open);
+    still.warm_picture = open && !doc.opts.clean_view && still.settings.lighting() == Lighting::PathTraced;
     if doc.opts.clean_view {
         return;
     }

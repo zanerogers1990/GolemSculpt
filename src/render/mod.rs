@@ -567,6 +567,9 @@ pub struct Renderer {
     /// The path tracing pass, the same way.
     path: Option<path::Path>,
     path_tried: bool,
+    /// Asked by the Render Picture card for the next viewport draw only.
+    pub warm_picture: bool,
+    starting_path: Option<std::thread::JoinHandle<Option<path::Path>>>,
     /// The fog's preview over the viewport (fog.rs), made the first time
     /// fog shows.
     fog_view: Option<fog::FogView>,
@@ -939,6 +942,8 @@ impl Renderer {
             rays_tried: false,
             path: None,
             path_tried: false,
+            warm_picture: false,
+            starting_path: None,
             fog_view: None,
             ray_none: device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -1076,12 +1081,36 @@ impl Renderer {
         self.rays.is_some()
     }
 
-    /// The path tracing pass, made the first time a render asks for it.
-    /// Whether there is one.
+    /// The first setup includes parsing the shared shader and creating
+    /// layouts. Start that on the worker too. Only the render itself waits.
+    fn warm_path(&mut self, gpu: &Gpu, variant: path::Variant) {
+        if self.starting_path.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        if self.starting_path.is_some() {
+            self.ensure_path(gpu);
+        }
+        if let Some(path) = &mut self.path {
+            path.warm(&gpu.device, variant, || self.painted.path_part());
+        } else if !self.path_tried {
+            let device = gpu.device.clone();
+            let paint = (variant.paint != 0).then(|| self.painted.path_part());
+            self.starting_path = std::thread::Builder::new().name("path setup".into()).spawn(move || {
+                let mut path = path::Path::new(&device)?;
+                path.warm(&device, variant, || paint.unwrap());
+                Some(path)
+            }).ok();
+        }
+    }
+
+    /// The path tracing pass, made on demand if the card was never opened.
     fn ensure_path(&mut self, gpu: &Gpu) -> bool {
         if self.path.is_none() && !self.path_tried && gpu.rays {
             self.path_tried = true;
-            self.path = path::Path::new(&gpu.device);
+            self.path = match self.starting_path.take().map(|job| job.join()) {
+                Some(Ok(path)) => path,
+                _ => path::Path::new(&gpu.device),
+            };
         }
         self.path.is_some()
     }
@@ -1454,6 +1483,11 @@ impl Renderer {
         // is made from has changed; then it is told just ahead of the first
         // sample (below), which goes alone.
         let painted_glow = variant.near;
+        // The right build for painted emitters depends on a GPU measurement.
+        // Leave those to the render rather than guessing at their coverage.
+        if std::mem::take(&mut self.warm_picture) && gpu.rays && lit && !self.picture && !self.path_traced && !painted_glow {
+            self.warm_path(gpu, variant);
+        }
         let mut glow_reach = None;
         let mut settle_glow = false;
         if painted_glow && traced && self.path_traced && self.ensure_path(gpu) {
@@ -1479,7 +1513,7 @@ impl Renderer {
             && !(traced
                 && self.path_traced
                 && self.ensure_path(gpu)
-                && self.path.as_mut().unwrap().ready(&gpu.device, variant, || self.painted.path_part()))
+                && self.path.as_mut().unwrap().burst_ready(&gpu.device, variant, || self.painted.path_part()))
         {
             variant.burst = false;
         }

@@ -203,10 +203,16 @@ impl Path {
         if paint == 0 || self.paint_modules.iter().any(|(p, _)| *p == paint) {
             return true;
         }
-        let source = shader_source_with(Some(&part()));
+        let Some(module) = Self::paint_module(device, part()) else { return false };
+        self.paint_modules.push((paint, module));
+        true
+    }
+
+    pub(super) fn paint_module(device: &wgpu::Device, part: String) -> Option<wgpu::ShaderModule> {
+        let source = shader_source_with(Some(&part));
         if let Err(why) = validate(&source) {
             log::warn!("the path tracing shader with paint was refused: {why}");
-            return false;
+            return None;
         }
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -215,10 +221,9 @@ impl Path {
         });
         if let Some(e) = pollster::block_on(scope.pop()) {
             log::warn!("the path tracing shader with paint could not be made: {e}");
-            return false;
+            return None;
         }
-        self.paint_modules.push((paint, module));
-        true
+        Some(module)
     }
 
     /// The table's two passes for `variant` (`cs_glow_power`,

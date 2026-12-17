@@ -2262,6 +2262,9 @@ impl Running {
         let quality = &self.doc.opts.quality;
         self.renderer.refine_to = if self.doc.sculptor.is_active() { 1 } else { quality.refine_samples() };
         self.renderer.steady = quality.steady;
+        self.renderer.warm_picture = self.doc.still.warm_picture
+            && !self.doc.sculptor.is_active() && !self.doc.still.live.on
+            && self.still.is_none() && !self.recording_under_way();
         self.live_before_draw(live);
         self.live_more_samples(live, &target, size, &globals, &look, &items);
         self.renderer.draw(&self.gpu, &mut encoder, &target, size, &globals, &look, &self.doc.opts, &items);

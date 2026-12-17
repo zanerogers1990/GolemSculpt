@@ -448,8 +448,15 @@ impl Variant {
     }
 }
 
+struct Build {
+    module: wgpu::ShaderModule,
+    pipeline: wgpu::ComputePipeline,
+    glow: Option<[wgpu::ComputePipeline; 2]>,
+}
+
 /// The path tracing pass.
 pub struct Path {
+    building: Option<(Variant, std::thread::JoinHandle<Option<Build>>)>,
     module: wgpu::ShaderModule,
     /// The shader with the paint's code, for each palette met (by
     /// `Variant::paint`).
@@ -732,6 +739,7 @@ impl Path {
             mapped_at_creation: false,
         });
         Some(Path {
+            building: None,
             token,
             paint_token,
             uniform_token,
@@ -757,41 +765,108 @@ impl Path {
         })
     }
 
-    /// Makes the build of the pass `variant` needs, unless it is made
-    /// already: gives back whether the card took it (a picture it refuses
-    /// is left to the hybrid pass). The first picture of a finish waits the
-    /// moment this takes; the build is kept for the next.
-    /// `paint` gives the paint's code for `variant.paint`'s palette (paint.rs's
-    /// `generated`), asked for only the first time that palette is met.
+    fn made(&self, variant: Variant) -> bool {
+        self.pipelines.iter().any(|(v, _)| *v == variant)
+    }
+
+    /// Only a request for this very build can wait for it. In particular,
+    /// changing the finish while a build is under way never waits for the old one.
+    fn collect_build(&mut self, needed: Option<Variant>) {
+        if let Some((key, job)) = &self.building
+            && (Some(*key) == needed || job.is_finished())
+        {
+            let (key, job) = self.building.take().unwrap();
+            match job.join() {
+                Ok(result) => { self.store_build(key, result); }
+                Err(_) => log::warn!("building {key:?} in the background failed; will retry on demand"),
+            }
+        }
+    }
+
+    /// Compile just the current finish, with at most one build in flight.
+    /// No scene buffers, samples or acceleration structures move to the worker.
+    pub fn warm(&mut self, device: &wgpu::Device, variant: Variant, paint: impl FnOnce() -> String) {
+        self.collect_build(None);
+        if self.building.is_some() || self.made(variant) || self.refused.contains(&variant) {
+            return;
+        }
+        let device = device.clone();
+        let layout = self.layout.clone();
+        let table = self.reach.table(variant);
+        let module = self.module_for(variant.paint);
+        let part = module.is_none().then(paint);
+        let job = std::thread::Builder::new().name("path shader".into()).spawn(move || {
+            Self::compile(&device, &layout, variant, module, table, || part.unwrap())
+        });
+        if let Ok(job) = job {
+            self.building = Some((variant, job));
+        }
+    }
+
+    /// A render already taking single samples can carry on doing so until
+    /// the faster build arrives. The caller counts the samples actually taken.
+    pub fn burst_ready(&mut self, device: &wgpu::Device, variant: Variant, paint: impl FnOnce() -> String) -> bool {
+        debug_assert!(variant.burst);
+        if self.made(variant) {
+            return true;
+        }
+        if self.made(Variant { burst: false, ..variant }) {
+            self.warm(device, variant, paint);
+            return self.made(variant);
+        }
+        self.ready(device, variant, paint)
+    }
+
+    /// A render needs this build now. Reuse the worker's result or compile
+    /// here if no matching job was started.
     pub fn ready(&mut self, device: &wgpu::Device, variant: Variant, paint: impl FnOnce() -> String) -> bool {
-        if self.pipelines.iter().any(|(v, _)| *v == variant) {
+        if self.made(variant) {
+            return true;
+        }
+        self.collect_build(Some(variant));
+        if self.made(variant) {
             return true;
         }
         if self.refused.contains(&variant) {
             return false;
         }
-        if variant.paint != 0 && !self.paint_modules.iter().any(|(p, _)| *p == variant.paint) {
-            let source = shader_source_with(Some(&paint()));
-            if let Err(why) = validate(&source) {
-                log::warn!("the path tracing shader with paint was refused: {why}");
-                self.refused.push(variant);
-                return false;
-            }
-            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("path tracing with paint"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            if let Some(e) = pollster::block_on(scope.pop()) {
-                log::warn!("the path tracing shader with paint could not be made: {e}");
-                self.refused.push(variant);
-                return false;
-            }
-            self.paint_modules.push((variant.paint, module));
+        let result = Self::compile(device, &self.layout, variant, self.module_for(variant.paint), self.reach.table(variant), paint);
+        self.store_build(variant, result)
+    }
+
+    fn module_for(&self, paint: u64) -> Option<wgpu::ShaderModule> {
+        if paint == 0 {
+            return Some(self.module.clone());
         }
-        let module = match variant.paint {
-            0 => &self.module,
-            p => &self.paint_modules.iter().find(|(q, _)| *q == p).unwrap().1,
+        self.paint_modules.iter().find(|(key, _)| *key == paint).map(|(_, m)| m.clone())
+    }
+
+    fn store_build(&mut self, variant: Variant, result: Option<Build>) -> bool {
+        let Some(build) = result else {
+            self.refused.push(variant);
+            return false;
+        };
+        if variant.paint != 0 && self.module_for(variant.paint).is_none() {
+            self.paint_modules.push((variant.paint, build.module));
+        }
+        self.pipelines.push((variant, build.pipeline));
+        if let Some(glow) = build.glow {
+            self.glow_pipelines.push((variant, glow));
+        }
+        true
+    }
+
+    fn compile(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        variant: Variant,
+        module: Option<wgpu::ShaderModule>,
+        table: Option<[wgpu::ComputePipeline; 2]>,
+        paint: impl FnOnce() -> String,
+    ) -> Option<Build> {
+        let module = match module {
+            Some(module) => module,
+            None => Self::paint_module(device, paint())?,
         };
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let lights = variant.lights;
@@ -814,8 +889,8 @@ impl Path {
         let make = |entry: &str| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
-                layout: Some(&self.layout),
-                module,
+                layout: Some(layout),
+                module: &module,
                 entry_point: Some(entry),
                 compilation_options: wgpu::PipelineCompilationOptions {
                     constants: &constants,
@@ -828,17 +903,12 @@ impl Path {
         let pipeline = make("cs_path");
         // The table's two passes, unless they were made ahead (path/reach.rs).
         let glow =
-            lights.then(|| self.reach.table(variant).unwrap_or_else(|| [make("cs_glow_power"), make("cs_glow_blocks")]));
+            lights.then(|| table.unwrap_or_else(|| [make("cs_glow_power"), make("cs_glow_blocks")]));
         if let Some(e) = pollster::block_on(scope.pop()) {
             log::warn!("the path tracing pass for {variant:?} could not be made: {e}");
-            self.refused.push(variant);
-            return false;
+            return None;
         }
-        self.pipelines.push((variant, pipeline));
-        if let Some(glow) = glow {
-            self.glow_pipelines.push((variant, glow));
-        }
-        true
+        Some(Build { module, pipeline, glow })
     }
 
     /// Copies the positions, normals, curvature and faces of every mesh
@@ -1630,23 +1700,18 @@ mod tests {
         assert_eq!(sums.iter().filter(|v| **v == 4.0).count(), 4 * 2 * 12);
     }
 
-    /// Whether the pass is made on this card: the shader compiles for it and
-    /// its layout matches. Needs the card, so it is run by name:
-    /// `cargo test --release path::tests -- --ignored --nocapture`.
-    #[test]
-    #[ignore]
-    fn the_pass_is_made_on_a_card_with_ray_queries() {
+    fn ray_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
         })) else {
             println!("no graphics card");
-            return;
+            return None;
         };
         if !adapter.features().contains(super::super::ray::FEATURES) {
             println!("no ray tracing on this card");
-            return;
+            return None;
         }
         let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: super::super::ray::FEATURES,
@@ -1657,6 +1722,57 @@ mod tests {
             ..Default::default()
         }))
         .expect("device");
+        Some((device, _queue))
+    }
+
+    /// Check the actual worker, including the handoff and the second
+    /// pipeline a render requests when it can take several samples at once.
+    #[test]
+    #[ignore]
+    fn warm_path_and_burst_on_card() {
+        use std::time::Instant;
+        let Some((device, _queue)) = ray_device() else { return };
+        let start = Instant::now();
+        let mut path = Path::new(&device).unwrap();
+        let setup = start.elapsed();
+        let single = Variant::of(&crate::look::LookUniform::zeroed());
+        let burst = Variant { burst: true, ..single };
+        let no_paint = || panic!("unpainted build requested paint");
+        let start = Instant::now();
+        path.warm(&device, single, no_paint);
+        let scheduled = start.elapsed();
+        assert!(path.building.is_some());
+        path.warm(&device, single, no_paint);
+        assert!(path.ready(&device, single, no_paint));
+        assert!(path.building.is_none());
+        let built = start.elapsed();
+        let start = Instant::now();
+        assert!(path.ready(&device, single, no_paint));
+        let reuse = start.elapsed();
+        let start = Instant::now();
+        assert!(!path.burst_ready(&device, burst, no_paint));
+        let switch = start.elapsed();
+        assert!(path.building.is_some());
+        assert!(path.ready(&device, single, no_paint));
+        assert!(path.ready(&device, burst, no_paint));
+        assert!(path.burst_ready(&device, burst, no_paint));
+        assert_eq!(path.pipelines.len(), 2);
+        println!("Setup {setup:?}, queued {scheduled:?}, first build {built:?}, reuse {reuse:?}, burst requested {switch:?}, burst ready {:?}", start.elapsed());
+
+        let painted = Variant { paint: 7, finish: 3, ..single };
+        path.warm(&device, painted, || super::super::paint::generated(&[crate::materials::Kind::Clay].into_iter().collect(), &[]));
+        assert!(path.ready(&device, painted, || panic!("built the same palette twice")));
+        assert!(path.module_for(7).is_some());
+        assert_eq!(path.pipelines.len(), 3);
+    }
+
+    /// Whether the pass is made on this card: the shader compiles for it and
+    /// its layout matches. Needs the card, so it is run by name:
+    /// `cargo test --release path::tests -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn the_pass_is_made_on_a_card_with_ray_queries() {
+        let Some((device, _queue)) = ray_device() else { return };
         let mut path = Path::new(&device).expect("the path tracing pass was refused");
         // The pass that looks at the noise area by area is made the first
         // time a picture is measured: here, so the card's word on it is known.
