@@ -14,6 +14,8 @@ struct Motion {
 @group(0) @binding(4) var<storage, read> old_guides: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> result: array<vec4<f32>>;
 
+@group(0) @binding(6) var<storage, read> surfaces: array<vec4<f32>>;
+
 fn index(p: vec2<i32>) -> u32 {
     return u32(p.y) * u32(m.frame.x) + u32(p.x);
 }
@@ -44,6 +46,11 @@ fn stabilize(@builtin(global_invocation_id) id: vec3<u32>) {
     let pos = (old * vec2<f32>(0.5, -0.5) + 0.5) * m.frame.xy - 0.5;
     let base = vec2<i32>(floor(pos));
     let frac = fract(pos);
+    // Allow a wider range only where the path samples themselves disagree.
+    let scale = 0.035 + length(color);
+    let noise = min(0.30, sqrt(max(surfaces[i].w, 0.0)) * 1.73 / scale);
+    let filtered = surfaces[i].rgb;
+    let limit = 0.055 + 0.85 * noise;
     var accumulated = vec3<f32>(0.0);
     var weight = 0.0;
     for (var k = 0; k < 4; k++) {
@@ -52,15 +59,33 @@ fn stabilize(@builtin(global_invocation_id) id: vec3<u32>) {
         if (any(q < vec2<i32>(0)) || any(q >= size)) { continue; }
         let j = index(q);
         let prior = old_guides[j];
-        if (abs(depth - prior.w) > tolerance || dot(prior.xyz, g.xyz) < 0.96) { continue; }
+        if (prior.w <= 0.0 || abs(depth - prior.w) > tolerance || dot(prior.xyz, g.xyz) < 0.96) { continue; }
         let w = select(1.0 - frac, frac, off != vec2<i32>(0));
-        accumulated += w.x * w.y * history[j].rgb;
-        weight += w.x * w.y;
+        // Reject each tap before interpolation so one moving reflection
+        // cannot contaminate the three matching taps.
+        let c = history[j].rgb;
+        let delta = min(length(c - filtered), length(c - color)) / scale;
+        let confidence = 1.0 - smoothstep(limit * 0.4, limit, delta);
+        let tap = w.x * w.y * confidence;
+        accumulated += tap * c;
+        weight += tap;
     }
-    if (weight < 0.5) { return; }
+    if (weight < 0.2) { return; }
 
-    // Limit history to this frame's 3x3 colour range. Reject changing
-    // highlights and high-contrast details even when geometry matches.
+    let previous = accumulated / weight;
+    // A real ridge tends to survive reprojection. If the previous frame
+    // agrees better with the smooth estimate, temper the detail recovered
+    // by the spatial denoiser without dragging the old lighting along.
+    let detail = color - filtered;
+    let energy = dot(detail, detail);
+    let agreement = dot(previous - filtered, detail) / max(energy, 1e-10);
+    let unstable = 1.0 - smoothstep(0.0, 0.8, agreement);
+    let motion = length(pos - vec2<f32>(p));
+    let support = smoothstep(0.2, 0.85, weight);
+    let trust = support * (1.0 - smoothstep(8.0, 28.0, motion));
+    let correction = unstable * smoothstep(0.04, 0.2, noise) * trust;
+    // Blend history directly only on smooth patches.
+    var contrast = 0.0;
     var lo = color;
     var hi = color;
     for (var y = -1; y <= 1; y++) {
@@ -69,14 +94,14 @@ fn stabilize(@builtin(global_invocation_id) id: vec3<u32>) {
             let c = current[index(q)].rgb;
             lo = min(lo, c);
             hi = max(hi, c);
+            let d = c - color;
+            contrast += dot(d, d);
         }
     }
-    let previous = accumulated / weight;
-    let change = length(previous - color) / (0.06 + length(color));
-    let contrast = length(hi - lo) / (0.06 + length(color));
-    let trust = (1.0 - smoothstep(0.025, 0.12, change)) * (1.0 - smoothstep(0.10, 0.35, contrast));
-    // A fast orbit can move lighting even where the normals still match.
-    let motion = length(pos - vec2<f32>(p));
-    let blend = mix(0.36, 0.10, smoothstep(1.0, 12.0, motion));
-    result[i] = vec4<f32>(mix(color, clamp(previous, lo, hi), blend * trust * weight), current[i].a);
+    let flat = 1.0 - smoothstep(0.035, 0.11, sqrt(contrast / 8.0) / scale);
+    // Limit the change even if a thin glint is absent from the old
+    // picture. Keep the correction on the original colour line.
+    let amount = min(0.65 * correction, 0.12 * scale / max(sqrt(energy), 1e-7));
+    let blend = 0.58 * flat * trust * (1.0 - smoothstep(0.04, 0.14, length(previous - color) / scale));
+    result[i] = vec4<f32>(mix(color - amount * detail, clamp(previous, lo, hi), blend), current[i].a);
 }

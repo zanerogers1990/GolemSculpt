@@ -344,3 +344,18 @@ Use `python tools/check_render_hdr.py target/debug/sculpt.exe` with Pillow and a
 At 896 × 896 and 256 samples with Intel denoising, count pixels where any channel reaches 255 in the exported image. PBR Neutral gave 665 on polished metal, 446 on Antique Silver, 474 under coloured lights, 40 on Worn Steel, 13 on Gothic Pewter with the floor and zero on pewter under strips. Soft HDR gave zero in all six. On the sphere with bloom and vignette disabled, the count fell from 2,432 to zero, with identical alpha. With the default vignette the white backdrop corner measured 235 under both curves. With vignette off it stayed at 255.
 
 Across four alternating pairs in the new build, excluding the first pair for warm-up, median exports took 0.80 s under both curves for polished metal. The Gothic Pewter floor scene took 0.82 s with PBR Neutral and 0.86 s with Soft HDR. Both PBR Neutral exports matched the earlier build pixel for pixel.
+
+## Temporal detail filtering for recorded camera moves
+
+Temporal Denoise remains opt-in for path-traced recordings. Each of four reprojected taps must match depth, normal and either the current colour or the smooth estimate within a noise-dependent allowance. Direct blending fades out on edges and is clipped to the current neighbourhood. History also helps decide how much detail to recover, with a separate cap on the correction. The wavelet filter reuses its surface buffer after the last pass. Live view and still output do not use recording history.
+
+Gothic Pewter spine, 448 × 448, 120 frames, Soft HDR and built-in denoising at 16 samples against a separate 256-sample sequence with temporal off. Values are RMS in 8-bit Pillow L over the central 304 × 304 crop. Flicker measures consecutive changes in signed error against the corresponding reference frame.
+
+| Lighting | Image error before → after | Flicker before → after |
+| --- | --- | --- |
+| Studio with floor | 2.2219 → 2.1999 | 2.9668 → 2.9584 |
+| Strip studio | 3.1389 → 3.1375 | 4.3368 → 4.3354 |
+
+These gains are small. For studio reference pixels at or above 160, error rose slightly (12.28 → 12.29 with signed differences clipped to −128…127). All 120 strip frames with temporal disabled matched the prior build exactly. Four alternating 120-frame strip exports per build took 3.72 s median before and 3.82 s after, including startup and PNG output with other tests running. No speedup established.
+
+Run `python tools/check_render_temporal.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. Optionally append a mesh path. The test checks that history starts empty, changes a slow turn and is ignored for 30-degree jumps. Both the default sphere and the spine passed. A separate 28-frame run with Intel requested completed.

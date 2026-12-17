@@ -115,6 +115,7 @@ impl Denoise {
                     entry(3, &history.color),
                     entry(4, &history.guides),
                     entry(5, scratch),
+                    entry(6, &buffers.colours),
                 ],
             });
             {

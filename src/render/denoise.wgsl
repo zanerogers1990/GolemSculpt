@@ -250,6 +250,9 @@ fn cs_finish(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let filtered = src[i].rgb;
     let d = dn_luminance(filtered) - dn_luminance(raw);
+    // The wavelet passes are done with the depth slope. Reuse this slot
+    // for the smooth estimate and variance for temporal filtering, even if Intel replaces dst.
+    colours[i] = vec4<f32>(filtered * albedo, noise * a * a);
     let k = DN_KEEP * noise;
     let take = select(1.0, k / (k + d * d), k + d * d > 0.0);
     dst[i] = vec4<f32>(mix(raw, filtered, take) * albedo, 0.0);
