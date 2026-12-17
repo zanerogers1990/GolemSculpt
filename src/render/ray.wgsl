@@ -298,7 +298,7 @@ fn hit_light(h: Hit, dir: vec3<f32>, pixel: vec2<u32>, dim: u32) -> vec3<f32> {
             if (look.light_pos[i].w > 0.5) {
                 // A softbox's light falls off with distance as the shading has it.
                 let c = look.light_pos[i].xyz - h.at;
-                strength *= look.light_up[i].w / max(dot(c, c), 1e-12);
+                strength *= panel_falloff(i, c);
             }
             light += strength * nl;
         }

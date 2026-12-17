@@ -87,8 +87,8 @@ struct Look {
     floor: vec4<f32>,
     // xy (world x and z) its middle, z how strongly it reflects, w how blurred
     floor_more: vec4<f32>,
-    // Each light as a softbox (render/ltc.rs): its middle, w 1 for a softbox
-    // (0 for a plain direction)...
+    // Each light as a softbox (render/ltc.rs): its middle, w 1 for a studio
+    // panel, 2 for a local panel, 0 for a plain direction...
     light_pos: array<vec4<f32>, 8>,
     // ...half its width as a vector, w the radiance that gives the light's
     // intensity at the subject (pi over its solid angle)...
@@ -514,6 +514,39 @@ fn get_light(i: i32, s: Surface) -> Light {
     }
     l.shadow = select(1.0, s.shadow, i == 0) * contact;
     return l;
+}
+
+// A nearby panel can be seen edge on or from its dark side. For preview
+// shading, use its projected area and limit the peak at the face itself.
+// The path tracer samples the actual rectangle for direct lighting.
+fn panel_falloff(i: i32, to: vec3<f32>) -> f32 {
+    let far = max(dot(to, to), 1e-12);
+    let gain = look.light_up[i].w / far;
+    if (look.light_pos[i].w < 1.5) {
+        return gain;
+    }
+    let facing = saturate(dot(to, look.light_dir[i].xyz) * inverseSqrt(far));
+    return min(gain * facing, look.light_side[i].w);
+}
+
+// Layers which have no rectangle integral use the panel's centre.
+fn detail_light(i: i32, s: Surface) -> Light {
+    var light = get_light(i, s);
+    if (look.light_pos[i].w > 1.5) {
+        let to = look.light_pos[i].xyz - s.world;
+        light.color *= panel_falloff(i, to);
+        light.dir = to * inverseSqrt(max(dot(to, to), 1e-12));
+    }
+    return light;
+}
+
+fn floor_weight(i: i32, at: vec3<f32>) -> f32 {
+    var cosine = max(look.light_dir[i].y, 0.0);
+    if (look.light_pos[i].w > 1.5) {
+        let to = look.light_pos[i].xyz - at;
+        cosine = max(to.y, 0.0) * inverseSqrt(max(dot(to, to), 1e-12)) * panel_falloff(i, to);
+    }
+    return luminance(look.light_color[i].rgb) * cosine;
 }
 
 fn light_count() -> i32 {
@@ -998,8 +1031,11 @@ fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, 
             let side = look.light_side[i].xyz;
             let up = look.light_up[i].xyz;
             let to_light = c - s.world;
-            let far = dot(to_light, to_light);
-            let falloff = look.light_up[i].w / max(far, 1e-12);
+            let far = max(dot(to_light, to_light), 1e-12);
+            let falloff = panel_falloff(i, to_light);
+            if (falloff <= 0.0) {
+                continue;
+            }
             var lit = direct_diffuse * (saturate(dot(n, to_light) * inverseSqrt(far)) * falloff);
             let height = dot(n, to_light);
             let reach = abs(dot(n, side)) + abs(dot(n, up));
@@ -1054,7 +1090,7 @@ fn light_sample(s: Surface, m: MaterialSample) -> vec3<f32> {
         var scatter = vec3<f32>(0.0);
         let count = light_count();
         for (var i = 0; i < count; i++) {
-            let light = get_light(i, s);
+            let light = detail_light(i, s);
             let ndl = dot(m.normal, light.dir);
             // A sharp lobe that keeps its energy, with a dielectric's fresnel:
             // a film of wet or wax, lit on the bumped normal so it breaks up.
@@ -1124,10 +1160,10 @@ fn lacquer_over(s: Surface, under: vec3<f32>) -> vec3<f32> {
                     + up * clamp(dot(hit, up) / dot(up, up), -1.0, 1.0);
             }
             let to = q - s.world;
-            let far = dot(c - s.world, c - s.world);
-            dir = normalize(to);
+            let far = max(dot(c - s.world, c - s.world), 1e-12);
+            dir = to * inverseSqrt(max(dot(to, to), 1e-12));
             widen = saturate(a + sqrt(length(side) * length(up)) / (2.0 * sqrt(far)));
-            falloff = look.light_up[i].w / max(far, 1e-12) * (a / widen) * (a / widen);
+            falloff = panel_falloff(i, c - s.world) * (a / widen) * (a / widen);
         }
         let nl = saturate(dot(n, dir));
         if (nl <= 0.0) {
@@ -1373,7 +1409,7 @@ fn finish_plastic(s: Surface, params: FinishParams) -> MaterialSample {
     var back_light = vec3<f32>(0.0);
     let count = light_count();
     for (var i = 0; i < count; i++) {
-        let light = get_light(i, s);
+        let light = detail_light(i, s);
         let shadowed = light.color * light.shadow;
         diffuse_a += shadowed * saturate(dot(n_big, light.dir));
         glint_a += shadowed * flake_glint(n_big, light.dir, s.v);
@@ -2009,7 +2045,7 @@ fn finish_resin(s: Surface, params: FinishParams) -> MaterialSample {
     var inside = ambient(n) * s.ao;
     let count = light_count();
     for (var i = 0; i < count; i++) {
-        let light = get_light(i, s);
+        let light = detail_light(i, s);
         glow += light.color * pow(saturate(dot(bent, light.dir)), spread);
         inside += light.color * light.shadow * saturate(dot(n, light.dir));
     }
@@ -2366,7 +2402,7 @@ fn fs_floor(in: FloorOut) -> @location(0) vec4<f32> {
         var reaching = 0.0;
         let count = light_count();
         for (var i = 0; i < count; i++) {
-            let w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
+            let w = floor_weight(i, in.world);
             given += w;
             reaching += w * ray_reach(i, count, reaches, around.a);
         }

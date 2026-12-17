@@ -41,6 +41,9 @@ const SIZE: Setting = number(
      bare bulb or the sun: crisp shadows, tight highlights. Big (30 to 90) is a large softbox: soft shadows, broad highlights.",
 );
 const SHAPE: Setting = choice("shape", &["square", "tall", "wide"], "Its shape at the size it has: square, or a strip light standing up (tall) or lying down (wide), an eighth as wide as it is long.");
+const LOCAL: Setting = flag("local", "Place a panel near the model. Use aim_at, highlight_at or aim_point to pick its target. Off restores studio lighting.");
+const DISTANCE: Setting = number("distance", "Local panel distance from its target in scene radii, 0.05 to 3. Target brightness stays fixed as distance changes.");
+const CENTER_TARGET: Setting = flag("center_target", "Reset the local panel target to the scene center before aiming.");
 const WIDE: Setting = number("wide", "Its exact width in degrees, 0 to 150, in place of size and shape.");
 const TALL: Setting = number("tall", "Its exact height in degrees, 0 to 150, in place of size and shape.");
 const VIEWPORT_SHADOW: Setting = flag(
@@ -77,14 +80,14 @@ pub static COMMANDS: &[Command] = &[
         about: "Add a light of your own and set it up in one go (switching to your own lights if the preset's are in \
                 use). With nothing given it is white, brightness 1, 10 degrees across, from the upper side of the \
                 view where no light stands yet. Eight lights is the most.",
-        settings: &[NAME, ON, AROUND, HEIGHT, AIM_AT, HIGHLIGHT_AT, AIM_POINT, BRIGHTNESS, COLOUR, SIZE, SHAPE, WIDE, TALL, VIEWPORT_SHADOW],
+        settings: &[NAME, ON, AROUND, HEIGHT, AIM_AT, HIGHLIGHT_AT, AIM_POINT, BRIGHTNESS, COLOUR, SIZE, SHAPE, WIDE, TALL, LOCAL, DISTANCE, CENTER_TARGET, VIEWPORT_SHADOW],
     },
     Command {
         name: "change_light",
         area: "look",
         about: "Change one of your own lights: move it (by its angles, or by the spot on the model it should light), \
                 rename it, switch it on or off, or set its brightness, colour, size and shape. Only what is given changes.",
-        settings: &[LIGHT, NAME, ON, AROUND, HEIGHT, AIM_AT, HIGHLIGHT_AT, AIM_POINT, BRIGHTNESS, COLOUR, SIZE, SHAPE, WIDE, TALL, VIEWPORT_SHADOW],
+        settings: &[LIGHT, NAME, ON, AROUND, HEIGHT, AIM_AT, HIGHLIGHT_AT, AIM_POINT, BRIGHTNESS, COLOUR, SIZE, SHAPE, WIDE, TALL, LOCAL, DISTANCE, CENTER_TARGET, VIEWPORT_SHADOW],
     },
     Command {
         name: "remove_light",

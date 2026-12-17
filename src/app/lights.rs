@@ -7,7 +7,7 @@
 use glam::{Vec2, Vec3};
 
 use super::{Drag, Running};
-use crate::look::lights::{self, Aim};
+use crate::look::lights::Aim;
 
 // Undo for the lights: each change to them is one undo step.
 mod undo;
@@ -103,10 +103,10 @@ impl Running {
     fn stand_light(&mut self, at: usize, point: Vec3, toward: Vec3) -> Result<(), String> {
         let bounds = self.doc.scene.bounds(&self.doc.mesh);
         let look = &mut self.doc.opts.look;
-        let Some(light) = look.own.lights.get(at) else { return Err("There is no such light.".into()) };
-        let boxed = light.is_softbox(look.softboxes);
-        let from = lights::seen_along(point, toward, (bounds.min, bounds.max), boxed);
-        look.aim_own_light(at, from);
+        if at >= look.own.lights.len() {
+            return Err("There is no such light.".into());
+        }
+        look.aim_from_spot(at, point, toward, (bounds.min, bounds.max));
         self.redraw = true;
         Ok(())
     }

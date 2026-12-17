@@ -1165,7 +1165,7 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             }
             if (softbox) {
                 let c = look.light_pos[i].xyz - at;
-                given *= look.light_up[i].w / max(dot(c, c), 1e-12);
+                given *= panel_falloff(i, c);
             }
             let seen = mix(vec3<f32>(1.0), lit, b.scatter_shadow);
             sum += given * seen * max(wrapped - saturate(nl), 0.0) * b.scatter;
@@ -1200,8 +1200,16 @@ fn pt_floor_light(at: vec3<f32>) -> vec3<f32> {
         color = ambient(up) * 0.5;
     }
     var lit = 1.0;
-    if (light_count() > 0 && look.light_dir[0].y > 0.0) {
-        lit = select(0.0, 1.0, pt_clear(at + up * pt_offset(at), pt_distant_toward(0), pt.params.w));
+    let local = look.light_pos[0].w > 1.5;
+    if (light_count() > 0 && select(look.light_dir[0].y > 0.0, floor_weight(0, at) > 0.0, local)) {
+        var toward = pt_distant_toward(0);
+        var far = pt.params.w;
+        if (local) {
+            let to = look.light_pos[0].xyz - at;
+            toward = normalize(to);
+            far = length(to) * 0.999;
+        }
+        lit = select(0.0, 1.0, pt_clear(at + up * pt_offset(at), toward, far));
     }
     return color * mix(1.0, lit, look.floor.w);
 }
@@ -1227,7 +1235,7 @@ fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f3
             l = glow.l;
             far = glow.far;
         } else {
-            w = luminance(look.light_color[i].rgb) * max(look.light_dir[i].y, 0.0);
+            w = floor_weight(i, at);
             if (w <= 0.0) {
                 continue;
             }

@@ -211,6 +211,25 @@ fn one(ui: &mut egui::Ui, look: &mut Look, at: usize, tips: bool) {
         "How strong this light is. 1 is about a main light; a fill light is nearer 0.4.",
     );
     color_row(ui, "Colour", &mut light.colour);
+    tip(
+        theme::checkbox(ui, &mut light.local, "Local Light", ACCENT()),
+        tips,
+        "Place a panel near the model. Light This Spot or Put Shine Here sets its target. The dot moves it around that target. Use Rendered View for accurate shadows.",
+    );
+    if light.local {
+        tip(
+            theme::slider(ui, "Distance", &mut light.distance, lights::NEAREST..=lights::FARTHEST, two),
+            tips,
+            "Distance from the target in scene radii. Bring it close to light a smaller area. Size and brightness stay the same at the target.",
+        );
+        if light.target != [0.0; 3] {
+            if theme::button(ui, ui.available_width(), "Aim at Scene Center", ButtonStyle::default()).clicked() {
+                light.target = [0.0; 3];
+            }
+        } else {
+            theme::hint(ui, "Aimed at scene center. Use Light This Spot to pick a detail.");
+        }
+    }
     let mut size = light.size();
     let before = size;
     let readout = |v: f32| if v < 10.0 { format!("{v:.1}\u{b0}") } else { degrees(v) };
@@ -309,7 +328,7 @@ fn all(ui: &mut egui::Ui, o: &mut Options) {
         theme::checkbox(ui, &mut look.softboxes, "Softbox Lights", ACCENT()),
         tips,
         "Light with softboxes, as a photo studio does: each light a glowing panel of its own size and shape, which \
-         shows as a soft highlight on glossy surfaces. Off, each light is a point far away.",
+         shows as a soft highlight on glossy surfaces. Off, studio lights are distant points. Local lights stay panels.",
     );
     if look.shadows {
         let sizes = crate::render::quality::SHADOW_SIZES;

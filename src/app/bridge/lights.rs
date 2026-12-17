@@ -89,6 +89,7 @@ impl Running {
                     "colour": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()],
                     "size": round(light.size()), "shape": light.shape().key(),
                     "wide": round(light.wide), "tall": round(light.tall),
+                    "local": light.local, "distance": round(light.distance), "target_offset": light.target,
                     "casts_viewport_shadow": own.on && caster == Some(i),
                 })
             })
@@ -234,6 +235,15 @@ impl Running {
         }
         if let Some(v) = within(args, "tall", 0.0, lights::BIGGEST) {
             light.tall = v;
+        }
+        if let Some(v) = flag(args, "local") {
+            light.local = v;
+        }
+        if let Some(v) = within(args, "distance", lights::NEAREST, lights::FARTHEST) {
+            light.distance = v;
+        }
+        if flag(args, "center_target") == Some(true) {
+            light.target = [0.0; 3];
         }
         // Where it stands by what it lights, last: its size (softbox or not) is settled.
         let size = self.view.size;

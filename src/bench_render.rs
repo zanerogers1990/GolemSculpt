@@ -688,6 +688,10 @@ pub fn run_shots(folder: &Path) {
         return;
     }
     let result = with_gpu(|gpu| {
+        // Opt in explicitly. Ordinary viewport comparisons need no path tracer.
+        if std::env::var("SCULPT_SHOTS").as_deref() == Ok("path_local") {
+            return local_panels(gpu, folder);
+        }
         for shot in shots().into_iter().filter(|s| wanted_shot(&s.name)) {
             let mut stage = Stage::new(gpu, SHOT_SIZE);
             stage.guides = true;
@@ -767,6 +771,68 @@ pub fn run_shots(folder: &Path) {
     });
     if let Err(e) = result {
         eprintln!("{e}");
+    }
+}
+
+/// SCULPT_SHOTS=path_local with --render-shots. Use the same camera,
+/// objects and light direction for each distance. Start the build from
+/// a regular viewport draw, as opening Render Picture does.
+fn local_panels(gpu: &Gpu, folder: &Path) {
+    assert!(gpu.rays, "path_local requires ray tracing");
+    let mut stage = Stage::new(gpu, (1000, 640));
+    stage.meshes.push((1, bumpy_sphere(150_000)));
+    for x in [-1.85, 0.0, 1.85] {
+        stage.objects.push((1, Mat4::from_translation(Vec3::new(x, 0.0, 0.0)) * Mat4::from_scale(Vec3::splat(0.87))));
+    }
+    stage.frame_camera(-12.0, 13.0);
+    stage.camera.distance *= 0.84;
+    let spec = "matcap=off,light=studio,finish=clay:warm_grey,floor,softboxes,mylights=3,shadows,backdrop=0.27,gradient=off,refine,samples=256";
+    look::apply_spec(&mut stage.opts, spec, 2.0);
+    let bounds = stage.bounds();
+    let look = &mut stage.opts.look;
+    look.own.around = 0.4;
+    look.own.lights[0].set_size(28.0);
+    look.own.lights[0].colour = [1.0, 0.78, 0.54];
+    look.own.lights[1].brightness = 0.16;
+    look.own.lights[2].brightness = 0.55;
+    stage.renderer.warm_picture = true;
+    stage.draw(gpu);
+    for (name, local, distance) in [("studio", false, 1.0), ("near", true, 0.22), ("far", true, 0.85)] {
+        let look = &mut stage.opts.look;
+        look.own.lights[0].local = local;
+        look.own.lights[0].distance = distance;
+        let direction = Vec3::new(-0.48, 0.55, 0.68).normalize();
+        look.aim_from_spot(0, direction * 0.87, direction, (bounds.min, bounds.max));
+        stage.renderer.picture = false;
+        stage.renderer.path_traced = false;
+        stage.renderer.ray_traced = false;
+        stage.renderer.burst = 1;
+        stage.draw(gpu);
+        let save = |stage: &Stage, mode: &str| {
+            let pic = crate::render::read_texture(gpu, &stage.target);
+            pic.save(folder.join(format!("{name}-{mode}.png"))).unwrap();
+        };
+        save(&stage, "preview");
+        stage.renderer.picture = true;
+        stage.renderer.path_traced = true;
+        stage.renderer.ray_traced = true;
+        let started = Instant::now();
+        stage.draw(gpu);
+        let first = started.elapsed();
+        assert!(stage.renderer.path_drew());
+        stage.renderer.burst = 8;
+        let mut shown = stage.renderer.samples_shown();
+        let mut steps = 1;
+        while stage.renderer.refining() {
+            stage.draw(gpu);
+            let next = stage.renderer.samples_shown();
+            assert!(stage.renderer.path_drew() && next > shown && next - shown <= 8);
+            shown = next;
+            steps += 1;
+        }
+        assert_eq!(shown, 256);
+        println!("{name} first {first:?}, {shown} samples in {steps} passes, total {:?}", started.elapsed());
+        save(&stage, "path");
     }
 }
 

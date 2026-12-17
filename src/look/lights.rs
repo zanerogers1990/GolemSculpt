@@ -28,6 +28,9 @@ pub use lighting::Lighting;
 pub const MOST: usize = MAX_LIGHTS;
 /// The top of a light's Brightness slider (a preset's key is about 1.5).
 pub const BRIGHTEST: f32 = 5.0;
+/// Distance from a local panel to its target, in scene radii.
+pub const NEAREST: f32 = 0.05;
+pub const FARTHEST: f32 = 3.0;
 /// A light's size, in degrees across as seen from the model: from next to
 /// nothing (a point: crisp shadows) to most of the sky on its side.
 pub const SMALLEST: f32 = 0.1;
@@ -69,6 +72,11 @@ pub struct OwnLight {
     /// thin is a strip light.
     pub wide: f32,
     pub tall: f32,
+    /// A panel aimed at a particular spot. Studio lights keep their old placement.
+    pub local: bool,
+    pub distance: f32,
+    /// Offset from the scene centre in units of its bounding sphere radius.
+    pub target: [f32; 3],
 }
 
 impl Default for OwnLight {
@@ -82,6 +90,9 @@ impl Default for OwnLight {
             brightness: 1.0,
             wide: 10.0,
             tall: 10.0,
+            local: false,
+            distance: 1.0,
+            target: [0.0; 3],
         }
     }
 }
@@ -167,7 +178,7 @@ impl OwnLight {
     /// own) and not a direction: Softbox Lights is on, and it is big enough
     /// to be more than a point.
     pub fn is_softbox(&self, softboxes: bool) -> bool {
-        softboxes && self.narrow().to_radians() * 0.5 >= SOFTBOX_SMALLEST
+        self.local || (softboxes && self.narrow().to_radians() * 0.5 >= SOFTBOX_SMALLEST)
     }
 
     /// Every number brought into its range, so a file written by hand (or a
@@ -183,6 +194,9 @@ impl OwnLight {
             brightness: number(self.brightness, 1.0).clamp(0.0, BRIGHTEST),
             wide: number(self.wide, 10.0).clamp(0.0, BIGGEST),
             tall: number(self.tall, 10.0).clamp(0.0, BIGGEST),
+            local: self.local,
+            distance: number(self.distance, 1.0).clamp(NEAREST, FARTHEST),
+            target: self.target.map(|x| number(x, 0.0).clamp(-1.0, 1.0)),
         }
     }
 }
@@ -354,6 +368,14 @@ pub fn angles(toward: Vec3, axes: Axes) -> (f32, f32) {
     (around, height)
 }
 
+fn scene_sphere((min, max): (Vec3, Vec3)) -> (Vec3, f32) {
+    if min.is_finite() && max.is_finite() {
+        ((min + max) * 0.5, ((max - min).length() * 0.5).max(1e-3))
+    } else {
+        (Vec3::ZERO, 1.0)
+    }
+}
+
 /// The direction a light must stand in, from the middle of the scene, to lie
 /// along `toward` as seen from `point`. A light far away lies the same way
 /// from everywhere: `toward` itself. A softbox (`boxed`) has a place of its
@@ -443,6 +465,7 @@ impl Look {
                     brightness: spec.intensity,
                     wide: (wide * size).clamp(0.0, BIGGEST),
                     tall: (tall * size).clamp(0.0, BIGGEST),
+                    ..OwnLight::default()
                 }
             })
             .collect()
@@ -498,6 +521,20 @@ impl Look {
         if let Some(light) = self.own.lights.get_mut(at) {
             (light.around, light.height) = angles(toward, axes);
         }
+    }
+
+    /// A local panel moves around the selected spot. A studio panel stays
+    /// on its sphere and is placed where the line through that spot meets it.
+    pub fn aim_from_spot(&mut self, at: usize, point: Vec3, toward: Vec3, scene: (Vec3, Vec3)) {
+        let Some(light) = self.own.lights.get_mut(at) else { return };
+        let from = if light.local {
+            let (centre, radius) = scene_sphere(scene);
+            light.target = ((point - centre) / radius).clamp(Vec3::NEG_ONE, Vec3::ONE).to_array();
+            toward
+        } else {
+            seen_along(point, toward, scene, light.is_softbox(self.softboxes))
+        };
+        self.aim_own_light(at, from);
     }
 
     /// One more light, where it can be seen to do something: from the upper
@@ -573,28 +610,28 @@ impl Look {
             u.light_dir[i] = [d.x, d.y, d.z, (light.narrow().to_radians() * 0.5).tan()];
             u.light_color[i] = [c[0] * k, c[1] * k, c[2] * k, 0.0];
         }
-        // Softboxes, as `uniform` makes a preset's: each light a rectangle
-        // facing the middle of the scene from its direction, studio-far.
-        if self.softboxes {
-            let (min, max) = (f.scene_min, f.scene_max);
-            let (centre, radius) = if min.is_finite() && max.is_finite() {
-                ((min + max) * 0.5, ((max - min).length() * 0.5).max(1e-3))
-            } else {
-                (Vec3::ZERO, 1.0)
-            };
-            let distance = radius * SOFTBOX_DISTANCE;
+        // The angular size and brightness refer to the target. Moving a
+        // local panel closer makes the falloff steeper around that spot.
+        if self.softboxes || lit.iter().any(|l| l.local) {
+            let (centre, radius) = scene_sphere((f.scene_min, f.scene_max));
             for (i, light) in lit.iter().enumerate() {
-                let (half_w, half_h) = (light.wide.to_radians() * 0.5, light.tall.to_radians() * 0.5);
-                if half_w.min(half_h) < SOFTBOX_SMALLEST {
-                    // Too small to be anything but a point: a direction.
+                if !light.is_softbox(self.softboxes) {
                     continue;
                 }
+                let (target, distance, kind) = if light.local {
+                    (centre + radius * Vec3::from_array(light.target), radius * light.distance, 2.0)
+                } else {
+                    (centre, radius * SOFTBOX_DISTANCE, 1.0)
+                };
+                // A local light is always a rectangle, even at the smallest size.
+                let half_w = (light.wide.to_radians() * 0.5).max(1e-4);
+                let half_h = (light.tall.to_radians() * 0.5).max(1e-4);
                 let d = Vec3::from_slice(&u.light_dir[i][..3]);
                 let right = Vec3::Y.cross(d).normalize_or(Vec3::X);
                 let up = d.cross(right);
                 let (a, b) = (distance * half_w.tan(), distance * half_h.tan());
                 let solid = 4.0 * (a * b / ((a * a + distance * distance) * (b * b + distance * distance)).sqrt()).asin();
-                u.light_pos[i] = (centre + d * distance).extend(1.0).to_array();
+                u.light_pos[i] = (target + d * distance).extend(kind).to_array();
                 u.light_side[i] = (right * a).extend(std::f32::consts::PI / solid.max(1e-9)).to_array();
                 u.light_up[i] = (up * b).extend(distance * distance).to_array();
             }
@@ -996,6 +1033,38 @@ mod tests {
     }
 
     #[test]
+    fn local_panel_orbits_the_clicked_spot_and_keeps_its_apparent_size() {
+        let mut look = Look::default();
+        look.use_own_lights(true);
+        look.softboxes = false;
+        let f = frame(Vec3::NEG_Z, Vec3::Y);
+        let bounds = (f.scene_min, f.scene_max);
+        let (_, radius) = scene_sphere(bounds);
+        let point = Vec3::new(-0.8, 0.4, 0.3);
+        let toward = Vec3::new(1.0, 0.3, 1.0).normalize();
+        look.own.lights[0].local = true;
+        look.own.lights[0].distance = 0.25;
+        look.aim_from_spot(0, point, toward, bounds);
+        let near = look.uniform(&f);
+        assert_eq!(near.light_pos[0][3], 2.0);
+        assert_eq!(near.light_pos[1][3], 0.0);
+        let centre = Vec3::from_slice(&near.light_pos[0]);
+        assert!(centre.abs_diff_eq(point + toward * (0.25 * radius), 1e-5));
+        assert!((near.light_up[0][3] - point.distance_squared(centre)).abs() < 1e-5);
+        look.own.lights[0].distance = 0.5;
+        let far = look.uniform(&f);
+        assert!(Vec3::from_slice(&far.light_side[0]).abs_diff_eq(Vec3::from_slice(&near.light_side[0]) * 2.0, 1e-5));
+        assert!((far.light_side[0][3] - near.light_side[0][3]).abs() < 1e-4);
+        assert_eq!(near.light_color, far.light_color);
+        let restored: OwnLight = serde_json::from_str(&serde_json::to_string(&look.own.lights[0]).unwrap()).unwrap();
+        assert_eq!(restored, look.own.lights[0]);
+        look.sky.on = true;
+        look.sky.with_my_lights = true;
+        let sky = look.uniform(&f);
+        assert_eq!(sky.light_pos[1], far.light_pos[0]);
+    }
+
+    #[test]
     fn numbers_that_are_not_numbers_do_not_reach_the_shaders() {
         let mut look = Look::default();
         look.use_own_lights(true);
@@ -1008,6 +1077,9 @@ mod tests {
             colour: [f32::NAN, 2.0, -1.0],
             ..OwnLight::default()
         };
+        look.own.lights[1].local = true;
+        look.own.lights[1].target = [f32::INFINITY, f32::NAN, 999.0];
+        look.own.lights[1].distance = f32::NAN;
         look.own.around = f32::NAN;
         let u = look.uniform(&frame(Vec3::NEG_Z, Vec3::Y));
         assert!(bytemuck::cast_slice::<LookUniform, f32>(&[u]).iter().all(|v| v.is_finite()));
