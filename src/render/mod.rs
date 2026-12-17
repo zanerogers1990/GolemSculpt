@@ -287,6 +287,9 @@ struct Targets {
     /// The running average of the still picture's samples (refine.rs),
     /// made the first time this size refines.
     refine: Option<refine::Buffers>,
+    /// Samples accumulated here, including when the path tracer keeps
+    /// its own sums and needs no running-average textures.
+    shown: u32,
     /// What the rays found for each pixel (ray.rs), made the first time
     /// this size is ray traced.
     rays: Option<ray::Outputs>,
@@ -1041,6 +1044,7 @@ impl Renderer {
             last_inputs: None,
             changing: false,
             refine: None,
+            shown: 1,
             rays: None,
         };
         self.post.resize(gpu, size, &targets.gbuf, &targets.scene, &targets.depth);
@@ -1211,7 +1215,7 @@ impl Renderer {
 
     /// How many samples the picture last drawn into the current target holds.
     pub fn samples_shown(&self) -> u32 {
-        self.targets.as_ref().and_then(|t| t.refine.as_ref()).map_or(1, refine::Buffers::shown)
+        self.targets.as_ref().map_or(1, |t| t.shown)
     }
 
     /// Moves whenever any mesh's buffers are sent again or let go: the
@@ -1558,6 +1562,10 @@ impl Renderer {
         key.push(&(traced as u32));
         key.push(&(path as u32));
         key.push(&(denoising as u32));
+        // Stop When Clean already keeps full precision sums. Use them as
+        // the running average too, and never mix that with ordinary folds.
+        let adaptive = summing && self.measure_noise;
+        key.push(&(adaptive as u32));
         // A picture that changes frame after frame is in motion: its costlier
         // parts (the soft shadow's taps, the occlusion's, the softboxes'
         // highlights) are drawn the cheaper way meanwhile, and the first
@@ -1585,7 +1593,7 @@ impl Renderer {
         let wanted = if lit && !(self.steady && moving) { self.refine_to.max(1) } else { 1 };
         let targets = self.targets.as_mut().unwrap();
         let same = targets.drawn.as_ref() == Some(&key);
-        let shown = targets.refine.as_ref().map_or(1, refine::Buffers::shown);
+        let shown = targets.shown;
         let refining = same && shown < wanted;
         self.refine_pending = false;
         if same && !refining {
@@ -1594,9 +1602,6 @@ impl Renderer {
         }
         if !same {
             targets.drawn = None;
-            if let Some(buffers) = &mut targets.refine {
-                buffers.count = 0;
-            }
         }
         // Which sample this frame draws: 0 for a picture drawn afresh, then
         // each refining one with the camera moved a little.
@@ -1610,7 +1615,7 @@ impl Renderer {
         };
         // Only added to the picture, not finished: never its last sample.
         let quiet = self.accumulate_only && sample + burst < wanted;
-        if refining && targets.refine.is_none() {
+        if refining && !adaptive && targets.refine.is_none() {
             targets.refine = Some(self.refine.buffers(gpu, size, &targets.scene, HDR_FORMAT));
         }
         let mut globals = *globals;
@@ -1894,7 +1899,7 @@ impl Renderer {
             // The path tracer's picture, where the viewport pass's would go
             // (path.rs).
             let out = match (sample, &targets.refine) {
-                (1.., Some(buffers)) => &buffers.sample,
+                (1.., Some(buffers)) if !adaptive => &buffers.sample,
                 _ => &targets.scene,
             };
             let inputs = path::Inputs {
@@ -1920,8 +1925,11 @@ impl Renderer {
                 lens[2] = look.cam_params[1];
             }
             let shift = refine::jitter(sample);
-            let params =
+            let mut params =
                 path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights, burst, shift);
+            if adaptive {
+                params.burst[3] = if quiet { -1.0 } else { (sample + burst) as f32 };
+            }
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
                 if settle_glow {
                     // The painted glow's reach, told now that everything the
@@ -2011,24 +2019,17 @@ impl Renderer {
                 view.draw(gpu, encoder, out, &targets.depth, &uniform);
             }
         }
-        // The sample into the average, which then stands in the scene's
-        // place for the post effects.
-        if sample > 0 {
-            let targets = self.targets.as_mut().unwrap();
-            if let Some(buffers) = &mut targets.refine {
-                self.refine.fold(gpu, encoder, buffers, &targets.scene, burst);
-                self.refine_pending = buffers.shown() < wanted;
-                // The last sample in: what noise is left smoothed away, in
-                // the average's place.
-                if denoising
-                    && !self.refine_pending
-                    && let Some(tracer) = self.path.as_mut()
-                {
-                    tracer.denoise(gpu, encoder, &targets.scene, size, sample + burst);
-                }
-            }
-        } else {
-            self.refine_pending = wanted > 1;
+        // Adaptive pictures already have full-precision sums. Ordinary
+        // pictures still fold each batch into their running average.
+        let targets = self.targets.as_mut().unwrap();
+        if sample > 0 && !adaptive {
+            let buffers = targets.refine.as_mut().expect("ordinary refinement has an average");
+            self.refine.fold(gpu, encoder, buffers, &targets.scene, sample, burst);
+        }
+        targets.shown = sample + burst;
+        self.refine_pending = targets.shown < wanted;
+        if denoising && !self.refine_pending && let Some(tracer) = self.path.as_mut() {
+            tracer.denoise(gpu, encoder, &targets.scene, size, targets.shown);
         }
         if quiet {
             self.targets.as_mut().unwrap().drawn = Some(key);

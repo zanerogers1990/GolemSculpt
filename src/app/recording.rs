@@ -746,7 +746,10 @@ impl Running {
             // next to start on), so the budget is the graphics card's time
             // and not only the time to hand it the work.
             let before = previous.replace(sent);
-            if last {
+            // A noise check consumes the path sums directly. Its last
+            // batch needs no colour processing unless the picture is done.
+            let check = self.renderer.burst_to;
+            if last || (check != 0 && self.renderer.samples_shown() >= check) {
                 break;
             }
             if !done && budget != Duration::MAX {

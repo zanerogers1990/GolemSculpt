@@ -63,16 +63,6 @@ pub struct Buffers {
     fold: [wgpu::BindGroup; 2],
     /// Which of `averages` holds the latest.
     front: usize,
-    /// Samples in the average; 0 until refining starts, when the picture
-    /// drawn last is the only one, in the scene texture.
-    pub count: u32,
-}
-
-impl Buffers {
-    /// Samples the picture shows now.
-    pub fn shown(&self) -> u32 {
-        self.count.max(1)
-    }
 }
 
 impl Refine {
@@ -176,7 +166,7 @@ impl Refine {
         };
         let seed = [bind(scene, &sample), bind(scene, &sample)];
         let fold = [bind(&averages[0], &sample), bind(&averages[1], &sample)];
-        Buffers { averages, sample, seed, fold, front: 0, count: 0 }
+        Buffers { averages, sample, seed, fold, front: 0 }
     }
 
     fn pass(
@@ -210,7 +200,7 @@ impl Refine {
     /// result into `scene` for the post effects. On the first sample the
     /// picture already in `scene` starts the average. Each call must go to
     /// the graphics card in a submission of its own (the weight is shared).
-    /// `samples` is how many samples what was drawn is the average of: one,
+    /// `count` samples are already in the picture. This batch adds `samples` more: one,
     /// or a path-traced burst's count (path.wgsl), which weighs as that many.
     pub fn fold(
         &self,
@@ -218,19 +208,18 @@ impl Refine {
         encoder: &mut wgpu::CommandEncoder,
         buffers: &mut Buffers,
         scene: &wgpu::TextureView,
+        count: u32,
         samples: u32,
     ) {
-        if buffers.count == 0 {
+        if count == 1 {
             let front = buffers.front;
             Self::pass(encoder, &[&buffers.averages[front]], &self.pipe_seed, &buffers.seed[front]);
-            buffers.count = 1;
         }
-        let weight = fold_weight(buffers.count, samples);
+        let weight = fold_weight(count, samples);
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&[weight, 0.0, 0.0, 0.0]));
         let (front, back) = (buffers.front, 1 - buffers.front);
         Self::pass(encoder, &[&buffers.averages[back], scene], &self.pipe_fold, &buffers.fold[front]);
         buffers.front = back;
-        buffers.count += samples.max(1);
     }
 }
 

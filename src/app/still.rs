@@ -438,7 +438,14 @@ impl Running {
             let to = if measured { run.next_check.min(run.samples) } else { run.samples }.max(run.shown + 1);
             self.renderer.burst = run.pace.burst;
             self.renderer.burst_to = if measured { to } else { 0 };
-            let draws = (to - run.shown).div_ceil(run.pace.burst.clamp(1, MOST_BURST));
+            // A requested burst can be a single sample while the shader
+            // builds. Give capture enough draws even then. It stops at
+            // burst_to using the number actually traced, or at the budget.
+            let draws = if measured {
+                to - run.shown
+            } else {
+                (to - run.shown).div_ceil(run.pace.burst.clamp(1, MOST_BURST))
+            };
             let budget = FRAME_BUDGET.saturating_sub(frame.elapsed());
             let before = run.shown;
             self.held_time = Some(run.clock);

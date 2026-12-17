@@ -12,7 +12,8 @@
 //! bound for Intel's denoiser, which makes the same picture of it from a
 //! third of the samples.
 //!
-//! So for a picture bound for Intel's denoiser each look at the noise also
+//! For a picture bound for Intel's denoiser, while enough plain areas
+//! remain to benefit from it, each look at the noise also
 //! denoises the picture as it stands (the built-in filter's passes without
 //! their last step, a few thousandths of a second, standing in for Intel's,
 //! which would take longer at every look than it could save) and compares
@@ -92,6 +93,9 @@ struct JudgeParams {
 /// What is kept for one picture between looks.
 struct Held {
     size: (u32, u32),
+    /// Once few plain areas remain, spend the time tracing them to the
+    /// stricter grain limit instead of filtering the whole picture again.
+    grain_only: bool,
     /// The denoised picture of the look before, and how many samples it had.
     before: wgpu::Buffer,
     samples: u32,
@@ -198,6 +202,7 @@ impl Settle {
             };
             self.held = Some(Held {
                 size,
+                grain_only: false,
                 before: buffer("path judge before", (pixels * LIGHT).max(LIGHT)),
                 samples: 0,
                 kept: buffer("path judge kept", across as u64 * down as u64 * KEPT),
@@ -279,6 +284,13 @@ impl Path {
         if *at != size || *of != size || samples < 2 || !Self::can_denoise(&gpu.device, size) {
             return None;
         }
+        if let Some(held) = self.settle.as_ref().and_then(|s| s.held.as_ref())
+            && held.size == size
+            && held.grain_only
+            && samples > held.samples
+        {
+            return self.noise(gpu, size, samples, judge.limit, judge.share).map(|left| (left, 0));
+        }
         let device = &gpu.device;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path judge") });
@@ -295,6 +307,12 @@ impl Path {
         }
         let counts = settle.counted(device)?;
         let (across, down) = areas_in(size);
+        // Only a plain area can finish sooner by comparing filtered
+        // pictures. Below 0.5% coverage even a small saving on each of them
+        // cannot usually pay for repeated full-frame filtering.
+        if let Some(h) = &mut settle.held {
+            h.grain_only = u64::from(counts[3]) * 200 < u64::from(across) * u64::from(down);
+        }
         let pixels = (size.0 as f32 * size.1 as f32).max(1.0);
         Some((NoiseLeft { noisy: counts[0] as f32 / pixels, open: counts[1], areas: across * down }, counts[2]))
     }
@@ -303,7 +321,8 @@ impl Path {
 /// `NOISE` with the denoised picture beside it (this file's top): one area
 /// to each worker, as there. Counted over the areas still open: their noisy
 /// pixels, how many stay open, and how many this look closed that their
-/// grain alone would have kept open.
+/// grain alone would have kept open. The last counter is the number of
+/// still-open plain areas, the only candidates for that shortcut.
 const JUDGE: &str = r#"
 struct JudgeParams {
     // x, y the picture's size; z the samples now; w the samples at the look
@@ -424,6 +443,9 @@ fn cs_judge(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         return;
     }
+    if (plain) {
+        atomicAdd(&counts[3], 1u);
+    }
     atomicAdd(&counts[0], noisy);
     atomicAdd(&counts[1], 1u);
 }
@@ -483,7 +505,7 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).expect("device");
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut settle = Settle::new(&device);
-        let size = (48u32, 32u32);
+        let size = (3 * AREA, 2 * AREA);
         let judge = Judge { limit: 0.07, share: 0.008, ceiling: 0.25, calm: 0.01, part: 4, looks: 2, turn: 0.1, tint: 0.1 };
         let buffer = |bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -498,7 +520,9 @@ mod tests {
         queue.write_buffer(&areas, 0, bytemuck::cast_slice(&[0u32; 6]));
         // Which of the six areas a pixel is in, and how unsure each area's
         // pixels are of a brightness of one half.
-        let area_of = |i: u64| ((i / 48) / 16 * 3 + (i % 48) / 16) as usize;
+        let side = u64::from(AREA);
+        let width = u64::from(size.0);
+        let area_of = |i: u64| (i / width / side * 3 + i % width / side) as usize;
         let unsure = [0.0f32, 0.1, 0.1, 0.5, 0.1, 0.1];
         let mut closed = Vec::new();
         for (look, samples) in [64u32, 80, 100].into_iter().enumerate() {
@@ -540,6 +564,7 @@ mod tests {
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("the card");
             let marks: [u32; 6] = bytemuck::pod_read_unaligned(&staging.slice(..).get_mapped_range().expect("mapped"));
             println!("look {look} at {samples} samples: areas {marks:?}, counted {counts:?}");
+            assert_eq!(counts[3], if look == 2 { 2 } else { 3 });
             closed.push((marks, counts[1], counts[2]));
         }
         if let Some(e) = pollster::block_on(scope.pop()) {

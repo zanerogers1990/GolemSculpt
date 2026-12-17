@@ -257,6 +257,8 @@ pub struct PathParams {
     pub lens: [f32; 4],
     /// A burst: x how many samples the pass takes (1 as a rule), y and z
     /// how far `unproject`'s view is moved, in pixels across and down.
+    /// w 0 for ordinary folding, negative to update only the sums, or
+    /// the sample count to resolve from the sums in this pass.
     pub burst: [f32; 4],
 }
 
@@ -668,18 +670,30 @@ impl Path {
             immediate_size: 0,
         });
         // The copy into the picture: one triangle over it, each pixel read as is.
+        let read_buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let copy_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("path copy"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                read_buffer(1, storage),
+                read_buffer(2, storage),
+                read_buffer(3, wgpu::BufferBindingType::Uniform),
+            ],
         });
         let copy_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("path copy"),
@@ -1273,10 +1287,18 @@ impl Path {
             pass.set_bind_group(1, &own, &[]);
             pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
         }
+        if params.burst[3] < 0.0 {
+            return; // No intermediate picture requested.
+        }
         let copy = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("path copy"),
             layout: &self.copy_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(out) },
+                wgpu::BindGroupEntry { binding: 1, resource: sums.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: areas.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.params.as_entire_binding() },
+            ],
         });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("path copy"),
@@ -1491,6 +1513,11 @@ fn cs_noise(@builtin(global_invocation_id) id: vec3<u32>) {
 
 const COPY: &str = r#"
 @group(0) @binding(0) var traced: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> sums: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> areas: array<u32>;
+// Last vec4 of PathParams is burst. Its w holds the sample count to show.
+@group(0) @binding(3) var<uniform> params: array<vec4<f32>, 9>;
+const COPY_AREA: u32 = 16u;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1500,6 +1527,15 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let shown = params[8].w;
+    if (shown > 0.0) {
+        let p = vec2<u32>(pos.xy);
+        let width = textureDimensions(traced).x;
+        let across = (width + COPY_AREA - 1u) / COPY_AREA;
+        let had = areas[p.y / COPY_AREA * across + p.x / COPY_AREA];
+        let i = (p.y * width + p.x) * 3u;
+        return vec4<f32>(sums[i].rgb, sums[i + 2u].w) / select(shown, f32(had), had > 0u);
+    }
     return textureLoad(traced, vec2<i32>(pos.xy), 0);
 }
 "#;
@@ -1565,6 +1601,9 @@ mod tests {
     fn the_path_shader_is_valid() {
         if let Err(why) = validate(&shader_source()) {
             panic!("{why}");
+        }
+        if let Err(why) = validate(COPY) {
+            panic!("adaptive resolve: {why}");
         }
         if let Err(why) = validate(NOISE) {
             panic!("the noise measure: {why}");
@@ -1664,6 +1703,8 @@ mod tests {
         // The path pass, the denoiser and the noise pass all number the
         // areas alike: the same side, row by row.
         let side = format!("u32 = {AREA}u;");
+        assert!(COPY.contains(&format!("const COPY_AREA: {side}")));
+        assert_eq!(std::mem::offset_of!(PathParams, burst), 8 * 16);
         assert!(include_str!("path.wgsl").contains(&format!("const PT_AREA: {side}")));
         assert!(include_str!("denoise.wgsl").contains(&format!("const DN_AREA: {side}")));
     }
