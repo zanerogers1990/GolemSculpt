@@ -61,6 +61,19 @@ fn clean_limit(denoise: bool, intel: bool, under: bool) -> f32 {
         (true, ..) => CLEAN_DENOISED,
     }
 }
+
+/// Brushed highlights stretch along the grooves. With the panel sampler
+/// their brightness can settle before the thin edges are resolved. Give
+/// them up to 10% less noise allowance when denoising a softbox render.
+fn picture_limit(denoise: bool, intel: bool, look: &crate::look::Look) -> f32 {
+    let limit = clean_limit(denoise, intel, look.translucent());
+    if denoise && look.softboxes && look.finish != crate::look::Finish::Resin {
+        limit * (1.0 - 0.1 * (2.0 * look.brushed).clamp(0.0, 1.0))
+    } else {
+        limit
+    }
+}
+
 /// A path-traced render's passes take several samples each (a burst,
 /// path.wgsl) when one sample is quick: setting a pass going costs the
 /// same whatever it holds, which is most of a quick pass's time (a small
@@ -475,7 +488,7 @@ impl Running {
             // open, one sample more is the last (the built-in denoiser runs
             // as the last goes in).
             if measured && !done && run.shown >= run.next_check {
-                let limit = clean_limit(run.denoise, run.for_intel(), self.doc.opts.look.translucent());
+                let limit = picture_limit(run.denoise, run.for_intel(), &self.doc.opts.look);
                 if let Some(left) = self.clean_look(&mut run, limit) {
                     run.clean = Some(1.0 - left.open as f32 / left.areas.max(1) as f32);
                     if left.open == 0 {
@@ -833,6 +846,22 @@ mod tests {
         assert_eq!(clean_limit(true, true, true), CLEAN_DENOISED);
         let under = clean_limit(true, false, true);
         assert!(under < CLEAN_DENOISED && under > CLEAN_RAW);
+    }
+
+    #[test]
+    fn brushed_panel_highlights_get_a_margin_before_denoising() {
+        let mut look = crate::look::Look::default();
+        look.finish = crate::look::Finish::Metal;
+        look.softboxes = true;
+        assert_eq!(picture_limit(true, true, &look), CLEAN_DENOISED);
+        look.brushed = 1.0;
+        assert_eq!(picture_limit(true, true, &look), 0.9 * CLEAN_DENOISED);
+        assert_eq!(picture_limit(false, false, &look), CLEAN_RAW);
+        look.softboxes = false;
+        assert_eq!(picture_limit(true, true, &look), CLEAN_DENOISED);
+        look.softboxes = true;
+        look.finish = crate::look::Finish::Resin;
+        assert_eq!(picture_limit(true, true, &look), CLEAN_DENOISED);
     }
 
     /// A plain area's denoised picture is trusted past the allowance for

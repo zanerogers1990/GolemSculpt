@@ -130,3 +130,34 @@ Remove-Item Env:SCULPT_SHOTS
 ```
 
 For a turntable, use `--record-loop target/frames --loop-frames 40 --loop-size 576x384 --render-path --render-samples 16 --render-quick-denoise --loop-temporal` with a lit model and matcap off. Omit `--loop-temporal` for the baseline. Use a fresh directory and 256 samples for a reference. The filter is conservative by design. Review a painted sculpt under the lighting intended for export before choosing a lower sample cap.
+
+## Camera and reflection sampling
+
+These changes apply automatically to path tracing. They leave interactive sculpting, matcaps, sample caps and the denoisers alone.
+
+- The first 256 camera positions cover both sides of edges more evenly. A progressive set keeps the first sample at the pixel centre, then the sequence continues with Halton for longer exposures. Each pass prepares the offsets once, including bursts that cross sample 256. The shader reads two offsets per uniform row. The generator in `tools/camera_samples.rs` can rebuild `src/render/path/camera.in` with `rustc -O`. The camera tests compare coverage against exact areas cut by lines through one pixel and check every slot of a burst.
+- For a predominantly glossy surface, the first direct lighting sample favours the part of each softbox near the mirror direction. A change-of-area weight preserves the contribution of the whole rectangle. Direct lighting and bounced hits still use the same complementary weights. The shared surface code covers both painted and bare objects.
+- The first front-facing resin reflection accounts for a visible panel's Fresnel-weighted light whether the ray then reflects or refracts. The next ray skips that direct panel contribution to avoid counting it twice. A fading floor can partially cover the panel. Fog uses the original path.
+- With Stop When Clean, softboxes and denoising together, brushing progressively tightens the noise allowance by up to 10%. Without the margin, the brushed test scene stopped at about 89 samples per pixel instead of 96 and its edge error rose from 2.81 to 2.93.
+
+### Detail tests
+
+The previous build was `7f0371f`. The same 442,368-triangle knot, 960 × 640 view, studio rigs and image comparison method were used on both sides. A separate test build kept the previous Halton camera and lighting shader and used a different per-pixel scramble for its 8,192-sample raw references. This avoids giving either renderer the same random sequence as the reference. A 2,048-sample reference covered the painted demo sphere. All values below are RMS errors on high-contrast pixels, measured in 8-bit RGB values. Each pair gives previous then new. Lower is better.
+
+| Scene | 64 raw | 128 raw | 256 raw | 128 Intel denoised |
+| --- | ---: | ---: | ---: | ---: |
+| Amber resin | 35.22 → 31.11 | 26.55 → 23.55 | 19.57 → 17.37 | 17.81 → 15.85 |
+| Brushed gold | 6.71 → 6.15 | 4.78 → 4.40 | 3.43 → 3.17 | 4.31 → 4.09 |
+| Reflective floor | 5.04 → 5.00 | 3.66 → 3.57 | 2.61 → 2.58 | 3.03 → 2.94 |
+| Terracotta | 2.69 → 2.59 | 1.93 → 1.85 | 1.35 → 1.34 | 1.92 → 1.86 |
+| Painted sphere | 2.12 → 1.85 | 1.42 → 1.30 | 1.01 → 0.99 | — |
+
+At 1280 × 800 and 1,024 fixed samples without denoising, warm median exporter times were 2.45 → 2.31 s for amber resin, 0.78 → 0.79 s for brushed gold and 0.74 → 0.76 s for terracotta. Each scene used four alternating pairs with the first pair excluded. These are short runs on one machine. The consistent gain is in edge quality at a given sample count. The new 128-sample renders still have more edge error than the previous 256-sample renders. Keep the higher cap for close-up highlights.
+
+### Stop When Clean and Intel denoising
+
+At 960 × 640 with a cap of 1,024, the final brushed gold test averaged about 93 samples and measured 2.80 edge RMS, compared with 96 samples and 2.81 before. Averages estimated from the eight-bit sample maps are approximate. With the same settings the other edge errors changed from 10.00 to 9.38 for resin, 2.31 to 2.28 for the floor and 1.95 to 1.89 for clay. These comparisons use the independent raw references above. Matching an old error score on one model does not guarantee equivalent results on other sculpts.
+
+### Choosing a sample count
+
+Render Picture now offers 128 between 64 and 256. The default stays at 256. For the knot, 112 raw samples on resin scored 7.62 RGB RMS and 25.01 edge RMS versus 7.72 and 26.55 at 128 before. Brushed gold at 120 scored 1.39 and 4.58 versus 1.42 and 4.78 at 128 before. Those intermediate counts are available through `--render-samples`. Actual export time also depends on shader preparation, denoising and saving the file.

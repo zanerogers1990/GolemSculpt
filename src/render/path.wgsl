@@ -45,10 +45,11 @@ struct PathParams {
     // views), w 1 while it is on.
     lens: vec4<f32>,
     // Several samples in one pass (a burst, `cs_path`): x how many (1: one,
-    // as ever), y and z the fraction of a pixel this pass's view is moved
-    // across and down (`unproject` holds it), so that each sample of a
-    // burst can move the view its own way instead.
+    // as ever), y and z the first sample's offset. The resolve pass
+    // uses w to read back the current average from the sums.
     burst: vec4<f32>,
+    // Camera offsets for up to 128 samples, computed once per pass.
+    offsets: array<vec4<f32>, 64>,
 };
 
 // Where an object's mesh starts among the shared vertices and corners, where
@@ -191,27 +192,6 @@ var<private> pt_dim: u32;
 // the glows' tries, a lobe, a direction, an ending), so one bounce's never
 // take another's.
 const PT_DIMS_PER_BOUNCE: u32 = 24u;
-
-// How far sample `sample` moves the view, in pixels across and down
-// (-0.5..0.5 each way): render/refine.rs's `jitter`, which the two must
-// agree on, so a burst's samples land where passes of one sample each
-// would have put them and the picture comes out the same either way.
-fn pt_jitter(sample: u32) -> vec2<f32> {
-    if (sample == 0u) {
-        return vec2<f32>(0.0);
-    }
-    // The Halton points of 2 and 3 (`halton`): for 2 the bits mirrored.
-    let across = f32(reverseBits(sample) >> 8u) / 16777216.0;
-    var down = 0.0;
-    var fraction = 1.0;
-    var index = sample;
-    while (index > 0u) {
-        fraction /= 3.0;
-        down += fraction * f32(index % 3u);
-        index /= 3u;
-    }
-    return vec2<f32>(across, down) - vec2<f32>(0.5);
-}
 
 // The least roughness (GGX alpha) of a highlight seen past a matte bounce.
 const PT_SOFTEN: f32 = 0.3;
@@ -1081,6 +1061,35 @@ fn pt_distant_toward(i: i32) -> vec3<f32> {
     return normalize(l + f[0] * (r * cos(turn)) + f[1] * (r * sin(turn)));
 }
 
+// Draw a point on the panel near the mirror direction. Each axis
+// uses the inverse of x/(w+abs(x)), truncated at the two edges. The
+// third component corrects for the change in area. The two estimators
+// still share a highlight using the original, uniform-panel MIS split.
+fn pt_gloss_panel(i: i32, u: vec2<f32>, at: vec3<f32>, mirror: vec3<f32>, rough: f32) -> vec3<f32> {
+    let centre = look.light_pos[i].xyz - at;
+    let side = look.light_side[i].xyz;
+    let up = look.light_up[i].xyz;
+    let axis = vec2<f32>(dot(side, side), dot(up, up));
+    let face = pt_softbox_facing(i);
+    let along = -dot(mirror, face);
+    let height = -dot(centre, face);
+    if (along < 0.1 || height <= 0.0 || any(axis < vec2<f32>(1e-12))) {
+        return vec3<f32>(u * 2.0 - 1.0, 1.0);
+    }
+    let d = height / along;
+    let offset = d * mirror - centre;
+    let aim = vec2<f32>(dot(offset, side), dot(offset, up)) / axis;
+    let mid = clamp(aim, vec2<f32>(-1.0), vec2<f32>(1.0));
+    // Keep a broad tail on polished finishes, even at the very edge.
+    let width = max(vec2<f32>(0.85), 4.0 * rough * d * inverseSqrt(axis) + abs(aim - mid));
+    let low = (-1.0 - mid) / (width + abs(-1.0 - mid));
+    let high = (1.0 - mid) / (width + abs(1.0 - mid));
+    let z = mix(low, high, u);
+    let denom = 1.0 - abs(z);
+    let scale = (high - low) * width / (denom * denom);
+    return vec3<f32>(mid + width * z / denom, 0.25 * scale.x * scale.y);
+}
+
 // The light reaching a surface point straight from every light and sent
 // toward `v`, with `start` just off the surface (on the side `geo` faces).
 fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, glow: PtGlowAim, indirect: bool) -> vec3<f32> {
@@ -1128,8 +1137,12 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             strength = vec3<f32>(0.0);
         } else if (softbox) {
             let u = pt_random2();
-            let q = look.light_pos[i].xyz + look.light_side[i].xyz * (u.x * 2.0 - 1.0)
-                + look.light_up[i].xyz * (u.y * 2.0 - 1.0);
+            var panel = vec3<f32>(u * 2.0 - 1.0, 1.0);
+            if (!indirect && b.p_spec > 0.8 && !scatters) {
+                panel = pt_gloss_panel(i, u, at, reflect(-v, b.n), max(b.al.x, b.al.y));
+                gain *= panel.z;
+            }
+            let q = look.light_pos[i].xyz + look.light_side[i].xyz * panel.x + look.light_up[i].xyz * panel.y;
             let to = q - at;
             let d = length(to);
             l = to / max(d, 1e-9);
@@ -2450,7 +2463,9 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     var ndc = vec2<f32>((f32(pixel.x) + 0.5) / f32(size.x) * 2.0 - 1.0, 1.0 - (f32(pixel.y) + 0.5) / f32(size.y) * 2.0);
     if (own_shift) {
         // The pass's shift taken back out and the sample's own put in.
-        let moved = pt.burst.yz - pt_jitter(sample);
+        let k = sample - u32(pt.params.x);
+        let row = pt.offsets[k / 2u];
+        let moved = select(row.xy, row.zw, k % 2u == 1u);
         ndc += vec2<f32>(moved.x * 2.0 / f32(size.x), -moved.y * 2.0 / f32(size.y));
     }
     let near = pt.unproject * vec4<f32>(ndc, 1.0, 1.0);
@@ -2508,6 +2523,9 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     // Only bent through glass since the camera: what lies beyond is what
     // the camera sees there (the backdrop, the floor as it shows).
     var seen = true;
+    // The first resin reflection can account for a panel even when
+    // the path goes through the glass. Count that panel just once.
+    var first_panels = false;
     // The ray left a matte surface (it sees the sky's light), and how likely
     // it was picked (0 when it was not picked by a surface lit straight
     // from the lights, so a softbox it meets counts in full).
@@ -2569,7 +2587,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         }
         // The light straight from the softboxes, for a ray a surface sent
         // out: the camera does not see the lights themselves.
-        if (!seen) {
+        if (!seen && !(bounce == 1u && first_panels)) {
             let count = light_count();
             for (var i = 0; i < count; i++) {
                 if (!pt_is_softbox(i)) {
@@ -2793,10 +2811,29 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             // The key's glint on the glass: the reflection lit straight from
             // the distant lights, which no bounce can meet.
             if (h.front) {
+                // Integrate the Fresnel choice for the first glint. The
+                // visible GGX normal already sampled the reflection direction.
+                // This avoids waiting for a rare reflected path to hit a bright
+                // panel. Other bounces and scattering in fog keep their MIS.
+                let mirror = reflect(-v, m);
+                first_panels = bounce == 0u && !PT_FOG && dot(mirror, h.geo) > 0.0;
                 var glint = vec3<f32>(0.0);
                 let count = light_count();
                 for (var i = 0; i < count; i++) {
                     if (pt_is_softbox(i)) {
+                        if (first_panels) {
+                            let distance = pt_softbox_hit(i, lifted, mirror, reach);
+                            if (distance > 0.0 && pt_clear(lifted, mirror, distance)) {
+                                var visible = 1.0;
+                                if (look.floor.x > 0.5 && mirror.y < -1e-6) {
+                                    let t = (look.floor.y - lifted.y) / mirror.y;
+                                    if (t > 0.0 && t < distance) {
+                                        visible -= floor_fade(lifted + t * mirror);
+                                    }
+                                }
+                                glint += pt_softbox_radiance(i) * (visible * reflects * pt_g1(abs(dot(n, mirror)), a));
+                            }
+                        }
                         continue;
                     }
                     let l = pt_distant_toward(i);
@@ -2839,8 +2876,8 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             carried *= pt_g1(abs(dot(n, next)), a);
             dir = next;
             matte = false;
-            // Its own glint came from the lights already; a softbox it
-            // meets is light no other way finds.
+            // No BSDF/light MIS on glass. The first reflection's direct
+            // panel contribution was already integrated above.
             picked_pdf = 0.0;
             aimed_glow = 0.0;
             spread = max(spread, a);

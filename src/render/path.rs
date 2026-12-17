@@ -232,6 +232,21 @@ pub struct PaintInputs<'a> {
     pub flags: &'a wgpu::Buffer,
 }
 
+/// Camera positions for the sample counts most pictures reach. Each
+/// prefix covers the pixel by itself. Continue with Halton for long
+/// renders, starting after the centre we already took at sample zero.
+const CAMERA: [u32; 256] = include!("path/camera.in");
+pub(super) const MAX_BURST: u32 = 128;
+
+pub(super) fn jitter(sample: u32) -> [f32; 2] {
+    if let Some(&point) = CAMERA.get(sample as usize) {
+        let shift = |x: u32| x as f32 / 65536.0 - 0.5;
+        [shift(point & 0xffff), shift(point >> 16)]
+    } else {
+        super::refine::jitter(sample - CAMERA.len() as u32 + 1)
+    }
+}
+
 /// The pass's own settings; `PathParams` in path.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -260,6 +275,8 @@ pub struct PathParams {
     /// w 0 for ordinary folding, negative to update only the sums, or
     /// the sample count to resolve from the sums in this pass.
     pub burst: [f32; 4],
+    /// Two camera offsets per uniform row, relative to the first sample.
+    pub offsets: [[f32; 4]; MAX_BURST as usize / 2],
 }
 
 /// Bytes to a row of the glowing triangles' table (`pt_glow`).
@@ -291,13 +308,22 @@ pub fn params(
     // Inverted in double precision: with the near plane close the matrix is
     // far from even, and in single precision the rays it gives wander.
     let unproject = glam::Mat4::from_cols_array_2d(view_proj).as_dmat4().inverse().as_mat4();
+    let burst = burst.clamp(1, MAX_BURST);
+    let mut offsets = [[0.0; 4]; MAX_BURST as usize / 2];
+    for k in 1..burst {
+        let [x, y] = jitter(sample + k);
+        let row = &mut offsets[k as usize / 2];
+        let start = (k as usize % 2) * 2;
+        row[start..start + 2].copy_from_slice(&[shift[0] - x, shift[1] - y]);
+    }
     PathParams {
+        offsets,
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
         more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, env[0], env[1]],
         glow: [0; 4],
         lens,
-        burst: [burst.max(1) as f32, shift[0], shift[1], 0.0],
+        burst: [burst as f32, shift[0], shift[1], 0.0],
     }
 }
 
@@ -1529,7 +1555,7 @@ const COPY: &str = r#"
 @group(0) @binding(0) var traced: texture_2d<f32>;
 @group(0) @binding(1) var<storage, read> sums: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> areas: array<u32>;
-// Last vec4 of PathParams is burst. Its w holds the sample count to show.
+// The ninth vec4 of PathParams is burst. Its w holds the sample count to show.
 @group(0) @binding(3) var<uniform> params: array<vec4<f32>, 9>;
 const COPY_AREA: u32 = 16u;
 
@@ -1692,6 +1718,54 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_visits_the_same_camera_positions_as_single_samples() {
+        assert_eq!(jitter(0), [0.0; 2]);
+        let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
+        for first in [0, 17, 128, 243, 256, 1072] {
+            let base = jitter(first);
+            let p = params(&identity, first, false, false, [0.0; 4], [0.0; 2], MAX_BURST, base);
+            for k in 0..MAX_BURST as usize {
+                let want = jitter(first + k as u32);
+                for axis in 0..2 {
+                    let actual = base[axis] - p.offsets[k / 2][2 * (k % 2) + axis];
+                    assert!((actual - want[axis]).abs() < 1e-7);
+                    assert!((-0.5..0.5).contains(&want[axis]));
+                }
+            }
+        }
+        assert!(include_str!("path.wgsl").contains(&format!("offsets: array<vec4<f32>, {}>", MAX_BURST / 2)));
+    }
+
+    #[test]
+    fn camera_samples_resolve_subpixel_edges() {
+        // Cut a unit pixel at different angles and compare the fraction
+        // of samples on one side with the area of that part of the pixel.
+        let error = |positions: fn(u32) -> [f32; 2], count: u32| {
+            let mut sum = 0.0;
+            for slope in -32..=32 {
+                let m = (slope as f32 + 0.5) / 32.5;
+                let a = m.abs();
+                for step in 0..128 {
+                    let cut = (step as f32 + 0.5) * (1.0 + a) / 128.0;
+                    let sq = |x: f32| x.max(0.0).powi(2);
+                    let area = (sq(cut) - sq(cut - 1.0) - sq(cut - a)) / (2.0 * a);
+                    let hits = (0..count).filter(|&k| {
+                        let [x, y] = positions(k);
+                        x + m * y + (1.0 + a) * 0.5 < cut
+                    }).count();
+                    sum += (hits as f32 / count as f32 - area).powi(2);
+                }
+            }
+            sum
+        };
+        for n in [16, 32, 64, 128, 256] {
+            let before = error(super::super::refine::jitter, n);
+            let after = error(jitter, n);
+            assert!(after < 0.65 * before, "{n} samples, squared error {before} -> {after}");
+        }
+    }
+
+    #[test]
     fn params_carry_the_sample_and_the_backdrop() {
         let identity = glam::Mat4::IDENTITY.to_cols_array_2d();
         let p = params(&identity, 7, true, true, [0.0; 4], [0.0; 2], 1, [0.0; 2]);
@@ -1705,7 +1779,7 @@ mod tests {
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
         assert_eq!(params(&identity, 0, false, false, [0.0; 4], [0.0; 2], 1, [0.0; 2]).params[2], 0.0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 144);
+        assert_eq!(std::mem::size_of::<PathParams>(), 144 + MAX_BURST as usize * 8);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 80);
     }
 

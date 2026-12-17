@@ -203,7 +203,7 @@ pub static COMMANDS: &[Command] = &[
                 shading only: the Look's finish shows in place of the matcap while it is on. Only what is given changes.",
         settings: &[
             flag("on", "Rendered View on or off. Default: the other one from what it is now."),
-            number("samples", "How many samples the view refines to, 1 or more (16, 64, 256 or 1024 are the card's). It is the Render Picture card's Samples, which renders use too."),
+            number("samples", "How many samples the view refines to, 1 or more (16, 64, 128, 256 or 1024 are the card's). It is the Render Picture card's Samples, which renders use too."),
             flag("denoise", "Smooth away the grain left once the samples are in (the Render Picture card's Denoise, which renders use too)."),
             flag("wait", "Answer only once the view has all its samples (90 seconds at most), so a screenshot taken next shows the finished picture. Default: true."),
         ],
@@ -222,7 +222,7 @@ pub static COMMANDS: &[Command] = &[
             number("scale", "Times the viewport's size, or the shape's own, 1 to 4. Default: the card's setting (2)."),
             number("width", "With height: the picture's exact size in pixels, 64 to 8192 each, instead of shape and scale."),
             number("height", "With width: the picture's exact height in pixels."),
-            number("samples", "How many samples to refine over, 1 or more (16, 64, 256 or 1024 are the card's). Default: the card's setting (256)."),
+            number("samples", "How many samples to refine over, 1 or more (16, 64, 128, 256 or 1024 are the card's). Default: the card's setting (256)."),
             flag("transparent", "Leave the backdrop out: the PNG is see-through where the model is not."),
             flag("ray_traced", "Trace real light, on a graphics card that has ray tracing. Default: the card's setting."),
             flag("path_traced", "Trace all the light, every bounce, as Blender's Cycles does (slowest, most real; implies ray_traced). Off with ray_traced on gives the quicker ray traced picture. Default: the card's setting."),

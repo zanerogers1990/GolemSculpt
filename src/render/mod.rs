@@ -1649,14 +1649,15 @@ impl Renderer {
             (false, _) => 1,
             (true, true) => self.burst.min(self.burst_to - sample).min(wanted - sample).max(1),
             (true, false) => self.burst.min(wanted - sample).max(1),
-        };
+        }.min(path::MAX_BURST);
         // Only added to the picture, not finished: never its last sample.
         let quiet = self.accumulate_only && sample + burst < wanted;
         if refining && !adaptive && targets.refine.is_none() {
             targets.refine = Some(self.refine.buffers(gpu, size, &targets.scene, HDR_FORMAT));
         }
         let mut globals = *globals;
-        globals.view_proj = refine::jittered(globals.view_proj, refine::jitter(sample), size);
+        let shift = if path { path::jitter(sample) } else { refine::jitter(sample) };
+        globals.view_proj = refine::jittered(globals.view_proj, shift, size);
         let globals = &globals;
 
         // The objects' placements, and for the floor's reflection each
@@ -1961,7 +1962,6 @@ impl Renderer {
                 lens = dof::traced_lens(settings);
                 lens[2] = look.cam_params[1];
             }
-            let shift = refine::jitter(sample);
             let mut params =
                 path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights, burst, shift);
             if adaptive {

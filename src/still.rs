@@ -16,7 +16,7 @@ use crate::ui::theme::{self, ACCENT, ButtonStyle};
 /// How many times the window's size a render can be.
 pub const SCALES: [u32; 4] = [1, 2, 3, 4];
 /// How many samples a render can be refined to.
-pub const SAMPLES: [u32; 4] = [16, 64, 256, 1024];
+pub const SAMPLES: [u32; 5] = [16, 64, 128, 256, 1024];
 /// The longest side a render is drawn at. Past this one picture's working
 /// textures take several gigabytes, and an 8K picture is already more than
 /// any store listing or client preview asks for.
