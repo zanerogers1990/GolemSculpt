@@ -226,3 +226,25 @@ The MCP command `finish_adjust` accepts `finish="metal"` with `edge_wear` (0–2
 The combined spine example uses `--look "matcap=off,gradient=off,backdrop=0.095,shadows=on,softboxes=on,grain=0,finish=metal:gothic_pewter,light=moody,exposure=0.65,edgewear=1.6,burnish=0.72,grime=0.72,oxidation=0.43,heattint=0.48,scratches=0.2,glow=seams,bloom=on,glowintensity=0.72"`.
 
 With the 391,144-triangle mechanical spine at 1080 × 1080 and 256 fixed samples without denoising, warm median export times were 0.62 s for Gothic Pewter, 0.66 s with the wear, heat and oxidation settings above, and 0.66 s with Power Seams and bloom added. Four rounds rotated the order, excluding the first round. The first exports took 3.28, 2.77 and 4.21 s respectively. These short runs overlapped other test work and the ranges overlap, so the small differences are approximate. At 850 × 850 and 128 raw samples, three controls with the new effects off matched the previous build's RGB pixels exactly, covering Gothic Pewter, Antique Gold and Antique Silver with Inner Light.
+
+## Reflected floor and indirect lighting
+
+The path tracer now weights the diffuse sky and glossy environment separately for each colour channel, using the surface response for the direction sampled. Previously, when HDRI Casts Shadows was off, whichever component picked a direction determined the sky lighting for both components. This affected finishes that mix metal and diffuse coatings. The existing HDRI importance sampler continues to use its separate ambient and reflection strengths.
+
+When a bounce reaches the floor it uses the same visibility calculation as a camera ray. All studio lights, sky occlusion, coloured transmission, glow and focused resin light can now appear in the reflected floor. Previously only the key light cast a shadow there. The indirect path ends on the diffuse floor, retaining the studio backdrop colour even for transparent exports. This keeps the floor a shadow catcher and avoids recursive mirror reflections. Highly reflective secondary surfaces also use the existing softbox sampler that favours the mirror direction.
+
+### Detail and convergence
+
+For each build the same 391,144-triangle mechanical spine was rendered at 896 × 896 with the original material presets and 4,096 raw samples for reference. The numbers below are RMS differences in 8-bit RGB against each build's own reference, before and after the change. This measures convergence to each lighting model. It does not establish an absolute ground truth. The reference includes the early samples. The previous build was `a766b17`.
+
+| Material and lighting | 128 raw | 256 Intel denoised |
+| --- | ---: | ---: |
+| Gothic Pewter, Studio | 0.500 → 0.477 | 0.411 → 0.390 |
+| Gothic Pewter, Strip Studio | 1.098 → 1.092 | 0.768 → 0.765 |
+| Antique Silver, Strip Studio | 1.541 → 1.432 | 1.038 → 0.976 |
+| Gothic Pewter, Studio with floor | 0.723 → 0.710 | 0.466 → 0.465 |
+| Worn Steel, Studio with floor | 1.204 → 1.180 | 0.842 → 0.823 |
+
+Run `python tools/check_render_transport.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. It measures two strips inside the silhouette of the default sphere. The reflected floor should darken near contact even with the studio lights switched off. In the sky-only case the mean brightness of the two strips was 87.4 and 116.3 before, then 80.8 and 49.4 after. The previous renderer fails this test.
+
+At 1080 × 1080 and 256 fixed samples without denoising, the warm median exporter times for Studio with Gothic Pewter were 0.57 s in both builds without a floor and 0.62 s in both with the floor. Each scene used four alternating pairs, excluding the first pair. The extra shadow rays can still cost time on longer renders. The single 4,096-sample pewter floor reference at 896 × 896 took 2.31 s before and 2.44 s after.

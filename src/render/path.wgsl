@@ -1149,7 +1149,9 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
         } else if (softbox) {
             let u = pt_random2();
             var panel = vec3<f32>(u * 2.0 - 1.0, 1.0);
-            if (!indirect && b.p_spec > 0.8 && !scatters) {
+            // A panel reflected between polished parts can be just as
+            // narrow as one seen in the first reflection.
+            if (b.p_spec > 0.8 && !scatters) {
                 panel = pt_gloss_panel(i, u, at, reflect(-v, b.n), max(b.al.x, b.al.y));
                 gain *= panel.z;
             }
@@ -1242,29 +1244,6 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
         }
     }
     return sum;
-}
-
-// The floor seen by a bounce: the backdrop's colour, darker where the key's
-// shadow falls on it (as ray.wgsl's `hit_light` has it).
-fn pt_floor_light(at: vec3<f32>) -> vec3<f32> {
-    let up = vec3<f32>(0.0, 1.0, 0.0);
-    var color = g.bg_bottom.rgb;
-    if (look.bg_params.x > 1.5) {
-        color = ambient(up) * 0.5;
-    }
-    var lit = 1.0;
-    let local = look.light_pos[0].w > 1.5;
-    if (light_count() > 0 && select(look.light_dir[0].y > 0.0, floor_weight(0, at) > 0.0, local)) {
-        var toward = pt_distant_toward(0);
-        var far = pt.params.w;
-        if (local) {
-            let to = look.light_pos[0].xyz - at;
-            toward = normalize(to);
-            far = length(to) * 0.999;
-        }
-        lit = select(0.0, 1.0, pt_clear(at + up * pt_offset(at), toward, far));
-    }
-    return color * mix(1.0, lit, look.floor.w);
 }
 
 // How dark the floor is at `at` (0..1, by how much of the lights and the
@@ -2560,7 +2539,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     // the path goes through the glass. Count that panel just once.
     var first_panels = false;
     var from_air = false;
-    // The ray left a matte surface (it sees the sky's light), and how likely
+    // Whether the ray sampled the matte lobe, and how likely
     // it was picked (0 when it was not picked by a surface lit straight
     // from the lights, so a softbox it meets counts in full).
     var matte = false;
@@ -2569,10 +2548,9 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     var inside = false;
     // Highlights are blurred (past a matte bounce).
     var least_a = 0.0;
-    // How strongly a ray that leaves sees the HDRI, with its own lights
-    // picked: its Ambient for what the surface it left sends on as matte
-    // light, its Reflection for what it sends on as a highlight.
-    var env_mix = vec3<f32>(look.env_params.y);
+    // Per-channel glossy share of the BSDF times cosine. The sampled
+    // lobe chooses a direction, but both lobes transport light along it.
+    var sky_gloss = vec3<f32>(1.0);
     // The ray left a surface (or the fog) that aimed at the lights itself,
     // so a light the ray meets is weighed against that; and it has gone
     // through glass since, which that aim went straight through, tinted:
@@ -2682,7 +2660,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             dir = next;
             seen = false;
             matte = true;
-            env_mix = vec3<f32>(pt.more.z);
+            sky_gloss = vec3<f32>(0.0);
             aimed = true;
             counted = false;
             least_a = max(least_a, PT_SOFTEN);
@@ -2719,11 +2697,15 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 } else if (aimed && picked_pdf > 0.0) {
                     weight = pt_mis(picked_pdf, pt_env_pdf(dir));
                 }
-                beyond = pt_env_seen(dir) * env_mix * weight;
-            } else if (matte) {
+                let strength = mix(vec3<f32>(pt.more.z), vec3<f32>(look.env_params.y), sky_gloss);
+                beyond = pt_env_seen(dir) * strength * weight;
+            } else if (all(sky_gloss == vec3<f32>(0.0))) {
                 beyond = pt_sky(dir);
             } else {
                 beyond = pt_environment(dir, picked_pdf);
+                if (any(sky_gloss < vec3<f32>(1.0))) {
+                    beyond = mix(pt_sky(dir), beyond, sky_gloss);
+                }
             }
             var add = carried * beyond;
             if (clamp_indirect > 0.0 && bounce > 1u) {
@@ -2736,14 +2718,6 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
 
         // The floor.
         if (h.kind == 2u) {
-            if (!seen) {
-                var add = carried * pt_floor_light(h.at);
-                if (clamp_indirect > 0.0 && bounce > 1u) {
-                    add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
-                }
-                light += add;
-                break;
-            }
             // The shadow catcher: the backdrop darkened where the model
             // takes light from the floor, and the model reflected in it.
             if (bounce == 0u) {
@@ -2759,7 +2733,15 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             var focused = vec3<f32>(0.0);
             let dark = pt_floor_dark(h.at, glow_aim, &glow_lit, &focused);
             var behind = vec3<f32>(0.0);
-            if (!transparent) {
+            if (!seen) {
+                // Keep the studio floor's bounce colour even for alpha
+                // exports. Use the same rig visibility, coloured transmission,
+                // sky occlusion and pools of light as the visible floor.
+                behind = g.bg_bottom.rgb;
+                if (look.bg_params.x > 1.5) {
+                    behind = ambient(vec3<f32>(0.0, 1.0, 0.0)) * 0.5;
+                }
+            } else if (!transparent) {
                 behind = select(backdrop(dir), pt_background(dir, ndc), bounce == 0u);
             }
             behind *= 1.0 - dark;
@@ -2767,7 +2749,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             let fade = floor_fade(h.at);
             var k = look.floor_more.z * (0.3 + 0.7 * pow5(1.0 - saturate(-dir.y))) * fade;
             var mirrored = vec3<f32>(0.0);
-            if (k > 0.0) {
+            if (seen && k > 0.0) {
                 let u = pt_random2();
                 if (PT_GGX_FLOOR) {
                     // Sample visible microfacets. The distribution and the
@@ -2800,6 +2782,15 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 light += lit;
                 pool = saturate(pool + pt_max3(lit));
             }
+            if (!seen) {
+                // Stop at the diffuse floor to avoid a mirror feedback loop.
+                var add = carried * behind;
+                if (clamp_indirect > 0.0 && bounce > 1u) {
+                    add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
+                }
+                light += add;
+                break;
+            }
             if (k > 0.0 && mirrored.y > 0.0 && !pt_clear(start, mirrored, reach)) {
                 // The model shows in it: the path carries on into it.
                 light += carried * behind * (1.0 - k);
@@ -2814,7 +2805,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 picked_pdf = 0.0;
                 aimed_glow = 0.0;
                 glow_counted = false;
-                env_mix = vec3<f32>(look.env_params.y);
+                sky_gloss = vec3<f32>(1.0);
                 aimed = false;
                 counted = false;
                 continue;
@@ -2912,7 +2903,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 counted = counted || aimed;
                 glow_counted = glow_counted || aimed_glow > 0.0;
             }
-            env_mix = vec3<f32>(look.env_params.y);
+            sky_gloss = vec3<f32>(1.0);
             carried *= pt_g1(abs(dot(n, next)), a);
             dir = next;
             matte = false;
@@ -3032,7 +3023,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             break;
         }
         carried *= f.rgb / f.a;
-        env_mix = (parts.matte * pt.more.z + parts.gloss * look.env_params.y) / max(f.rgb, vec3<f32>(1e-12));
+        sky_gloss = parts.gloss / max(f.rgb, vec3<f32>(1e-12));
         aimed = true;
         counted = false;
         origin = leave;
