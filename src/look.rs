@@ -1119,7 +1119,7 @@ pub struct GlowPreset {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    /// 0 neon, 1 aura, 2 lava, 3 veins, 4 forge, 5 hologram, 6 spots, 7 inner light.
+    /// 0 neon, 1 aura, 2 lava, 3 veins, 4 forge, 5 hologram, 6 spots, 7 inner light, 8 seams.
     pub pattern: u32,
     pub hot: Rgb,
     pub cool: Rgb,
@@ -1133,7 +1133,7 @@ pub struct GlowPreset {
     pub dim: f32,
 }
 
-pub const GLOWS: [GlowPreset; 8] = [
+pub const GLOWS: [GlowPreset; 9] = [
     GlowPreset {
         id: "lava",
         name: "Lava Cracks",
@@ -1262,6 +1262,22 @@ pub const GLOWS: [GlowPreset; 8] = [
         pulse_rate: 0.5,
         dim: 0.3,
     },
+    GlowPreset {
+        id: "seams",
+        name: "Power Seams",
+        description: "Narrow luminous channels in folds and segmented bands around the model. Use Coverage for width and Pattern Size for spacing.",
+        pattern: 8,
+        hot: [0.36, 1.0, 0.98],
+        cool: [0.01, 0.36, 0.85],
+        intensity: 3.2,
+        coverage: 0.5,
+        rim: 0.0,
+        pattern_size: 0.115,
+        speed: 0.0,
+        pulse: 0.0,
+        pulse_rate: 0.6,
+        dim: 0.0,
+    },
 ];
 
 // ---- settings --------------------------------------------------------------
@@ -1359,6 +1375,14 @@ pub struct MetalSettings {
     pub preset: usize,
     pub exposure: f32,
     pub edge_wear: f32,
+    #[serde(default)]
+    pub burnish: f32,
+    #[serde(default)]
+    pub grime: f32,
+    #[serde(default)]
+    pub oxidation: f32,
+    #[serde(default)]
+    pub heat_tint: f32,
     pub wash: f32,
     pub detail: f32,
     pub pattern_size: f32,
@@ -2111,6 +2135,10 @@ impl Default for Look {
                 preset: 0,
                 exposure: 1.0,
                 edge_wear: 1.0,
+                burnish: 0.0,
+                grime: 0.0,
+                oxidation: 0.0,
+                heat_tint: 0.0,
                 wash: 1.0,
                 detail: 1.0,
                 pattern_size: 1.0,
@@ -2445,7 +2473,7 @@ impl FinishParams {
 /// its functions read no further).
 pub const PBR_SLOTS: usize = 1;
 pub const PLASTIC_SLOTS: usize = 9;
-pub const METAL_SLOTS: usize = 10;
+pub const METAL_SLOTS: usize = 11;
 pub const CLAY_SLOTS: usize = 6;
 pub const WOOD_SLOTS: usize = 12;
 pub const GLOW_SLOTS: usize = 5;
@@ -3007,6 +3035,7 @@ impl Look {
             [p.patch_contrast, p.patchiness, p.follows_recesses, p.grain_size * size * s.pattern_size],
             [p.grain, s.detail, p.patch_breakup, p.sparkle],
             [p.undulation, p.undulation_size * size * s.pattern_size, 0.0, 0.0],
+            [clamp01(s.burnish), clamp01(s.grime), clamp01(s.oxidation), clamp01(s.heat_tint)],
         ])
     }
 
@@ -3093,7 +3122,8 @@ impl Look {
             [
                 (p.rim + (s.rim - 1.0) * 0.5).max(0.0),
                 p.pattern_size * size * s.pattern_size,
-                p.speed * s.speed,
+                // Power Seams stay still until Pulse is turned up.
+                if p.pattern == 8 && s.pulse > 1.0 { s.speed } else { p.speed * s.speed },
                 clamp01(p.pulse + (s.pulse - 1.0) * 0.5),
             ],
             [p.pulse_rate, clamp01(p.dim + (s.dim - 1.0) * 0.5), 0.0, 0.0],
@@ -3312,6 +3342,13 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "skybehind" => look.sky.behind = on,
             "skymylights" => look.sky.with_my_lights = on,
             "glowspeed" => look.glow.speed = number.unwrap_or(1.0),
+            "edgewear" => look.metal.edge_wear = number.unwrap_or(1.0).clamp(0.0, 2.0),
+            "burnish" => look.metal.burnish = clamp01(number.unwrap_or(0.0)),
+            "grime" => look.metal.grime = clamp01(number.unwrap_or(0.0)),
+            "oxidation" => look.metal.oxidation = clamp01(number.unwrap_or(0.0)),
+            "heattint" => look.metal.heat_tint = clamp01(number.unwrap_or(0.0)),
+            "glowcoverage" => look.glow.coverage = number.unwrap_or(1.0).clamp(0.0, 2.0),
+            "glowintensity" => look.glow.intensity = number.unwrap_or(1.0).clamp(0.0, 3.0),
             "glowcast" => look.glow_cast = number.unwrap_or(1.0).clamp(0.0, GLOW_CAST_MOST),
             "glow" => match GLOWS.iter().position(|p| p.id == value) {
                 Some(i) => look.pick_glow(i, size),

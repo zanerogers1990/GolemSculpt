@@ -13,7 +13,7 @@
 //!
 //! **Where materials come from:**
 //! - built in ([`builtin`]): Plain and one per preset of every finish (6
-//!   lures, 7 metals, 5 clays, 6 woods, 8 glows), made at start-up and never
+//!   lures, 7 metals, 5 clays, 6 woods, 9 glows), made at start-up and never
 //!   written anywhere;
 //! - custom shaders ([`custom`]): a `.wgsl` file and a `.json` sidecar in the
 //!   `materials/shaders` folder, each one material of its own;
@@ -386,6 +386,10 @@ impl Material {
                 s.exposure = fit(s.exposure, 0.0, 2.0, 1.0);
                 s.edge_wear = fit(s.edge_wear, 0.0, 2.0, 1.0);
                 s.wash = fit(s.wash, 0.0, 1.5, 1.0);
+                s.burnish = unit(s.burnish, 0.0);
+                s.grime = unit(s.grime, 0.0);
+                s.oxidation = unit(s.oxidation, 0.0);
+                s.heat_tint = unit(s.heat_tint, 0.0);
                 s.detail = fit(s.detail, 0.25, 3.0, 1.0);
                 s.pattern_size = fit(s.pattern_size, 0.25, 3.0, 1.0);
                 s.gloss = fit(s.gloss, 0.0, 2.0, 1.0);

@@ -1556,7 +1556,7 @@ fn surface_convexity(curv: f32, detail: f32) -> f32 {
 // metallic, z coat metallic, w coat smoothness; v[6] x wash, y coverage,
 // z edge wear, w patch size; v[7] x patch contrast, y patch amount, z coat
 // follows recesses, w grain size; v[8] x grain, y detail, z patch breakup,
-// w sparkle; v[9] x undulation, y its size.
+// w sparkle; v[9] x undulation, y its size; v[10] burnish, grime, oxidation, heat tint.
 fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
     let metal_color_in = params.v[0];
     let coat_a = params.v[1];
@@ -1611,6 +1611,43 @@ fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
     albedo = mix(albedo, wash_color.rgb, wash);
     metallic *= 1.0 - wash;
     smoothness *= 1.0 - 0.35 * wash;
+
+    // Reuse the finish's object-space pattern and smoothed mesh curvature.
+    // Oxide lies on the temper colours, the high points rub clean, and
+    // only the sheltered areas hold the last layer of dirt.
+    let ageing = params.v[10];
+    if (any(ageing > vec4<f32>(0.0))) {
+        let tooth = (grain - 0.5) * grain_lod;
+        let ridge = smoothstep(0.025, 0.43, cv + 0.09 * tooth);
+        let pit = smoothstep(0.015, 0.40, -cv);
+        let rubbed = ageing.x * ridge * saturate(0.55 + tint + 0.35 * tooth);
+        if (ageing.w > 0.0) {
+            // Temper colours follow a smooth heat field across nearby parts.
+            let field = fbm(patch_p * 0.38 + 18.6);
+            let temp = saturate((field - 0.20) * 1.65 + pit * 0.19 + tooth * 0.06);
+            var film = mix(vec3<f32>(1.0, 0.68, 0.26), vec3<f32>(0.62, 0.14, 0.43), smoothstep(0.23, 0.49, temp));
+            film = mix(film, vec3<f32>(0.12, 0.30, 0.92), smoothstep(0.45, 0.68, temp));
+            film = mix(film, vec3<f32>(0.26, 0.80, 0.83), smoothstep(0.67, 0.89, temp));
+            let heat = ageing.w * smoothstep(0.06, 0.34, temp) * (1.0 - 0.6 * coat);
+            albedo = mix(albedo, film * max(luminance(albedo) * 1.55, 0.16), heat);
+            smoothness = mix(smoothness, 0.73, heat * 0.65);
+        }
+        let field = patches * 0.6 + tint * 0.4 + tooth * 0.24 + pit * 0.21 - ridge * 0.20;
+        let oxide = ageing.z * smoothstep(0.78 - 0.42 * ageing.z, 0.96 - 0.42 * ageing.z, field);
+        let warm = smoothstep(0.08, 0.32, metal_color_in.r - metal_color_in.b);
+        let rust = mix(vec3<f32>(0.115, 0.023, 0.009), vec3<f32>(0.55, 0.145, 0.032), tint);
+        let patina = mix(vec3<f32>(0.009, 0.072, 0.058), vec3<f32>(0.085, 0.47, 0.32), tint);
+        albedo = mix(albedo, mix(rust, patina, warm) * (1.0 + tooth * 0.75), oxide);
+        metallic *= 1.0 - oxide;
+        smoothness = mix(smoothness, 0.22, oxide);
+        albedo = mix(albedo, mix(metal_color, vec3<f32>(0.93), 0.32), rubbed);
+        metallic = mix(metallic, 1.0, rubbed);
+        smoothness = mix(smoothness, 0.87, rubbed);
+        let dirt = ageing.y * saturate(pit * (0.68 + tint) + 0.56 * smoothstep(0.59, 0.81, field));
+        albedo = mix(albedo, vec3<f32>(0.018, 0.012, 0.008), dirt);
+        metallic *= 1.0 - dirt;
+        smoothness = mix(smoothness, 0.19, dirt);
+    }
 
     // Hand-worked metal is never optically flat: a slow ripple that bends
     // the reflections the way hammering and filing leave a surface.
@@ -2011,6 +2048,22 @@ fn finish_glow(s: Surface, params: FinishParams) -> MaterialSample {
         let lod = saturate(1.5 - s.footprint / pattern_size * 2.0);
         m = mix(0.08 * lit, spot * lit * beat, lod);
         heat = spot;
+    } else if (pattern == 8) {
+        // Follow tight grooves. On smooth sections, broken twin bands
+        // suggest panel joints. Filter each stripe across the ray footprint.
+        let q = p.y + 0.28 * abs(p.x) + 0.16 * abs(p.z);
+        let joint = fract(q + 0.5) - 0.5;
+        let axis = vec3<f32>(0.28 * sign(p.x), 1.0, 0.16 * sign(p.z));
+        let fw = surface_width(s, axis) / pattern_size;
+        let width = 0.009 + 0.048 * coverage;
+        let main = glow_line(joint, fw, width);
+        let trim = glow_line(joint - 0.088, fw, width * 0.48);
+        let signal = value_noise(p * 0.95 + 6.4);
+        let gate = smoothstep(0.56 - 0.33 * coverage, 0.77 - 0.33 * coverage, signal);
+        let bands = (main + 0.55 * trim) * gate;
+        let groove = smoothstep(0.37 - coverage * 0.27, 0.64 - coverage * 0.27, -cv);
+        m = max(bands, groove * (0.25 + 0.75 * gate));
+        heat = saturate(m * 1.3);
     } else {
         // Inner light: shining out of every recess, shimmering a little.
         let level = 0.3 - 0.5 * coverage;

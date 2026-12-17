@@ -52,15 +52,52 @@ fn every_preset_is_a_built_in_material() {
         + look::WOODS.len()
         + look::RESINS.len()
         + look::GLOWS.len();
-    assert_eq!(count, 44);
+    assert_eq!(count, 45);
     assert_eq!(library.entries().len(), count);
     assert!(library.entries().iter().all(|e| e.origin == Origin::BuiltIn));
-    for name in ["Plain", "Metal - Rust", "Lure - Blue Flake", "Clay - Terracotta", "Wood - Golden Oak", "Glow - Lava Cracks", "Resin - Frosted Emerald"] {
+    for name in ["Plain", "Metal - Rust", "Lure - Blue Flake", "Clay - Terracotta", "Wood - Golden Oak", "Glow - Lava Cracks", "Glow - Power Seams", "Resin - Frosted Emerald"] {
         assert!(library.named(name).is_some(), "{name}");
     }
     // The plain material is the model's own colour as a new scene has it.
     let o = crate::doc::Options::default();
     assert_eq!(Plain::default(), Plain { base_color: o.base_color, metallic: 0.0, smoothness: o.smoothness });
+}
+
+#[test]
+fn metal_weathering_survives_saving_and_old_metals_stay_unchanged() {
+    let mut opts = crate::doc::Options::default();
+    look::apply_spec(&mut opts, "finish=metal:worn_steel,burnish=1.5,grime=0.7,oxidation=0.4,heattint=0.6", 2.0);
+    let look = &opts.look;
+    let params = look.pack_metal(2.0);
+    assert_eq!(params.v[10], [1.0, 0.7, 0.4, 0.6]);
+    let saved = builtin::from_look(look, opts.base_color, opts.smoothness);
+    assert_eq!(saved.pack(2.0, &Shaders::default()).params, params);
+    let mut data = serde_json::to_value(&look.metal).unwrap();
+    let mut back = Look::default();
+    back.metal = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(back.pack_metal(2.0), params);
+    for key in ["burnish", "grime", "oxidation", "heat_tint"] {
+        data.as_object_mut().unwrap().remove(key);
+    }
+    back.metal = serde_json::from_value(data).unwrap();
+    let old = back.pack_metal(2.0);
+    assert_eq!(old.v[10], [0.0; 4]);
+    assert_eq!(old.v[..10], params.v[..10]);
+}
+
+#[test]
+fn seams_are_still_until_pulsed_and_can_be_painted() {
+    let mut opts = crate::doc::Options::default();
+    look::apply_spec(&mut opts, "glow=seams", 2.0);
+    let look = &mut opts.look;
+    assert!(look.glow.on && !look.animated());
+    let params = look.pack_glow(2.0);
+    assert_eq!(params.v[2][1], 8.0);
+    let paint = library_material(&Library::default(), "Glow - Power Seams");
+    assert_eq!(paint.pack(2.0, &Shaders::default()).params, params);
+    look.glow.pulse = 1.6;
+    assert!(look.animated());
+    assert!(look.pack_glow(2.0).v[3][2] > 0.0);
 }
 
 #[test]

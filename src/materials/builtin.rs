@@ -1,6 +1,6 @@
 //! The materials that come with the app: Plain, and one for every preset of
 //! every finish the Look panel has (6 lure plastics, 7 metals, 5 clays, 6
-//! woods, 7 resins and the 8 glows). They are made from the preset tables at start-up,
+//! woods, 7 resins and the 9 glows). They are made from the preset tables at start-up,
 //! so a preset added there is a material here too, and are never written to
 //! disk. Each is the Look's own starting settings with that preset picked:
 //! what Look -> finish -> preset gives, before any slider is moved.

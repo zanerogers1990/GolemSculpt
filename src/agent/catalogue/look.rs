@@ -76,7 +76,7 @@ pub static COMMANDS: &[Command] = &[
             choice("finish", FINISHES, "The finish to use."),
             text("preset", "A preset of that finish by name, as look_info lists them, such as \"patina\" or \"jade_glass\". Picking one resets the finish's sliders to its own."),
             flag("glow", "The Glow layer on or off (light the surface gives off; Bloom turns it into a halo)."),
-            text("glow_preset", "A glow preset by name, as look_info lists them. It switches the glow on."),
+            text("glow_preset", "A glow preset by name, including seams for segmented luminous channels, as look_info lists them. It switches the glow on."),
             Setting { name: "glow_colour", kind: Kind::Colour, about: "The glow's own colour in place of its preset's, [red, green, blue] each 0 to 255, or \"#rrggbb\" (Own Colour on the card). Where the glow is strongest it stays this colour, a little brighter and warmer, instead of going white: deep red [200, 20, 5] with the inner preset gives molten rock glowing only in the recesses. Giving it switches Own Colour on; it does not switch the glow on. Picking a glow_preset keeps it." },
             flag("glow_own_colour", "Own Colour on or off: false goes back to the preset's colours (turned by hue_shift), keeping the colour for next time. hue_shift does nothing while it is on."),
             number("cast_light", "Cast Light: how strongly glows (the Glow layer, and glows painted on as materials) light what is round them in a Path Traced picture and in Rendered View: the model, the floor when it is on, the fog. 0 (the glow only shows) to 20; 1 is as much as a glow that bright would give, and small glows (eyes, runes) often want 5 to 20 to light what is round them plainly."),
@@ -110,7 +110,7 @@ pub static COMMANDS: &[Command] = &[
         area: "look",
         about: "Adjust the sliders of a finish (or the Glow) on top of its preset, as {\"gloss\": 0.5, ...}. The names \
                 are the card's: lure: flake_size, flake_amount, sparkle, translucency, gloss; metal: exposure, \
-                edge_wear, wash, detail, pattern_size, gloss, seed; clay: gloss, wetness, subsurface, recess, \
+                edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed; clay: gloss, wetness, subsurface, recess, \
                 detail, grain; wood: grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed; resin: \
                 clarity, haze, frost, gloss; glow: intensity, coverage, rim, pattern_size, speed, pulse, dim, \
                 hue_shift, cast_light. A value outside the card's range is brought into it.",

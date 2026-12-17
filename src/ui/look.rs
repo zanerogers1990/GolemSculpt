@@ -380,7 +380,23 @@ pub(super) fn metal(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
     let s = &mut look.metal;
     theme::slider(ui, "Exposed Metal", &mut s.exposure, 0.0..=2.0, two);
     theme::slider(ui, "Edge Wear", &mut s.edge_wear, 0.0..=2.0, two);
+    tip(
+        theme::slider(ui, "Burnish", &mut s.burnish, 0.0..=1.0, percent), tips,
+        "Polish high points to bright bare metal. Edge Wear controls how much of the original coat wears away.",
+    );
     theme::slider(ui, "Wash", &mut s.wash, 0.0..=1.5, two);
+    tip(
+        theme::slider(ui, "Grime", &mut s.grime, 0.0..=1.0, percent), tips,
+        "Collect dark, uneven residue in grooves and pits. Detail controls sensitivity to curvature.",
+    );
+    tip(
+        theme::slider(ui, "Oxidation", &mut s.oxidation, 0.0..=1.0, percent), tips,
+        "Grow rough patches of verdigris on warm metals and iron oxide on cooler metals.",
+    );
+    tip(
+        theme::slider(ui, "Heat Tint", &mut s.heat_tint, 0.0..=1.0, percent), tips,
+        "Temper exposed metal from straw through violet to blue. Pattern Size and Pattern move the patches.",
+    );
     theme::slider(ui, "Detail", &mut s.detail, 0.25..=3.0, two);
     theme::slider(ui, "Pattern Size", &mut s.pattern_size, 0.25..=3.0, two);
     theme::slider(ui, "Gloss", &mut s.gloss, 0.0..=2.0, two);

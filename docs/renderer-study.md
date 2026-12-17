@@ -205,3 +205,24 @@ The bridge exposes `spotlight`, `cone_angle`, `feather`, `beam` and `distance` o
 Run `python tools/check_render_spotlights.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. It checks cone width, edge softness, unchanged dry lighting at different beam gains and increased light in the air outside the silhouette in both preview and path tracing.
 
 On a 391,144-triangle ribbed spine at 1080 × 1080 and 256 fixed samples without denoising, the warm median export took 0.59 s with the standard panel, 0.59 s with the spotlight, and 0.74 s with the spotlight and 15% fog. Four rounds rotated the order, excluding the first round from the median. These short runs measure one scene on one machine. A separate 128-sample control kept fog on and spotlights off. Its RGB pixels matched the previous build exactly.
+
+## Biomechanical finishes
+
+**Material → Metal** and the metal material editor share four new sliders. They start at zero in new and older materials. They use the existing surface curvature and object-space pattern, so the effects follow the sculpt as the camera moves. No UVs are required.
+
+| Control | Effect | Starting point |
+| --- | --- | --- |
+| Burnish | Polishes raised ridges back to bare metal. Edge Wear still controls how much of the original coat wears away. | 70%, with Edge Wear at 1.6× |
+| Grime | Leaves uneven dark residue in grooves and pits, dulling their reflections. | 55% |
+| Oxidation | Builds rough patches that range from iron oxide to green patina according to the preset's base colour. | 40% for scattered patches or 64% for heavy wear |
+| Heat Tint | Colours exposed metal in bands of straw, violet, blue and teal. | 35% |
+
+Try Worn Steel for visible temper colours or Gothic Pewter for polished edges. Detail changes sensitivity to curvature. Pattern Size and Shuffle Pattern affect the wear and heat fields. These are artistic approximations. The colours do not identify the alloy or its physical temperature. The grime uses local geometry and noise, so two separate parts touching do not automatically produce a dirt line.
+
+**Glow → Power Seams** adds narrow lines in concave areas and paired, interrupted bands in model space. Coverage changes line width and how much of the pattern is lit. Pattern Size controls spacing. For manual placement use **Glow - Power Seams** from the paint library. The generated bands may cross parts of a sculpt that have no carved joint. Own Colour changes the light, Bloom spreads the halo and Cast Light controls illumination of nearby surfaces in path tracing. The default is static. Move Pulse above 1× for a breathing effect and use Speed to set its rate.
+
+The MCP command `finish_adjust` accepts `finish="metal"` with `edge_wear` (0–2) and `burnish`, `grime`, `oxidation`, `heat_tint` (0–1) in `values`. Use `finish` with `glow_preset="seams"` and optionally `glow_colour`. Adjust the glow separately with `finish_adjust` and `finish="glow"`.
+
+The combined spine example uses `--look "matcap=off,gradient=off,backdrop=0.095,shadows=on,softboxes=on,grain=0,finish=metal:gothic_pewter,light=moody,exposure=0.65,edgewear=1.6,burnish=0.72,grime=0.72,oxidation=0.43,heattint=0.48,scratches=0.2,glow=seams,bloom=on,glowintensity=0.72"`.
+
+With the 391,144-triangle mechanical spine at 1080 × 1080 and 256 fixed samples without denoising, warm median export times were 0.62 s for Gothic Pewter, 0.66 s with the wear, heat and oxidation settings above, and 0.66 s with Power Seams and bloom added. Four rounds rotated the order, excluding the first round. The first exports took 3.28, 2.77 and 4.21 s respectively. These short runs overlapped other test work and the ranges overlap, so the small differences are approximate. At 850 × 850 and 128 raw samples, three controls with the new effects off matched the previous build's RGB pixels exactly, covering Gothic Pewter, Antique Gold and Antique Silver with Inner Light.

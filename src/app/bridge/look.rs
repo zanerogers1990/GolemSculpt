@@ -116,6 +116,10 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
         ("lure", "gloss") => (&mut look.lure.gloss, 0.0, 1.0),
         ("metal", "exposure") => (&mut look.metal.exposure, 0.0, 2.0),
         ("metal", "edgewear") => (&mut look.metal.edge_wear, 0.0, 2.0),
+        ("metal", "burnish") => (&mut look.metal.burnish, 0.0, 1.0),
+        ("metal", "grime") => (&mut look.metal.grime, 0.0, 1.0),
+        ("metal", "oxidation") => (&mut look.metal.oxidation, 0.0, 1.0),
+        ("metal", "heattint") => (&mut look.metal.heat_tint, 0.0, 1.0),
         ("metal", "wash") => (&mut look.metal.wash, 0.0, 1.5),
         ("metal", "detail") => (&mut look.metal.detail, 0.25, 3.0),
         ("metal", "patternsize") => (&mut look.metal.pattern_size, 0.25, 3.0),
@@ -156,7 +160,7 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
 fn slider_names(finish: &str) -> &'static str {
     match finish {
         "lure" => "flake_size, flake_amount, sparkle, translucency, gloss",
-        "metal" => "exposure, edge_wear, wash, detail, pattern_size, gloss, seed",
+        "metal" => "exposure, edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed",
         "clay" => "gloss, wetness, subsurface, recess, detail, grain",
         "wood" => "grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed",
         "resin" => "clarity, haze, frost, gloss",
@@ -221,6 +225,10 @@ impl Running {
                 // bounces) or "none" (nothing painted glows in the picture).
                 "painted": self.renderer.painted_glow().map(crate::render::GlowReach::word),
                 "painted_check_ms": self.renderer.painted_glow_took().map(|t| (t.as_secs_f64() * 1e4).round() / 10.0),
+            },
+            "metal": {
+                "edge_wear": look.metal.edge_wear, "burnish": look.metal.burnish,
+                "grime": look.metal.grime, "oxidation": look.metal.oxidation, "heat_tint": look.metal.heat_tint,
             },
             "metallic": look.metallic, "smoothness": o.smoothness,
             "normal_strength": look.normal_strength, "normal_scale": look.normal_scale,
@@ -1207,4 +1215,16 @@ impl Running {
 /// The id of the glow preset at `at`.
 fn presets_glow(at: usize) -> Option<&'static str> {
     look::GLOWS.get(at).map(|p| p.id)
+}
+
+#[test]
+fn metal_controls_are_addressable_by_their_bridge_names() {
+    let mut look = Look::default();
+    for (i, name) in ["burnish", "grime", "oxidation", "heat_tint"].iter().enumerate() {
+        assert!(slider_names("metal").contains(name));
+        let (slot, low, high) = slider(&mut look, "metal", name).unwrap();
+        assert_eq!((low, high), (0.0, 1.0));
+        *slot = 0.5;
+        assert_eq!(look.pack_metal(1.0).v[10][i], 0.5);
+    }
 }
