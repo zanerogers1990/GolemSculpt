@@ -48,10 +48,9 @@ const OUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Stop When Clean works area by area: the side, in pixels, of the squares
 /// a picture is judged and stopped by (`PT_AREA` in path.wgsl, `DN_AREA` in
-/// denoise.wgsl). Sixteen: four of the pass's groups of pixels, which then
-/// all end at once, and enough pixels that a few lucky ones never stop an
-/// area early.
-pub const AREA: u32 = 16;
+/// denoise.wgsl). One tracing workgroup per area. A group can stop
+/// without waiting for a noisy neighbour or splitting a GPU wave.
+pub const AREA: u32 = 8;
 
 /// How many areas a picture of `size` has, across and down.
 pub fn areas_in(size: (u32, u32)) -> (u32, u32) {
@@ -1616,7 +1615,7 @@ const COPY: &str = r#"
 @group(0) @binding(2) var<storage, read> areas: array<u32>;
 // The ninth vec4 of PathParams is burst. Its w holds the sample count to show.
 @group(0) @binding(3) var<uniform> params: array<vec4<f32>, 9>;
-const COPY_AREA: u32 = 16u;
+const COPY_AREA: u32 = 8u;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1860,9 +1859,9 @@ mod tests {
 
     #[test]
     fn a_picture_is_cut_into_areas_the_shaders_agree_on() {
-        assert_eq!(areas_in((1920, 1009)), (120, 64));
-        assert_eq!(areas_in((16, 16)), (1, 1));
-        assert_eq!(areas_in((17, 1)), (2, 1));
+        assert_eq!(areas_in((1920, 1009)), (240, 127));
+        assert_eq!(areas_in((8, 8)), (1, 1));
+        assert_eq!(areas_in((9, 1)), (2, 1));
         // The path pass, the denoiser and the noise pass all number the
         // areas alike: the same side, row by row.
         let side = format!("u32 = {AREA}u;");
@@ -1884,23 +1883,23 @@ mod tests {
 
     #[test]
     fn levelling_scales_only_the_areas_that_stopped_early() {
-        // 20 by 18 pixels: two areas across and two down, the right and
+        // 12 by 10 pixels: two areas across and two down, the right and
         // bottom ones cut short by the picture's edge.
-        let size = (20, 18);
+        let size = (12, 10);
         assert_eq!(areas_in(size), (2, 2));
-        let mut sums = vec![1.0f32; 20 * 18 * 12];
+        let mut sums = vec![1.0f32; 12 * 10 * 12];
         level(&mut sums, &[0, 50, 100, 25], size, 100);
-        let at = |x: usize, y: usize| sums[(y * 20 + x) * 12];
+        let at = |x: usize, y: usize| sums[(y * 12 + x) * 12];
         assert_eq!(at(0, 0), 1.0, "still open: as it was");
-        assert_eq!(at(15, 15), 1.0);
-        assert_eq!(at(16, 0), 2.0, "stopped at half: doubled");
-        assert_eq!(at(19, 15), 2.0);
-        assert_eq!(at(0, 16), 1.0, "stopped at the last sample: as it was");
-        assert_eq!(at(16, 16), 4.0, "stopped at a quarter");
-        assert_eq!(at(19, 17), 4.0);
+        assert_eq!(at(7, 7), 1.0);
+        assert_eq!(at(8, 0), 2.0, "stopped at half: doubled");
+        assert_eq!(at(11, 7), 2.0);
+        assert_eq!(at(0, 8), 1.0, "stopped at the last sample: as it was");
+        assert_eq!(at(8, 8), 4.0, "stopped at a quarter");
+        assert_eq!(at(11, 9), 4.0);
         // Every one of a pixel's twelve numbers, and no pixel twice.
-        assert!(sums[(16 * 20 + 16) * 12..(16 * 20 + 17) * 12].iter().all(|v| *v == 4.0));
-        assert_eq!(sums.iter().filter(|v| **v == 2.0).count(), 4 * 16 * 12);
+        assert!(sums[(8 * 12 + 8) * 12..(8 * 12 + 9) * 12].iter().all(|v| *v == 4.0));
+        assert_eq!(sums.iter().filter(|v| **v == 2.0).count(), 4 * 8 * 12);
         assert_eq!(sums.iter().filter(|v| **v == 4.0).count(), 4 * 2 * 12);
     }
 

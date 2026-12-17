@@ -31,7 +31,7 @@ struct Params {
 // `DN_AREA` pixels a side, row by row, 0 where every sample was summed, else
 // how many were before the area was found clean and traced no more.
 @group(0) @binding(6) var<storage, read> areas: array<u32>;
-const DN_AREA: u32 = 16u;
+const DN_AREA: u32 = 8u;
 
 fn dn_luminance(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126729, 0.7151522, 0.0721750));

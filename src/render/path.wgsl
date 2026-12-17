@@ -91,7 +91,7 @@ struct ObjectRef {
 // how many it had when it was found clean. A clean area is traced no more:
 // its pixels give their average again, which leaves the picture's as it is.
 @group(1) @binding(15) var<storage, read> pt_areas: array<u32>;
-const PT_AREA: u32 = 16u;
+const PT_AREA: u32 = 8u;
 // Every traced mesh's corner positions (three floats a vertex), as `pt_normals`.
 @group(1) @binding(8) var<storage, read> pt_positions: array<f32>;
 // The glowing triangles, to pick lights among: for each triangle of every
@@ -2250,12 +2250,11 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let pixel = id.xy;
-    if (pt.more.y > 0.5) {
-        // An area found clean (`pt_areas`): the average of the samples it had.
+    if (pt.burst.w != 0.0) {
+        // Adaptive passes resolve from sums or skip the preview. A closed
+        // group need neither load those sums nor write a scratch image.
         let had = pt_areas[(pixel.y / PT_AREA) * ((size.x + PT_AREA - 1u) / PT_AREA) + pixel.x / PT_AREA];
         if (had > 0u) {
-            let i = (pixel.y * size.x + pixel.x) * 3u;
-            textureStore(pt_out, pixel, vec4<f32>(pt_sums[i].rgb, pt_sums[i + 2u].w) / f32(had));
             return;
         }
     }
@@ -2265,7 +2264,10 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     // is folded into the picture as that many samples (refine.rs).
     let first = u32(pt.params.x);
     if (!PT_BURST) {
-        textureStore(pt_out, pixel, pt_take(pixel, size, first, false));
+        let value = pt_take(pixel, size, first, false);
+        if (pt.burst.w == 0.0) {
+            textureStore(pt_out, pixel, value);
+        }
         return;
     }
     let burst = u32(max(pt.burst.x, 1.0));
@@ -2273,7 +2275,9 @@ fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     for (var k = 0u; k < burst; k++) {
         total += pt_take(pixel, size, first + k, burst > 1u);
     }
-    textureStore(pt_out, pixel, total / f32(burst));
+    if (pt.burst.w == 0.0) {
+        textureStore(pt_out, pixel, total / f32(burst));
+    }
 }
 
 // ---- light under the surface ------------------------------------------------

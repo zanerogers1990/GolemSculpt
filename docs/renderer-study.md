@@ -264,3 +264,34 @@ Edge RMS against a raw 4,096-sample reference, 896 × 896 mechanical spine witho
 | Antique Silver, Strip Studio | 5.2456 → 5.2358 | 2.8636 → 2.8628 | 5.7197 → 5.7101 | 3.1365 → 3.1106 |
 
 The extended transport check measured 47.1 levels of darkening under the sphere when Contact Shadows was enabled and 0.2 levels at the far strip. With Floor Shadow at zero, the switch made no difference. On the Gothic Pewter spine with floor, the 256-sample Intel export at 1080 × 1080 took 1.00 s before and 1.02 s after (median of three alternating pairs after warm-up). At 896 × 896, RGB RMS against each build’s own raw 4,096-sample floor reference fell from 0.465 to 0.440. This compares convergence, since the shadow itself changed.
+
+## Finer adaptive sampling
+
+Stop When Clean now stops one 8 × 8 tracing workgroup at a time. The trace pass skips complete groups and avoids writing an intermediate texture during adaptive sampling. The resolve pass already reads the accumulated light and alpha. Fixed sampling still writes the texture. The additional area counts cost 48 KiB at 1,024 × 1,024, with a further 192 KiB of history when comparing denoised frames.
+
+The first 8 × 8 trial with the old noise limit reduced average Worn Steel samples from 92.23 to 84.11 at a 1,024 cap but raised edge RMS from 2.4651 to 2.5291. The final limits are 0.062 with denoising and 0.017 raw. Every pixel must pass the grain test unless a plain tile passes the existing stability test, whose ceiling follows the denoised limit. A single bright edge can still run to the cap. The first check remains at 64 samples. It uses the grain test alone. If more than 10% of tiles remain, Intel exports can use the existing stability comparison on subsequent checks. Once at most 10% remain, further checks use grain alone and wait for at least 64 more samples or half the count so far, subject to the cap. The extra interval stops growing at 256, then the usual quarter-count schedule takes over when it is longer. This saves GPU synchronizations and may give the last few tiles additional samples.
+
+Studio lights with softboxes and a floor, 896 × 896 mechanical spine. The two builds share the same fixed 4,096-sample raw references. RGB and edge RMS are in eight-bit levels using the reference edge mask described above. Average samples are estimates decoded from the square-root sample maps.
+
+| Finish | Cap | Filter | Average samples | RGB RMS | Edge RMS |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Gothic Pewter | 256 | Intel | 67.04 → 67.38 | 0.6135 → 0.5877 | 1.8047 → 1.6803 |
+| Worn Steel | 256 | Intel | 78.71 → 76.69 | 0.9384 → 0.9179 | 2.8963 → 2.8240 |
+| Gothic Pewter | 1,024 | Intel | 69.57 → 69.61 | 0.6034 → 0.5741 | 1.7544 → 1.6093 |
+| Worn Steel | 1,024 | Intel | 92.23 → 92.38 | 0.8352 → 0.7873 | 2.4651 → 2.2701 |
+| Worn Steel | 512 | Raw | 134.92 → 127.34 | 0.6376 → 0.6358 | 1.6944 → 1.6929 |
+
+At 1,024, 448 of the 3,136 original Worn Steel tiles contained multiple final sample counts. All 8 × 8 tiles had uniform counts. A fixed 256-sample Gothic Pewter export matched in every RGB channel. The 973 × 651 transparent built-in filter test retained the full alpha range, with alpha RMS difference 0.064 levels between adaptive versions.
+
+Warm median export seconds across four alternating pairs per case, including the sample map. At identical caps the finer sampler improved edge accuracy, with little change in export time. The first run after shader compilation can take longer.
+
+| Finish | Cap | 16 × 16 | 8 × 8 |
+| --- | ---: | ---: | ---: |
+| Gothic Pewter | 256 | 0.750 | 0.765 |
+| Worn Steel | 256 | 0.790 | 0.800 |
+| Gothic Pewter | 1,024 | 0.860 | 0.885 |
+| Worn Steel | 1,024 | 0.960 | 0.955 |
+
+With the new cap set to 512 for a separate comparison, Gothic Pewter measured 0.5773 RGB RMS and 1.6267 edge RMS. Worn Steel measured 0.8311 and 2.4635. Both compare favourably with the original 1,024 cap on these renders. Keep the existing defaults as results on other geometry may differ.
+
+Four further alternating pairs comparing the original 1,024 cap with the new 512 cap measured median export times of 0.855 → 0.790 s for Gothic Pewter and 0.920 → 0.880 s for Worn Steel. The cap is an upper bound. Halving it only affects the areas that still needed more samples.

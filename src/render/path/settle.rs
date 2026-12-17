@@ -1,7 +1,7 @@
 //! Stop When Clean judged by the picture the denoiser gives.
 //!
 //! An area of a picture bound for a denoiser is found clean by its grain:
-//! clean once all but a few of its pixels are surer of their brightness
+//! clean once all of its pixels are surer of their brightness
 //! than a fixed allowance (`NOISE`). That allowance is one number for every
 //! scene, so it is set for the hard parts: detail the denoiser must not
 //! smear. Measured against long references (docs/renderer-plan.md, Phase 5
@@ -24,17 +24,16 @@
 //! means each sample is unsure by `m * m / (1 / n0 - 1 / n)`, and the
 //! picture of `n` by the square root of that over `n`. That is measured as
 //! `NOISE` measures grain (against the square root of the brightness, so
-//! the dark counts as the light does), over each quarter of a quarter of
+//! the dark counts as the light does), over each quarter of
 //! the area (`part` pixels a side) with the worst of them standing for the
 //! area, and evened out over the looks. An area is clean when
 //!
-//! - its grain is within the allowance (as before, so nothing takes more
-//!   samples than it did), or
+//! - its grain is within the allowance, or
 //! - it is plain (what the camera's rays first met there is one flat face
 //!   of one colour, or nothing: so there is no detail but the light's own),
 //!   its denoised picture has been compared `looks` times and is by that
-//!   measure within `calm` of where it settles, and no more than the usual
-//!   few of its pixels are grainier than `ceiling`: past that a denoiser
+//!   measure within `calm` of where it settles, and none of its pixels
+//!   are grainier than `ceiling`: past that a denoiser
 //!   has too little to go on, and a picture that holds still may only be
 //!   smeared the same way twice.
 //!
@@ -469,7 +468,7 @@ mod tests {
     fn the_judging_pass_reads_what_the_others_write() {
         assert!(JUDGE.contains("sums[i * 3u]"));
         assert_eq!(super::super::super::denoise::SUMS, 48);
-        assert_eq!(AREA, 16);
+        assert_eq!(AREA, 8);
         assert_eq!(std::mem::size_of::<JudgeParams>(), 64);
         for line in [
             "let mean = dot(light.xyz, LUMA) / n;",
@@ -486,7 +485,7 @@ mod tests {
     /// no grain is clean at the first look. One grainy, whose denoised
     /// picture holds still, is clean at the third and not before. One
     /// grainy whose denoised picture keeps moving stays open, and so does
-    /// one whose denoised picture holds still but whose grain is past the
+    /// one whose denoised picture holds still but a single pixel is past the
     /// ceiling; and so do two like the second that are not plain, one a
     /// face that turns and one of two colours. Needs a card, so it is run
     /// by name:
@@ -506,7 +505,7 @@ mod tests {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut settle = Settle::new(&device);
         let size = (3 * AREA, 2 * AREA);
-        let judge = Judge { limit: 0.07, share: 0.008, ceiling: 0.25, calm: 0.01, part: 4, looks: 2, turn: 0.1, tint: 0.1 };
+        let judge = Judge { limit: 0.07, share: 0.0, ceiling: 0.25, calm: 0.01, part: 4, looks: 2, turn: 0.1, tint: 0.1 };
         let buffer = |bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -532,7 +531,10 @@ mod tests {
             for i in 0..pixels {
                 let a = area_of(i);
                 // One sample's spread for the average of `n` to be that unsure.
-                let spread = (unsure[a] * unsure[a]) * (0.5 + 1e-3) * n;
+                // Only the first pixel of the fourth tile is unsettled.
+                // Its neighbour above must still close on the first look.
+                let noise = if a == 3 && i != width * side { 0.0 } else { unsure[a] };
+                let spread = (noise * noise) * (0.5 + 1e-3) * n;
                 summed.extend([0.5 * n, 0.5 * n, 0.5 * n, n * (spread + 0.25)]);
                 // What the rays met: one colour and one flat face, but the
                 // sixth area's colour and the fifth's face change from

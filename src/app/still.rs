@@ -23,15 +23,19 @@ const SCRIPT_LEAD_IN: u32 = 12;
 /// Stop When Clean: the fewest samples a picture is measured at, and how
 /// unsure a pixel's brightness may still be (path.rs's `NOISE`) with the
 /// denoiser to come and without it, and the share of an area's pixels that
-/// may be unsurer than that when the area is found clean (two of the 256).
+/// may be unsurer than that when the area is found clean.
 const CLEAN_FIRST: u32 = 64;
-const CLEAN_DENOISED: f32 = 0.07;
+// Smaller tiles stop borrowing samples from adjacent high-contrast edges.
+// Tighten the tolerance to keep fine ridges resolved (renderer-study.md).
+const CLEAN_DENOISED: f32 = 0.062;
 /// What that limit is multiplied by for the built-in denoiser when light
 /// goes under the surface (Translucency): that light's grain is of a kind it
 /// takes less of than Intel's does, so the picture is cleaner before it.
 const CLEAN_UNDER: f32 = 0.5;
-const CLEAN_RAW: f32 = 0.02;
-const CLEAN_SHARE: f32 = 0.008;
+const CLEAN_RAW: f32 = 0.017;
+// Require every pixel to pass, so even one unresolved highlight
+// keeps its workgroup active. Plain surfaces can still pass by stability.
+const CLEAN_SHARE: f32 = 0.0;
 /// A plain area (one flat face of one colour, or none: open fog, a bare
 /// floor) of a picture bound for Intel's denoiser is also clean once the
 /// denoised picture has settled there (render/path/settle.rs): no further
@@ -42,10 +46,10 @@ const CLEAN_SHARE: f32 = 0.008;
 /// parts of an area `CLEAN_PART` pixels a side, the worst standing for the
 /// area, and compared `CLEAN_LOOKS` times before it is trusted.
 /// `CLEAN_TURN` and `CLEAN_TINT` are how far the normal's parts and the
-/// colour's may range over an area that counts as plain. All tuned on oni
+/// colour's may range over an area that counts as plain. Originally tuned on oni
 /// against 16,384-sample renders (docs/renderer-plan.md, Phase 5 stage 2q).
 const CLEAN_CALM: f32 = 0.03;
-const CLEAN_CEILING: f32 = 0.14;
+const CLEAN_CEILING: f32 = 2.0 * CLEAN_DENOISED;
 const CLEAN_PART: u32 = 4;
 const CLEAN_LOOKS: u32 = 3;
 const CLEAN_TURN: f32 = 0.12;
@@ -489,13 +493,18 @@ impl Running {
             // as the last goes in).
             if measured && !done && run.shown >= run.next_check {
                 let limit = picture_limit(run.denoise, run.for_intel(), &self.doc.opts.look);
+                let mut interval = (run.shown / 4).max(16);
                 if let Some(left) = self.clean_look(&mut run, limit) {
                     run.clean = Some(1.0 - left.open as f32 / left.areas.max(1) as f32);
                     if left.open == 0 {
                         run.samples = run.samples.min(run.shown + 1);
+                    } else if left.open <= left.areas / 10 {
+                        // A check waits for the GPU. When only a few groups
+                        // remain, let them trace a longer burst between checks.
+                        interval = (run.shown / 2).clamp(64, 256).max(interval);
                     }
                 }
-                run.next_check = (run.shown + 16).max(run.shown * 5 / 4);
+                run.next_check = run.shown.saturating_add(interval);
                 // The look waited for the graphics card, so the time since
                 // the stretch began is all its samples' own: how many go in
                 // a pass is judged again here, where areas have just stopped.
@@ -552,7 +561,10 @@ impl Running {
     fn clean_look(&mut self, run: &mut StillRun, limit: f32) -> Option<crate::render::NoiseLeft> {
         let started = Instant::now();
         let (size, shown) = (run.target.size, run.shown);
-        let by_picture = if run.denoise && run.for_intel() {
+        // Start with a cheap grain check. A sparse tail cannot justify
+        // filtering a whole image repeatedly. Once sparse, it stays sparse.
+        let sparse = run.clean.is_some_and(|clean| clean >= 0.9);
+        let by_picture = if run.denoise && run.for_intel() && run.clean.is_some() && !sparse {
             let judge = crate::render::Judge {
                 limit,
                 share: CLEAN_SHARE,
@@ -924,7 +936,7 @@ mod tests {
         let (ceiling, allowance) = (CLEAN_CEILING, CLEAN_DENOISED);
         assert!(ceiling > allowance && ceiling <= 2.0 * allowance + 1e-6);
         let (looks, part) = (CLEAN_LOOKS, CLEAN_PART);
-        assert!(looks >= 2 && (1..=16).contains(&part));
+        assert!(looks >= 2 && (1..=crate::render::AREA).contains(&part));
     }
     use crate::render::SamplesTaken;
 
@@ -1035,18 +1047,18 @@ mod tests {
 
     #[test]
     fn the_sample_map_is_brighter_where_more_samples_went() {
-        // 40 by 20 pixels: three areas across, two down.
-        let size = (40, 20);
+        // 19 by 11 pixels: three areas across, two down.
+        let size = (19, 11);
         assert_eq!(crate::render::areas_in(size), (3, 2));
         let map = sample_map(&[64, 0, 256, 0, 1024, 16], size, 1024, 1024);
-        assert_eq!(map.dimensions(), (40, 20));
+        assert_eq!(map.dimensions(), (19, 11));
         let at = |x, y| map.get_pixel(x, y).0[0];
         assert_eq!(at(0, 0), 64, "a sixteenth of the samples: a quarter of the way to white");
-        assert_eq!(at(15, 15), 64);
-        assert_eq!(at(16, 0), 255, "an area still open took them all");
-        assert_eq!(at(39, 0), 128);
-        assert_eq!(at(0, 19), 255);
-        assert_eq!(at(20, 16), 255);
-        assert_eq!(at(39, 19), 32);
+        assert_eq!(at(7, 7), 64);
+        assert_eq!(at(8, 0), 255, "an area still open took them all");
+        assert_eq!(at(18, 0), 128);
+        assert_eq!(at(0, 10), 255);
+        assert_eq!(at(10, 8), 255);
+        assert_eq!(at(18, 10), 32);
     }
 }
