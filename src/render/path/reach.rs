@@ -486,7 +486,7 @@ mod tests {
     use super::*;
 
     fn plain() -> Variant {
-        Variant { finish: 3, glow: false, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false }
+        Variant { finish: 3, glow: false, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false }
     }
 
     #[test]

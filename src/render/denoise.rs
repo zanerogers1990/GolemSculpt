@@ -15,6 +15,8 @@
 //! Its result goes into the scene picture in place of the plain average,
 //! ahead of bloom and the tone curve, as refinement's average does.
 
+pub mod temporal;
+
 use bytemuck::{Pod, Zeroable};
 
 use super::{Gpu, HDR_FORMAT};
@@ -366,6 +368,7 @@ mod tests {
     fn the_denoise_shaders_are_valid() {
         valid(include_str!("denoise.wgsl"));
         valid(WRITE);
+        valid(include_str!("denoise/temporal.wgsl"));
         assert_eq!(std::mem::size_of::<Params>(), 16);
     }
 }

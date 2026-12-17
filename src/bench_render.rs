@@ -688,6 +688,9 @@ pub fn run_shots(folder: &Path) {
         return;
     }
     let result = with_gpu(|gpu| {
+        if std::env::var("SCULPT_SHOTS").as_deref() == Ok("path_edits") {
+            return path_edits(gpu, folder);
+        }
         // Opt in explicitly. Ordinary viewport comparisons need no path tracer.
         if std::env::var("SCULPT_SHOTS").as_deref() == Ok("path_local") {
             return local_panels(gpu, folder);
@@ -772,6 +775,52 @@ pub fn run_shots(folder: &Path) {
     if let Err(e) = result {
         eprintln!("{e}");
     }
+}
+
+/// Exercise the actual acceleration structures across edits. The first
+/// mesh is instanced twice. Compare identical poses after a full rebuild.
+fn path_edits(gpu: &Gpu, folder: &Path) {
+    assert!(gpu.rays, "path_edits requires ray tracing");
+    let mut stage = Stage::new(gpu, (800, 480));
+    for id in 1..=4 {
+        stage.meshes.push((id, bumpy_sphere(250_000)));
+    }
+    for (i, id) in [1, 2, 3, 4, 1].into_iter().enumerate() {
+        let x = (i as f32 - 2.0) * 1.9;
+        stage.objects.push((id, Mat4::from_translation(Vec3::new(x, 0.0, 0.0))));
+    }
+    stage.frame_camera(-12.0, 13.0);
+    look::apply_spec(&mut stage.opts, "matcap=off,light=studio,floor,softboxes,shadows", 3.0);
+    stage.renderer.picture = true;
+    stage.renderer.ray_traced = true;
+    stage.renderer.path_traced = true;
+    let draw = |stage: &mut Stage, label: &str, expected| {
+        let before = stage.renderer.ray_builds();
+        let now = Instant::now();
+        stage.draw(gpu);
+        let after = stage.renderer.ray_builds();
+        let counts = (after.0 - before.0, after.1 - before.1);
+        println!("{label} {:?}, meshes {}, placements {}", now.elapsed(), counts.0, counts.1);
+        assert!(stage.renderer.path_drew());
+        assert_eq!(counts, expected);
+    };
+    draw(&mut stage, "initial", (4, 1));
+    stage.meshes[0].1.remap_mask(|_, _, _| 0.25);
+    draw(&mut stage, "mask", (0, 0));
+    stage.objects[2].1 = Mat4::from_translation(Vec3::Y * 0.3);
+    draw(&mut stage, "placement", (0, 1));
+    open_front(&mut stage.meshes[0].1);
+    draw(&mut stage, "visibility", (1, 1));
+    stage.meshes[1].1 = bumpy_sphere(200_000);
+    draw(&mut stage, "replacement", (1, 1));
+    let kept = crate::render::read_texture(gpu, &stage.target);
+    stage.renderer.release_rays();
+    stage.renderer.scene_dirty = true;
+    draw(&mut stage, "full rebuild", (4, 1));
+    let rebuilt = crate::render::read_texture(gpu, &stage.target);
+    kept.save(folder.join("incremental.png")).unwrap();
+    rebuilt.save(folder.join("rebuilt.png")).unwrap();
+    assert!(kept == rebuilt, "incremental geometry differs from a fresh build");
 }
 
 /// SCULPT_SHOTS=path_local with --render-shots. Use the same camera,

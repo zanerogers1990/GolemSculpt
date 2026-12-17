@@ -80,7 +80,53 @@ Separate `--render-picture` runs used a 442,368-triangle version of the knot at 
 
 Against fixed 4,096-sample references the before and after edge RMS errors were 1.884 for clay, 2.332 for metal, 1.476 for raw metal and 2.299 for clay with the built-in filter. All four comparisons and two transparent 973 × 651 cases had identical sample maps and differences of at most one 8-bit step per channel, including alpha. These tests cover the generated knot. Check other sculpts separately.
 
-## Next experiments
+## Rendering controls and cache changes
 
-1. **Floor reflections.** The current floor perturbs a mirror ray within a disc. An independent prototype samples visible GGX normals instead. The reflection spreads away from the feet of the piece, with more visible noise. Keep this optional until the roughness range and denoising have been tested on the user's models. The speed measurements above use the current floor.
-2. **Final quality.** Compare 64, 128 and 256 samples against a high-sample reference on a painted sculpt and a short turntable. Inspect fine scratches, thin highlights, contact shadows and flicker, with and without denoising. This checks whether the saved time buys visible detail.
+The new image controls default to off, including when opening older files. Automatic changes affect shader preparation and acceleration structure reuse. For a fast starting point, keep Stop When Clean enabled and leave the sample cap high enough for difficult highlights.
+
+| Where | What it does | When to use it |
+| --- | --- | --- |
+| Lighting → Sample Bounce Lights | Keeps the full studio rig at the first surface and picks two lights per subsequent surface from a weighted distribution. It needs at least three lights. | Try it for large studio rigs. Check indirect shadows for extra grain. |
+| Render Picture → Path Traced | While the card is open, viewport draws queue the single-sample shader followed by the multi-sample shader. The renderer reuses compiled pipelines and parsed paint modules in memory. | Automatic. Starting immediately or changing finishes can still incur compilation time. Painted emitters requiring a coverage measurement wait until render time. |
+| Floor → Reflection → GGX Reflection | Samples visible GGX microfacets and accounts for masking and grazing reflections. The floor stays a shadow catcher with adjustable reflection strength. Zero blur keeps the mirror path. | For a reflection that spreads out away from the contact point. Allow extra samples on rough floors. |
+| Translucency → Forward Scatter | Biases the subsurface random walk forward while preserving the transport length. Zero scatters evenly. | Start around 0.35 for skin or wax. |
+| Resin → Volume Haze | Scatters light inside the solid according to distance. Haze gives the scattering probability over one tint depth. Forward Scatter controls direction. | Use a closed mesh. Direct shadows use straight paths through the resin, so this does not simulate focused caustics. |
+| Turntable → Path Traced → Temporal Denoise | Reprojects the previous frame, checks depth and normals, clamps to the local colour range and reduces history at edges or under motion. Works with either picture denoiser. | Requires Denoise. History starts empty on each recording and resets for mesh uploads, large camera jumps or projection switches. Skips fog and depth of field. Budget 32 extra bytes per pixel for history. |
+| Rendered View | Reuses per-mesh ray tracing structures across edits. A transform updates the instance structure. Position, topology and visibility changes invalidate the affected mesh. | Automatic while the ray tracing resources are resident. |
+
+### Measurements on the grooved knot
+
+The eight original cases in the picture suite at 960 × 640, 128 and 512 samples each, had identical RGB pixels to d54814c with the new controls off. These were fixed-sample exports of the 442,368-triangle mesh with denoising off.
+
+For timing, alternate both modes, discard the first pair and take the median of three further pairs. The exporter timer includes PNG saving. At 1280 × 800 and 2,048 fixed samples, five studio lights on the 442,368-triangle knot took 1.50 s either way. Eight custom lights on a 995,328-triangle version took 1.63 s with every light and 1.47 s with Sample Bounce Lights, a 9.8% reduction. The eight-light modes differ by 0.128 RGB RMS at 2,048 samples. Timings vary with scene, driver cache and competing workloads.
+
+Against that eight-light 2,048-sample full-light reference, errors in 8-bit channel values were as follows. Lower is better. The 128-sample shortcut does not match the 256-sample result on fine edges.
+
+| Fixed samples | Lights on bounces | RGB RMS | Edge RMS | Worst 16 × 16 RMS |
+| ---: | --- | ---: | ---: | ---: |
+| 128 | Two | 0.578 | 1.529 | 4.537 |
+| 128 | All | 0.509 | 1.152 | 2.392 |
+| 256 | All | 0.381 | 0.815 | 1.768 |
+
+For a 40-frame 576 × 384 terracotta turn with the built-in denoiser, 16-sample RMS against the 256-sample sequence changed from 1.575 to 1.567 after temporal filtering. Frame-to-frame changes in the residual had RMS 2.024 before and 2.017 after. The improvement is small. Frame one matched exactly. A separate 28-frame Intel run completed. Check moving highlights and the loop seam on the intended scene.
+
+The GPU cache test measured 1.24 s to make the single-sample pipeline and 1.49 s for the multi-sample one, with repeat lookup below a microsecond. This measures preparation cost and reuse. How much gets hidden depends on time spent setting up the picture. The edit benchmark used four unique meshes and five instances. Mask and transform edits rebuilt zero meshes, hiding faces or replacing one mesh rebuilt one, and releasing everything rebuilt four. The incremental and rebuilt PNGs had identical SHA-256 hashes. The standalone render-shots harness still returned 2173 after writing both images, as in the earlier benchmarks. The picture and recording exports exited normally.
+
+### Repeat the checks
+
+Use an isolated worktree with Python and Pillow. Each picture run needs a fresh output directory. The suite uses the demo scene unless given `--model path/to/model.stl`. It writes commands, measurements and comparison results to `timings.txt`. Timings use the median of the candidate runs. Quality compares the last candidate with a fixed-sample reference. Give both sides the same material options to measure noise alone.
+
+```powershell
+$env:SCULPT_SETTINGS_DIR = Join-Path $PWD 'target/test-settings'
+cargo build --locked --bin sculpt -j 8
+python tools/bench_pictures.py target/debug/sculpt.exe target/pictures
+python tools/bench_pictures.py target/debug/sculpt.exe target/lights --scenes five eight --look samplebounces
+python tools/bench_pictures.py target/debug/sculpt.exe target/materials --scenes floor skin wax resin --adaptive --denoise intel --samples 256 --look 'floorggx,scatterforward=0.35,volumehaze,resinhaze=3' --reference-look 'floorggx,scatterforward=0.35,volumehaze,resinhaze=3'
+cargo test --locked --bin sculpt -j 8 warm_path_and_burst_on_card -- --ignored --nocapture
+$env:SCULPT_SHOTS = 'path_edits'
+target/debug/sculpt.exe --render-shots target/edits
+Get-FileHash target/edits/*.png
+Remove-Item Env:SCULPT_SHOTS
+```
+
+For a turntable, use `--record-loop target/frames --loop-frames 40 --loop-size 576x384 --render-path --render-samples 16 --render-quick-denoise --loop-temporal` with a lit model and matcap off. Omit `--loop-temporal` for the baseline. Use a fresh directory and 256 samples for a reference. The filter is conservative by design. Review a painted sculpt under the lighting intended for export before choosing a lower sample cap.

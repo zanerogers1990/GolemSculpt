@@ -270,6 +270,11 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
                 "How deep the light gets: low for skin and stone, high for wax and thin jade that light shines right through.",
             );
             tip(
+                theme::slider(ui, "Forward Scatter", &mut o.look.scatter_forward, 0.0..=0.75, two),
+                tips,
+                "Higher values carry more light forward through thin parts. Try 0.3 for skin or 0.5 for wax. Zero scatters equally in every direction.",
+            );
+            tip(
                 color_row(ui, "Inner Colour", &mut o.look.translucency_colour),
                 tips,
                 "The colour of the light that gets deepest: red under skin, warm yellow in wax.",
@@ -433,6 +438,14 @@ pub(super) fn resin(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
         "A satin, etched surface like frosted glass: what is behind blurs and thin parts glow in the glass's colour. 0 polished, 2 fully frosted.",
     );
     theme::slider(ui, "Gloss", &mut s.gloss, 0.0..=1.0, two);
+    tip(
+        theme::checkbox(ui, &mut look.volume_haze, "Volume Haze", ACCENT()),
+        tips,
+        "Path tracing scatters light inside the resin. Thick areas look milkier than thin edges. Best on closed meshes.",
+    );
+    if look.volume_haze {
+        theme::slider(ui, "Forward Scatter", &mut look.scatter_forward, 0.0..=0.75, two);
+    }
 }
 
 fn random(ui: &egui::Ui) -> f32 {
@@ -452,6 +465,11 @@ pub fn lighting(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         // own in place of the preset's (lights.rs).
         let own = super::lights::card(ui, o);
         let look = &mut o.look;
+        tip(
+            theme::checkbox(ui, &mut look.sample_bounces, "Sample Bounce Lights", ACCENT()),
+            tips,
+            "For three lights or more, sample two lights per indirect bounce. Keeps every direct highlight. May add grain in indirect light.",
+        );
         // (Not indented: the preset's rows are as they were.)
         'preset: {
         if own {
@@ -609,6 +627,11 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
             );
             if floor.reflection > 0.0 {
                 theme::slider(ui, "Blur", &mut floor.roughness, 0.0..=1.0, two);
+                tip(
+                    theme::checkbox(ui, &mut floor.ggx, "GGX Reflection", ACCENT()),
+                    tips,
+                    "In path tracing, use a rough reflective surface with stronger grazing reflections. High blur may need more samples.",
+                );
             }
         }
         theme::heading(ui, "Fog");

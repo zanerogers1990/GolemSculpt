@@ -29,6 +29,7 @@ pub use ltc::integral as ltc_integral;
 mod mips;
 pub mod paint;
 mod denoise;
+pub use denoise::temporal::Temporal;
 pub mod oidn;
 mod path;
 pub use path::{AREA, NoiseLeft, SamplesTaken, areas_in, taken as samples_taken};
@@ -305,6 +306,8 @@ pub struct DrawItem {
 }
 
 struct MeshBuffers {
+    /// Upload that last changed the positions or the visible triangles.
+    geometry: u64,
     /// `Mesh::uid` of what was uploaded.
     uid: u64,
     positions: wgpu::Buffer,
@@ -1095,7 +1098,7 @@ impl Renderer {
             self.ensure_path(gpu);
         }
         if let Some(path) = &mut self.path {
-            path.warm(&gpu.device, variant, || self.painted.path_part());
+            path.warm_picture(&gpu.device, variant, || self.painted.path_part());
         } else if !self.path_tried {
             let device = gpu.device.clone();
             let paint = (variant.paint != 0).then(|| self.painted.path_part());
@@ -1164,6 +1167,32 @@ impl Renderer {
         self.swap_side(side);
     }
 
+    /// Keep history separate from the still picture and window targets.
+    pub fn stabilize_loop(
+        &mut self,
+        gpu: &Gpu,
+        capture: &mut crate::capture::Target,
+        history: &mut Temporal,
+        view: crate::camera::View,
+        look: &crate::look::Look,
+    ) {
+        if !self.path_drew || look.depth_of_field || look.fog > 0.0 {
+            history.reset();
+            return;
+        }
+        self.swap_side(&mut capture.side);
+        if let (Some(targets), Some(path)) = (&self.targets, &self.path) {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if path.denoise.stabilize(gpu, &mut encoder, &targets.scene, history, view, self.uploads()) {
+                let bloom = look.bloom && look.bloom_intensity > 0.0;
+                self.post.finish(&mut encoder, &targets.finished, bloom, true, &self.lut);
+                self.blit.draw(&mut encoder, &targets.blit_finished, &capture.view);
+            }
+            gpu.queue.submit([encoder.finish()]);
+        }
+        self.swap_side(&mut capture.side);
+    }
+
     /// Whether the picture is still being refined: the app should draw
     /// another frame even if nothing changes.
     pub fn refining(&self) -> bool {
@@ -1218,6 +1247,10 @@ impl Renderer {
         self.targets.as_ref().map_or(1, |t| t.shown)
     }
 
+    pub(crate) fn ray_builds(&self) -> (u64, u64) {
+        self.rays.as_ref().map_or((0, 0), |r| r.builds)
+    }
+
     /// Moves whenever any mesh's buffers are sent again or let go: the
     /// meshes the picture was drawn from have changed.
     pub fn uploads(&self) -> u64 {
@@ -1270,6 +1303,7 @@ impl Renderer {
             .then(|| make("paint", bytemuck::cast_slice(stream), vertex | traced_usage(gpu)));
         let paint_bytes = if painted.is_some() { stream.len() * paint::STRIDE as usize } else { 0 };
         let buffers = MeshBuffers {
+            geometry: self.uploads.count(),
             uid: mesh.uid,
             positions: make("positions", bytemuck::cast_slice(&mesh.positions), vertex | shape_usage(gpu)),
             normals: make("normals", bytemuck::cast_slice(&mesh.normals), vertex | traced_usage(gpu)),
@@ -1389,8 +1423,11 @@ impl Renderer {
         } else if moved {
             buffers.chunks.refresh(mesh);
         }
-        if bytes > 0 || split || shown_again || paint_changed {
+        if bytes > 0 || moved || split || shown_again || paint_changed {
             self.uploads.bump();
+            if moved || split || shown_again {
+                buffers.geometry = self.uploads.count();
+            }
         }
         if bytes > 0 {
             self.last_upload_bytes = bytes;

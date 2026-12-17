@@ -103,6 +103,7 @@ struct LoopRun {
     traced: bool,
     denoise: bool,
     intel: bool,
+    history: Option<crate::render::Temporal>,
     /// A camera move through the scene's shots (shots.rs) rather than a turn.
     travel: Option<Travel>,
     /// When the first picture was taken, for the time left.
@@ -370,6 +371,14 @@ impl Running {
                 return;
             }
             let size = self.args.loop_size.unwrap_or((640, 360));
+            if self.args.render_path {
+                let settings = &mut self.doc.turntable.settings;
+                settings.path_traced = true;
+                settings.temporal = self.args.loop_temporal;
+                settings.loop_samples = self.args.render_samples.unwrap_or(16);
+                self.doc.still.settings.denoise = !self.args.render_no_denoise;
+                self.doc.still.settings.intel = !self.args.render_quick_denoise;
+            }
             let frames = self.args.loop_frames.unwrap_or(12).max(2);
             let fps = self.args.loop_fps.unwrap_or(30).clamp(1, 120);
             let stop_after = self.args.loop_cancel;
@@ -858,6 +867,11 @@ impl Running {
             traced,
             denoise: still.denoise,
             intel: still.denoise && still.intel && crate::render::oidn::present(),
+            history: if traced && still.denoise && settings.temporal {
+                crate::render::Temporal::new(&self.gpu, size)
+            } else {
+                None
+            },
             travel,
             began: None,
             due: false,
@@ -907,7 +921,11 @@ impl Running {
             };
             let camera = self.camera_at(self.artist_shot(), fov_y);
             run.began.get_or_insert_with(Instant::now);
+            let view = run.history.as_ref().map(|_| self.capture_view(&camera, run.target.size));
             self.loop_picture(&mut run, camera);
+            if let (Some(history), Some(view)) = (&mut run.history, view) {
+                self.renderer.stabilize_loop(&self.gpu, &mut run.target, history, view, &self.doc.opts.look);
+            }
             writer.push(crate::render::read_texture(&self.gpu, &run.target.texture));
         }
         let (written, total, video) = (writer.written(), writer.total(), writer.is_video());

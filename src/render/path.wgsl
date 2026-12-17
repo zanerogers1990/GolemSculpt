@@ -168,6 +168,8 @@ override PT_PAINT: bool = false;
 // Light that goes under the surface (look.under, `pt_walk`). A build of its
 // own, as bursts are: every other picture runs as it did without it.
 override PT_UNDER: bool = false;
+override PT_GGX_FLOOR: bool = false;
+override PT_SAMPLE_BOUNCES: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -413,7 +415,8 @@ fn pt_visibility(start: vec3<f32>, dir: vec3<f32>, far: f32) -> vec3<f32> {
     }
     let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));
     let depth = max(look.finish.v[0].w, 1e-5);
-    let clear = 1.0 - saturate(look.finish.v[1].x);
+    let sigma = look.under_tint.w;
+    let clear = select(1.0 - saturate(look.finish.v[1].x), 1.0, sigma > 0.0);
     var through = vec3<f32>(1.0);
     var at = start;
     var left = far;
@@ -425,6 +428,9 @@ fn pt_visibility(start: vec3<f32>, dir: vec3<f32>, far: f32) -> vec3<f32> {
         if (!h.front) {
             // Leaving the resin: tinted by what it crossed.
             through *= pow(tint, vec3<f32>(h.t / depth));
+            if (sigma > 0.0) {
+                through *= exp(-sigma * h.t);
+            }
         }
         // What each surface lets through, less at a glancing angle and none
         // where light inside meets it too steeply to leave: the light such
@@ -1077,15 +1083,36 @@ fn pt_distant_toward(i: i32) -> vec3<f32> {
 
 // The light reaching a surface point straight from every light and sent
 // toward `v`, with `start` just off the surface (on the side `geo` faces).
-fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
+fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3<f32>, glow: PtGlowAim, indirect: bool) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let scatters = any(b.scatter != vec3<f32>(0.0));
     let count = light_count();
     // A glowing spot aimed at is one more light of the loop: its shadow ray
     // is the lights' own (every other place a ray is sent from slows the
     // whole pass, sent or not).
-    let turns = count + select(0, 1, glow.on);
-    for (var i = 0; i < turns; i++) {
+    // Two stratified draws from the studio CDF. Apply the inverse
+    // selection probability to the complete per-light estimate. Its MIS
+    // split with BSDF hits is unchanged, so those hits need no reweighting.
+    let choose = PT_SAMPLE_BOUNCES && indirect && count > 2;
+    let studio = select(count, 2, choose);
+    let turns = studio + select(0, 1, glow.on);
+    var offset = 0.0;
+    if (choose) {
+        offset = pt_random();
+    }
+    for (var j = 0; j < turns; j++) {
+        var i = select(j, count, j == studio);
+        var gain = 1.0;
+        if (choose && j < studio) {
+            let pick = (f32(j) + offset) * 0.5;
+            i = 0;
+            var lo = 0.0;
+            while (i + 1 < count && pick >= look.light_color[i].w) {
+                lo = look.light_color[i].w;
+                i++;
+            }
+            gain = 0.5 / max(look.light_color[i].w - lo, 1e-6);
+        }
         var l: vec3<f32>;
         var far: f32;
         var strength: vec3<f32>;
@@ -1152,7 +1179,7 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             // light and the probability needed to weigh it against a bounce.
             let f = pt_eval(b, v, l);
             let weight = select(1.0, pt_mis(box_pdf, f.a), softbox);
-            sum += f.rgb * strength * shade * weight;
+            sum += f.rgb * strength * shade * weight * gain;
         }
         if (wraps) {
             // Scattered light gets a little past the terminator, as
@@ -1168,7 +1195,7 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
                 given *= panel_falloff(i, c);
             }
             let seen = mix(vec3<f32>(1.0), lit, b.scatter_shadow);
-            sum += given * seen * max(wrapped - saturate(nl), 0.0) * b.scatter;
+            sum += given * seen * max(wrapped - saturate(nl), 0.0) * b.scatter * gain;
         }
     }
     // The HDRI's own lights: one direction picked by how bright the picture
@@ -1371,6 +1398,7 @@ fn pt_fog_line(o: vec3<f32>, d: vec3<f32>) -> PtFogLine {
 
 // How much of the light from `far` along `d` gets through the fog to `o`.
 fn pt_fog_through(o: vec3<f32>, d: vec3<f32>, far: f32) -> f32 {
+    if (!PT_FOG) { return 1.0; }
     if (PT_MIST) {
         return exp(-fog_depth(o, d, far, look.fog, look.fog_at, look.fog_color.w));
     }
@@ -1401,16 +1429,14 @@ fn pt_fog_flight(o: vec3<f32>, d: vec3<f32>, far: f32, u: f32) -> f32 {
 
 // How much of the light going along `a` the fog scatters along `b` (the
 // cosine between them `c`), per unit of solid angle; also how likely
-// `pt_fog_turn` picks `b`.
-fn pt_phase(c: f32) -> f32 {
-    let g = look.fog.z;
+// `pt_hg_turn` picks `b`.
+fn pt_phase(c: f32, g: f32) -> f32 {
     let d = max(1.0 + g * g - 2.0 * g * c, 1e-6);
     return (1.0 - g * g) / (4.0 * PT_PI * d * sqrt(d));
 }
 
 // A new direction for a ray going along `dir` that scatters in the fog.
-fn pt_fog_turn(dir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
-    let g = look.fog.z;
+fn pt_hg_turn(dir: vec3<f32>, u: vec2<f32>, g: f32) -> vec3<f32> {
     var c = 1.0 - 2.0 * u.x;
     if (abs(g) > 1e-3) {
         let q = (1.0 - g * g) / (1.0 + g - 2.0 * g * u.x);
@@ -1424,7 +1450,7 @@ fn pt_fog_turn(dir: vec3<f32>, u: vec2<f32>) -> vec3<f32> {
 
 // The light the fog at `at` scatters back along a ray that came along
 // `dir`, straight from every light, through the fog and past the model.
-fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
+fn pt_medium_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim, g: f32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let count = light_count();
     // A glowing spot aimed at is one more light of the loop (`pt_direct`).
@@ -1458,7 +1484,7 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
             }
             let pdf = pt_softbox_pdf(i, d, facing);
             strength = pt_softbox_radiance(i) / pdf;
-            weight = pt_mis(pdf, pt_phase(dot(dir, l)));
+            weight = pt_mis(pdf, pt_phase(dot(dir, l), g));
         } else {
             l = pt_distant_toward(i);
             far = pt.params.w;
@@ -1472,7 +1498,7 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
             sum += strength * lit * pt_fog_through(at, l, far);
             continue;
         }
-        sum += strength * lit * (pt_phase(dot(dir, l)) * weight * pt_fog_through(at, l, far));
+        sum += strength * lit * (pt_phase(dot(dir, l), g) * weight * pt_fog_through(at, l, far));
     }
     // The HDRI's own lights, as a surface takes them (`pt_direct`): a sun in
     // the picture cuts its beams through the haze too.
@@ -1482,7 +1508,7 @@ fn pt_fog_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim) -> vec3<f32> {
             let l = pick.xyz;
             let lit = pt_visibility(at, l, pt.params.w);
             if (pt_max3(lit) > 0.0) {
-                let phase = pt_phase(dot(dir, l));
+                let phase = pt_phase(dot(dir, l), g);
                 sum += pt_env_light(l) * lit
                     * (pt.more.z * phase * pt_mis(pick.w, phase) / pick.w * pt_fog_through(at, l, pt.params.w));
             }
@@ -1825,7 +1851,7 @@ fn pt_glow_try(spot: PtGlowSpot, at: vec3<f32>) -> PtGlowTry {
 
 // A glowing spot taken to light a point: the way to it, how far a shadow ray
 // to it goes, and the light it brings if nothing is in the way. The ray is
-// sent with the lights' own (`pt_direct`, `pt_fog_direct`, `pt_floor_dark`),
+// sent with the lights' own (`pt_direct`, `pt_medium_direct`, `pt_floor_dark`),
 // which also dim it by the fog.
 struct PtGlowAim {
     on: bool,
@@ -1920,7 +1946,7 @@ fn pt_glow_fog_aim(at: vec3<f32>, dir: vec3<f32>, salt: u32) -> PtGlowAim {
         if (!t.ok) {
             continue;
         }
-        let phase = pt_phase(dot(dir, t.l));
+        let phase = pt_phase(dot(dir, t.l), look.fog.z);
         let seen = luminance(t.light);
         let w = phase * seen * pt_mis(t.pdf * PT_GLOW_AIM, phase) * t.geom;
         if (w <= 0.0) {
@@ -2312,7 +2338,15 @@ fn pt_walk(entry: PtHit, albedo: vec3<f32>, reach: vec3<f32>, bounce: u32) -> Pt
     let a = clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0));
     let kept = vec3<f32>(1.0) - exp(a * (vec3<f32>(-5.09406) + a * (vec3<f32>(2.61188) - a * 4.31805)));
     let fit = vec3<f32>(1.9) - a + 3.5 * (a - vec3<f32>(0.8)) * (a - vec3<f32>(0.8));
-    let thick = vec3<f32>(1.0) / max(reach * fit, vec3<f32>(1e-7));
+    // Convert reduced scattering to true scattering for a forward phase
+    // function. Preserve absorption and transport length as directionality
+    // changes. At zero the original isotropic walk is unchanged.
+    let g = look.under.z;
+    let extinction = vec3<f32>(1.0) / max(reach * fit, vec3<f32>(1e-7));
+    let scatter = kept / (1.0 - g);
+    let scale = (vec3<f32>(1.0) - kept) + scatter;
+    let thick = extinction * scale;
+    let retained = scatter / scale;
 
     pt_walk_seed(bounce);
     var at = entry.at - entry.geo * pt_offset(entry.at);
@@ -2322,7 +2356,7 @@ fn pt_walk(entry: PtHit, albedo: vec3<f32>, reach: vec3<f32>, bounce: u32) -> Pt
     for (var flight = 0u; flight < PT_WALK_FLIGHTS; flight++) {
         // The flight's length is drawn for one colour, picked as often as
         // it still matters, and weighed for all three.
-        let matters = carried * kept;
+        let matters = carried * retained;
         let all = matters.x + matters.y + matters.z;
         if (!(all > 0.0)) {
             return w;
@@ -2376,13 +2410,17 @@ fn pt_walk(entry: PtHit, albedo: vec3<f32>, reach: vec3<f32>, bounce: u32) -> Pt
             return w;
         }
         let through = exp(-thick * far);
-        carried *= kept * thick * through / max(dot(share, thick * through), 1e-20);
+        carried *= retained * thick * through / max(dot(share, thick * through), 1e-20);
         if (flight >= PT_WALK_ROULETTE_FROM) {
             let keep = clamp(pt_max3(carried), 0.02, 1.0);
             if (pt_walk_random() > keep) {
                 return w;
             }
             carried /= keep;
+        }
+        if (g > 1e-3) {
+            dir = pt_hg_turn(dir, turned, g);
+            continue;
         }
         // Scattered every way alike.
         let z = 1.0 - 2.0 * turned.x;
@@ -2513,10 +2551,17 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         pt_bounce_dims(bounce);
         let h = pt_meet(origin, dir, reach);
         var far = select(reach, h.t, h.kind != 0u);
-        // Where the ray scatters in the fog first, if it does (not inside
-        // resin): nothing past there counts.
+        // One medium at a time. Inside closed resin sample the distance
+        // to a collision before the exit, with absorption over that segment.
         var fog_t = -1.0;
-        if (PT_FOG && !inside) {
+        let volume = PT_FINISH == PT_RESIN && inside && look.under_tint.w > 0.0;
+        if (volume && h.kind != 0u) {
+            let flight = -log(max(1.0 - pt_random(), 1e-7)) / look.under_tint.w;
+            if (flight < far) {
+                fog_t = max(flight, 1e-9);
+                far = fog_t;
+            }
+        } else if (PT_FOG && !inside) {
             fog_t = pt_fog_flight(origin, dir, far, pt_random());
             if (fog_t > 0.0) {
                 far = fog_t;
@@ -2548,7 +2593,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             }
         }
         if (fog_t > 0.0) {
-            // Scattered by the fog: lit there straight from the lights,
+            // Scattered in fog or resin: lit there straight from the lights,
             // then on in a new direction.
             let at = origin + dir * fog_t;
             width += spread * fog_t;
@@ -2556,20 +2601,26 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 alpha = 1.0;
                 guide = PtGuide(look.fog_color.rgb, -dir, fog_t);
             }
-            carried *= look.fog_color.rgb;
-            let fog_aims = glow_near;
+            let g = select(look.fog.z, look.under.z, volume);
+            if (volume) {
+                let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));
+                carried *= pow(tint, vec3<f32>(fog_t / max(look.finish.v[0].w, 1e-5)));
+            } else {
+                carried *= look.fog_color.rgb;
+            }
+            let fog_aims = glow_near && !volume;
             var glow_aim = pt_glow_none();
             if (fog_aims) {
                 glow_aim = pt_glow_fog_aim(at, dir, bounce * 4u + 2u);
                 glow_aim.brings *= look.glow_light.x;
             }
-            var add = carried * pt_fog_direct(at, dir, glow_aim);
+            var add = carried * pt_medium_direct(at, dir, glow_aim, g);
             if (clamp_indirect > 0.0 && bounce > 0u) {
                 add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
             }
             light += add;
-            let next = pt_fog_turn(dir, pt_random2());
-            picked_pdf = pt_phase(dot(dir, next));
+            let next = pt_hg_turn(dir, pt_random2(), g);
+            picked_pdf = pt_phase(dot(dir, next), g);
             aimed_glow = select(0.0, picked_pdf, fog_aims);
             glow_counted = false;
             plain = false;
@@ -2659,15 +2710,25 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             behind *= 1.0 - dark;
             let up = vec3<f32>(0.0, 1.0, 0.0);
             let fade = floor_fade(h.at);
-            let k = look.floor_more.z * (0.3 + 0.7 * pow5(1.0 - saturate(-dir.y))) * fade;
+            var k = look.floor_more.z * (0.3 + 0.7 * pow5(1.0 - saturate(-dir.y))) * fade;
             var mirrored = vec3<f32>(0.0);
             if (k > 0.0) {
-                // Blurred as the floor is rough.
                 let u = pt_random2();
-                let blur = look.floor_more.w * look.floor_more.w * 0.3 * sqrt(u.x);
-                let f = pt_frame(up);
-                let r0 = reflect(dir, up);
-                mirrored = normalize(r0 + f[0] * (blur * cos(TAU * u.y)) + f[1] * (blur * sin(TAU * u.y)));
+                if (PT_GGX_FLOOR) {
+                    // Sample visible microfacets. The distribution and the
+                    // incident masking cancel the reflection PDF, leaving
+                    // Fresnel at the facet and Smith masking toward the model.
+                    let a = max(look.floor_more.w * look.floor_more.w * 0.25, 1e-5);
+                    let m = pt_visible_normal(up, -dir, a, u);
+                    mirrored = reflect(dir, m);
+                    let fresnel = 0.3 + 0.7 * pow5(1.0 - saturate(dot(-dir, m)));
+                    k = look.floor_more.z * fade * fresnel * pt_g1(max(mirrored.y, 0.0), a);
+                } else {
+                    let blur = look.floor_more.w * look.floor_more.w * 0.3 * sqrt(u.x);
+                    let f = pt_frame(up);
+                    let r0 = reflect(dir, up);
+                    mirrored = normalize(r0 + f[0] * (blur * cos(TAU * u.y)) + f[1] * (blur * sin(TAU * u.y)));
+                }
             }
             let start = h.at + up * pt_offset(h.at);
             var pool = 0.0;
@@ -2721,7 +2782,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             // Glass, until the finish says what else (below).
             guide = PtGuide(vec3<f32>(1.0), s.n, h.t);
         }
-        if (resin && !(h.front && pt_random() < haze)) {
+        if (resin && (look.under_tint.w > 0.0 || !(h.front && pt_random() < haze))) {
             let frost = saturate(look.finish.v[1].w);
             let rough = saturate(1.0 - look.finish.v[1].y);
             let a = max(max(rough * rough, 0.0078125), 0.3 * frost);
@@ -2844,7 +2905,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             glow_aim = pt_glow_aim(b, h.at, h.geo, v, bounce * 4u);
             glow_aim.brings *= look.glow_light.x;
         }
-        add += carried * pt_direct(b, h.at, lifted, h.geo, v, glow_aim);
+        add += carried * pt_direct(b, h.at, lifted, h.geo, v, glow_aim, bounce > 0u);
         if (clamp_indirect > 0.0 && bounce > 0u) {
             add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
         }
@@ -2875,7 +2936,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 out_aim = pt_glow_aim(b, walked.h.at, facing, toward, bounce * 4u + 1u);
                 out_aim.brings *= look.glow_light.x;
             }
-            var lit = carried * pt_direct(b, walked.h.at, leave, facing, toward, out_aim);
+            var lit = carried * pt_direct(b, walked.h.at, leave, facing, toward, out_aim, bounce > 0u);
             if (clamp_indirect > 0.0 && bounce > 0u) {
                 lit *= min(1.0, clamp_indirect / max(luminance(lit), 1e-6));
             }

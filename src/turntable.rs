@@ -77,6 +77,8 @@ pub struct Settings {
     /// Every picture path traced, as Render Picture's Path Traced is
     /// (render/path.rs), on a graphics card that traces rays.
     pub path_traced: bool,
+    /// Reproject the previous denoised frame into this camera.
+    pub temporal: bool,
 }
 
 impl Default for Settings {
@@ -90,6 +92,7 @@ impl Default for Settings {
             loop_format: LoopFormat::Video,
             loop_samples: 1,
             path_traced: false,
+            temporal: false,
         }
     }
 }
@@ -109,6 +112,7 @@ impl Settings {
             loop_format: self.loop_format,
             loop_samples: self.samples(),
             path_traced: self.path_traced,
+            temporal: self.temporal,
         }
     }
 
@@ -458,6 +462,12 @@ pub fn loop_rows(ui: &mut egui::Ui, s: &mut Settings, rays: bool, matcap: bool, 
     if rays {
         let switch = theme::checkbox(ui, &mut s.path_traced, "Path Traced", ACCENT());
         tip(switch, "Draws every picture of the recording as a Path Traced render: real bounced light, soft shadows, reflections and glass, with the Look's finish. It uses Denoise from the Render Picture card. Much slower to record; 64 samples is a good start.");
+        if s.path_traced && !matcap {
+            tip(
+                theme::checkbox(ui, &mut s.temporal, "Temporal Denoise", ACCENT()),
+                "Use matching surfaces from the previous frame to calm flicker. Needs Denoise. Skips fog, depth of field and large camera jumps.",
+            );
+        }
         if s.path_traced && matcap {
             theme::hint(ui, "A matcap is on, so the recording shows it as the view does. Switch the matcap off for a path traced one.");
         }
@@ -711,6 +721,7 @@ mod tests {
             loop_format: LoopFormat::Pictures,
             loop_samples: 50,
             path_traced: true,
+            temporal: true,
         };
         let fitted = wild.in_range();
         let expected = Settings {
@@ -723,6 +734,7 @@ mod tests {
             // The nearest count there is.
             loop_samples: 64,
             path_traced: true,
+            temporal: true,
         };
         assert_eq!(fitted, expected);
         assert_eq!(Settings { speed: f32::NAN, ..Default::default() }.in_range(), Settings::default());

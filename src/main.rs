@@ -314,6 +314,7 @@ fn window_options(args: &[String]) -> app::Args {
             "--loop-size" => opts.loop_size = it.next().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))),
             "--loop-frames" => opts.loop_frames = it.next().and_then(|s| s.parse().ok()),
             "--loop-fps" => opts.loop_fps = it.next().and_then(|s| s.parse().ok()),
+            "--loop-temporal" => opts.loop_temporal = true,
             "--loop-cancel" => opts.loop_cancel = it.next().and_then(|s| s.parse().ok()),
             // Sculpt a few scripted strokes while recording a timelapse to this file, then close.
             "--demo-timelapse" => opts.demo_timelapse = it.next().map(PathBuf::from),

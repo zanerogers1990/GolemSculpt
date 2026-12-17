@@ -227,6 +227,8 @@ impl Running {
             "lacquer": look.lacquer, "lacquer_gloss": look.lacquer_gloss,
             "brushed": look.brushed, "brushed_way": look.brushed_way.key(),
             "oil_slick": look.oil_slick, "oil_colour": look.oil_colour, "oil_swirl": look.oil_swirl,
+            "scatter_forward": look.scatter_forward,
+            "volume_haze": look.volume_haze,
             "translucency": look.translucency, "translucency_depth": look.translucency_depth,
             "translucency_colour": rgb255(look.translucency_colour),
             // Whether it shows: not on metal or resin, whatever it is set to.
@@ -241,6 +243,7 @@ impl Running {
         json!({
             "preset": look::LIGHTING.get(look.lighting).map(|p| p.id), "brightness": look.brightness, "rotation": look.rotation,
             "follow_camera": look.follow_camera, "five_point": look.five_point, "shadows": look.shadows,
+            "sample_bounces": look.sample_bounces,
             "light_size": look.shadow_softness, "softboxes": look.softboxes, "ambient_occlusion": look.ambient_occlusion,
             "contact_shadows": look.contact_shadows, "steady": self.doc.opts.quality.steady,
             "matcap_on": self.doc.opts.matcap_on,
@@ -262,7 +265,7 @@ impl Running {
                       // Sun & Sky's sky in its place while that is on (app/bridge/sky.rs).
                       "sky_stands_in": look.sky.on },
             "gradient": o.gradient_background, "background": rgb255(o.background), "background_top": rgb255(o.background_top),
-            "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness },
+            "floor": { "on": look.floor.on, "shadow": look.floor.shadow, "reflection": look.floor.reflection, "blur": look.floor.roughness, "ggx": look.floor.ggx },
             "fog": { "amount": look.fog, "spread": look.fog_spread, "toward_lights": look.fog_toward, "colour": rgb255(look.fog_color),
                      "mist_height": look.fog_height, "fills_whole_scene": look.fog_height >= 0.999,
                      "shows": "a preview in the view (lit shading, not a matcap); in full, with beams, in Path Traced renders and Rendered View" },
@@ -507,6 +510,12 @@ impl Running {
         if let Some(v) = between(args, "translucency", 0.0, 1.0) {
             o.look.translucency = v;
         }
+        if let Some(v) = flag(args, "volume_haze") {
+            o.look.volume_haze = v;
+        }
+        if let Some(v) = between(args, "scatter_forward", 0.0, 0.75) {
+            o.look.scatter_forward = v;
+        }
         if let Some(v) = between(args, "translucency_depth", 0.0, 1.0) {
             o.look.translucency_depth = v;
         }
@@ -596,6 +605,9 @@ impl Running {
         }
         if let Some(v) = between(args, "light_size", 0.0, 4.0) {
             o.look.shadow_softness = v;
+        }
+        if let Some(v) = flag(args, "sample_bounces") {
+            o.look.sample_bounces = v;
         }
         if let Some(v) = flag(args, "softboxes") {
             o.look.softboxes = v;
@@ -697,6 +709,9 @@ impl Running {
         }
         if let Some(v) = between(args, "floor_reflection", 0.0, 1.0) {
             o.look.floor.reflection = v;
+        }
+        if let Some(v) = flag(args, "floor_ggx") {
+            o.look.floor.ggx = v;
         }
         if let Some(v) = between(args, "floor_blur", 0.0, 1.0) {
             o.look.floor.roughness = v;
@@ -869,7 +884,7 @@ impl Running {
             "spin": table.spin.on, "speed": s.speed, "reverse": s.reverse,
             "loop": {
                 "width": s.loop_width, "height": s.loop_height, "fps": s.loop_fps, "samples": s.samples(),
-                "format": format, "path_traced": s.path_traced, "frames": s.loop_frames(), "seconds": s.loop_seconds(),
+                "format": format, "path_traced": s.path_traced, "temporal": s.temporal, "frames": s.loop_frames(), "seconds": s.loop_seconds(),
             },
             "can_path_trace": self.gpu.rays,
             "recording": recording,
@@ -915,6 +930,9 @@ impl Running {
         }
         if let Some(traced) = flag(args, "path_traced") {
             s.path_traced = traced;
+        }
+        if let Some(temporal) = flag(args, "temporal") {
+            s.temporal = temporal;
         }
         *s = s.in_range();
         let s = *s;

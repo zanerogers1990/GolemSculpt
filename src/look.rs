@@ -1465,13 +1465,15 @@ pub struct FloorSettings {
     pub shadow: f32,
     /// How strongly it reflects the model (0 for not at all).
     pub reflection: f32,
+    /// Use visible GGX microfacets for a path-traced reflection.
+    pub ggx: bool,
     /// How blurred that reflection is: 0 a mirror, 1 a satin.
     pub roughness: f32,
 }
 
 impl Default for FloorSettings {
     fn default() -> Self {
-        Self { on: false, shadow: 0.85, reflection: 0.0, roughness: 0.3 }
+        Self { on: false, shadow: 0.85, reflection: 0.0, roughness: 0.3, ggx: false }
     }
 }
 
@@ -1676,6 +1678,15 @@ pub fn brightest_direction(image: &HdriImage) -> Option<Vec3> {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Look {
+    /// Stratified light selection after the first surface hit.
+    #[serde(default)]
+    pub sample_bounces: bool,
+    /// Mean cosine of a scattering event inside translucent material.
+    #[serde(default)]
+    pub scatter_forward: f32,
+    /// Use a scattering distance inside resin in path traced pictures.
+    #[serde(default)]
+    pub volume_haze: bool,
     pub metallic: f32,
     /// Procedural surface micro-bump: depth and scale.
     pub normal_strength: f32,
@@ -2189,6 +2200,9 @@ impl Default for Look {
             oil_slick: 0.0,
             oil_colour: oil_colour(),
             oil_swirl: oil_swirl(),
+            sample_bounces: false,
+            scatter_forward: 0.0,
+            volume_haze: false,
             translucency: 0.0,
             translucency_depth: translucency_depth(),
             translucency_colour: translucency_colour(),
@@ -2370,9 +2384,10 @@ pub struct LookUniform {
     pub film: [f32; 4],
     /// Light under the surface (`translucency`): x how much of the matte
     /// light goes under (0 none), y how far it gets (world units, `reach`).
+    /// z forward scattering, w enables GGX floor reflections.
     pub under: [f32; 4],
     /// How far each of red, green and blue gets, as a share of that (rgb,
-    /// the most 1).
+    /// the most 1). Alpha stores the scattering coefficient inside resin.
     pub under_tint: [f32; 4],
     /// x how strongly glows light what is round them (`glow_cast`), in Path
     /// Traced pictures.
@@ -2838,6 +2853,20 @@ impl Look {
         if self.sky.on {
             self.sky_uniform(&mut u, f);
         }
+        if self.sample_bounces {
+            u.light_distribution();
+        }
+        let volume = self.finish == Finish::Resin && self.volume_haze && u.finish.v[1][0] > 0.0;
+        if volume {
+            // Scattering coefficient per world unit for the reference thickness.
+            u.under_tint[3] = -(1.0 - u.finish.v[1][0]).max(1e-4).ln() / u.finish.v[0][3].max(1e-5);
+        }
+        if self.translucent() || volume {
+            u.under[2] = self.scatter_forward.clamp(0.0, 0.75);
+        }
+        if u.floor_more[2] > 0.0 && u.floor_more[3] > 0.0 && self.floor.ggx {
+            u.under[3] = 1.0;
+        }
         u
     }
 
@@ -3157,6 +3186,11 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "floor" => look.floor.on = on,
             "floorshadow" => look.floor.shadow = number.unwrap_or(0.85),
             "floorreflect" => look.floor.reflection = number.unwrap_or(0.0),
+            "floorggx" => look.floor.ggx = on,
+            "samplebounces" => look.sample_bounces = on,
+            "volumehaze" => look.volume_haze = on,
+            "resinhaze" => look.resin.haze = number.unwrap_or(1.0).clamp(0.0, 3.0),
+            "scatterforward" => look.scatter_forward = number.unwrap_or(0.0).clamp(0.0, 0.75),
             "floorrough" => look.floor.roughness = number.unwrap_or(0.3),
             "reflections" => opts.quality.reflections = number.map_or(256, |n| n as u32),
             "refine" => opts.quality.refine = on,
@@ -3510,6 +3544,18 @@ mod tests {
             assert_eq!(look.translucent(), on, "{finish:?}");
             assert_eq!(look.uniform(&frame).under[0] > 0.0, on, "{finish:?}");
         }
+
+        assert!(!look.volume_haze && !look.sample_bounces && !look.floor.ggx);
+        look.finish = Finish::Resin;
+        look.scatter_forward = 0.5;
+        assert_eq!(look.uniform(&frame).under_tint[3], 0.0);
+        look.volume_haze = true;
+        let resin = look.uniform(&frame);
+        assert_eq!(resin.under[2], 0.5);
+        let clear = (-resin.under_tint[3] * resin.finish.v[0][3]).exp();
+        assert!((clear - (1.0 - resin.finish.v[1][0])).abs() < 1e-5);
+        look.resin.haze = 0.0;
+        assert_eq!(look.uniform(&frame).under_tint[3], 0.0);
     }
 
     /// Each ready-made translucent material sets the whole look, and is
@@ -3780,4 +3826,59 @@ mod tests {
         look.glow.colour_on = false;
         assert_eq!(look.pack_glow(1.0), before);
     }
+}
+
+impl LookUniform {
+    /// A CDF in the spare alpha channels. Square-root power and a uniform
+    /// share keep dim fills and nearby panels in play. Only indirect rays
+    /// use it, and only in rigs with more than two lights.
+    fn light_distribution(&mut self) {
+        let count = (self.light_params[0] as usize).min(MAX_LIGHTS);
+        if count < 3 {
+            return;
+        }
+        let lights = &mut self.light_color[..count];
+        let weight = |c: &[f32; 4]| c[0].max(c[1]).max(c[2]).max(0.0).sqrt();
+        let total: f32 = lights.iter().map(weight).sum();
+        if total <= 0.0 || !total.is_finite() {
+            return;
+        }
+        let mut end = 0.0;
+        for c in lights.iter_mut() {
+            end += 0.8 * weight(c) / total + 0.2 / count as f32;
+            c[3] = end;
+        }
+        lights[count - 1][3] = 1.0;
+    }
+}
+
+#[test]
+fn bounce_distribution_keeps_fills_and_preserves_power() {
+    let mut u = <LookUniform as bytemuck::Zeroable>::zeroed();
+    u.light_params[0] = 5.0;
+    for (c, k) in u.light_color.iter_mut().zip([9., 1., 0., 0.01, 4.]) {
+        c[0] = k;
+    }
+    u.light_distribution();
+    let mut previous = 0.0;
+    for c in &u.light_color[..5] {
+        assert!(c[3] > previous);
+        previous = c[3];
+    }
+    assert_eq!(previous, 1.0);
+    let mut estimate = 0.0;
+    for i in 0..4096 {
+        for stratum in 0..2 {
+            let pick = ((i as f32 + 0.5) / 4096.0 + stratum as f32) * 0.5;
+            let mut start = 0.0;
+            for c in &u.light_color[..5] {
+                if pick < c[3] {
+                    estimate += f64::from(c[0] / (2.0 * (c[3] - start)));
+                    break;
+                }
+                start = c[3];
+            }
+        }
+    }
+    assert!((estimate / 4096.0 - 14.01).abs() < 0.01);
 }

@@ -179,6 +179,7 @@ pub struct Inputs<'a> {
 
 /// One mesh built for tracing, and the size it was built at.
 struct Built {
+    geometry: u64,
     blas: wgpu::Blas,
     size: wgpu::BlasTriangleGeometrySizeDescriptor,
 }
@@ -191,11 +192,12 @@ pub struct Rays {
     params: wgpu::Buffer,
     materials: wgpu::Buffer,
     materials_room: usize,
-    /// Each mesh in the picture, built from its buffers as they were at the
-    /// renderer's upload count `built_from`; all built again once any mesh
-    /// is sent again.
+    /// Keep acceleration structures for unchanged meshes, including
+    /// across normal, mask and paint uploads. Placements are separate.
     meshes: HashMap<u64, Built>,
     built_from: u64,
+    /// Mesh and placement rebuild counts for the edit benchmark.
+    pub(super) builds: (u64, u64),
     /// The objects as placed, and its room for objects; what it was built from.
     tlas: Option<(wgpu::Tlas, usize)>,
     placed: Vec<u8>,
@@ -330,6 +332,7 @@ impl Rays {
             materials_room: room,
             meshes: HashMap::new(),
             built_from: u64::MAX,
+            builds: (0, 0),
             tlas: None,
             placed: Vec::new(),
         })
@@ -350,8 +353,7 @@ impl Rays {
     ) -> bool {
         let device = &gpu.device;
         if self.built_from != uploads {
-            self.meshes.clear();
-            self.placed.clear();
+            self.meshes.retain(|id, built| meshes.get(id).is_some_and(|mesh| mesh.geometry == built.geometry));
             self.built_from = uploads;
         }
         let flags = wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
@@ -375,7 +377,7 @@ impl Rays {
                 &wgpu::CreateBlasDescriptor { label: Some("mesh rays"), flags, update_mode },
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
             );
-            self.meshes.insert(item.mesh, Built { blas, size });
+            self.meshes.insert(item.mesh, Built { geometry: mesh.geometry, blas, size });
             fresh.push(item.mesh);
         }
 
@@ -383,11 +385,17 @@ impl Rays {
         let traced: Vec<(usize, &DrawItem)> =
             items.iter().enumerate().filter(|(_, i)| self.meshes.contains_key(&i.mesh)).collect();
         if traced.is_empty() {
+            self.tlas = None;
+            self.placed.clear();
             return false;
         }
-        let mut placed = uploads.to_le_bytes().to_vec();
+        // Include geometry in the key even when an object disappears
+        // and its ID is later reused at the same transform.
+        let mut placed = Vec::with_capacity(items.len() * 80);
         for item in items {
             placed.extend_from_slice(&item.mesh.to_le_bytes());
+            let revision = self.meshes.get(&item.mesh).map_or(0, |built| built.geometry);
+            placed.extend_from_slice(&revision.to_le_bytes());
             placed.extend_from_slice(bytemuck::bytes_of(&item.model));
         }
         if placed != self.placed || !fresh.is_empty() {
@@ -433,6 +441,8 @@ impl Rays {
                 })
                 .collect();
             encoder.build_acceleration_structures(builds.iter(), std::iter::once(&self.tlas.as_ref().unwrap().0));
+            self.builds.0 += fresh.len() as u64;
+            self.builds.1 += 1;
             self.placed = placed;
         }
 

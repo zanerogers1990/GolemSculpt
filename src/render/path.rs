@@ -430,6 +430,8 @@ pub struct Variant {
     /// Whole Scene): its own build, so the fog that fills the scene is
     /// traced exactly as before.
     pub mist: bool,
+    pub ggx_floor: bool,
+    pub sample_bounces: bool,
 }
 
 impl Variant {
@@ -441,6 +443,8 @@ impl Variant {
             paint: 0,
             burst: false,
             under: look.under[0] > 0.0,
+            ggx_floor: look.under[3] > 0.5,
+            sample_bounces: look.light_color[0][3] > 0.0,
             // The Look's glow is spread over the model, which it lights well
             // enough by bounces: aiming gives it only the floor's pool.
             lights: look.glow.v[2][0] > 0.5 && look.glow_light[0] > 0.0 && look.floor[0] > 0.5,
@@ -492,7 +496,7 @@ pub struct Path {
     /// while it takes samples, else how many it had when `noise` found it
     /// clean (`pt_areas` in path.wgsl). All 0 unless Stop When Clean is on.
     areas: Option<(wgpu::Buffer, (u32, u32))>,
-    denoise: super::denoise::Denoise,
+    pub(super) denoise: super::denoise::Denoise,
     /// What measures how much noise is left (`noise`), made the first time.
     noise: Option<Noise>,
     /// Stop When Clean's look at the denoised picture (path/settle.rs), made
@@ -817,6 +821,14 @@ impl Path {
         }
     }
 
+    /// While the card stays open, fill the cache in first-use order.
+    /// Reuse the parsed paint module. At most one compilation runs at a time.
+    pub fn warm_picture(&mut self, device: &wgpu::Device, single: Variant, paint: impl FnOnce() -> String) {
+        self.collect_build(None);
+        let variant = Variant { burst: self.made(single), ..single };
+        self.warm(device, variant, paint);
+    }
+
     /// A render already taking single samples can carry on doing so until
     /// the faster build arrives. The caller counts the samples actually taken.
     pub fn burst_ready(&mut self, device: &wgpu::Device, variant: Variant, paint: impl FnOnce() -> String) -> bool {
@@ -893,6 +905,8 @@ impl Path {
             ("PT_BURST", if variant.burst { 1.0 } else { 0.0 }),
             ("PT_UNDER", if variant.under { 1.0 } else { 0.0 }),
             ("PT_MIST", if variant.mist { 1.0 } else { 0.0 }),
+            ("PT_GGX_FLOOR", if variant.ggx_floor { 1.0 } else { 0.0 }),
+            ("PT_SAMPLE_BOUNCES", if variant.sample_bounces { 1.0 } else { 0.0 }),
         ];
         if variant.paint != 0 {
             // The Look's own finish under the paint, as the painted
@@ -1791,7 +1805,8 @@ mod tests {
         assert!(path.ready(&device, single, no_paint));
         let reuse = start.elapsed();
         let start = Instant::now();
-        assert!(!path.burst_ready(&device, burst, no_paint));
+        path.warm_picture(&device, single, no_paint);
+        assert_eq!(path.building.as_ref().unwrap().0, burst);
         let switch = start.elapsed();
         assert!(path.building.is_some());
         assert!(path.ready(&device, single, no_paint));
@@ -1804,7 +1819,9 @@ mod tests {
         path.warm(&device, painted, || super::super::paint::generated(&[crate::materials::Kind::Clay].into_iter().collect(), &[]));
         assert!(path.ready(&device, painted, || panic!("built the same palette twice")));
         assert!(path.module_for(7).is_some());
-        assert_eq!(path.pipelines.len(), 3);
+        path.warm_picture(&device, painted, || panic!("reparsed paint for a burst"));
+        assert!(path.ready(&device, Variant { burst: true, ..painted }, no_paint));
+        assert_eq!(path.pipelines.len(), 4);
     }
 
     /// Whether the pass is made on this card: the shader compiles for it and
@@ -1833,7 +1850,7 @@ mod tests {
         // match then take these.
         for (finish, glow, paint) in [(3, false, 7), (0, true, 0)] {
             let started = std::time::Instant::now();
-            let variant = Variant { finish, glow, fog: false, paint, burst: false, under: false, lights: false, near: false, mist: false };
+            let variant = Variant { finish, glow, fog: false, paint, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false };
             assert!(path.glow_table(&device, variant, || part.clone()).is_some(), "the table for {variant:?} refused");
             println!("the table's passes for finish {finish}, glow {glow}, paint {paint}: made in {:.0?}", started.elapsed());
         }
@@ -1843,7 +1860,7 @@ mod tests {
                     let started = std::time::Instant::now();
                     // Glows are aimed at wherever there are any (the
                     // Look's, or the painted palette's).
-                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0, mist: false };
+                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0, mist: false, ggx_floor: false, sample_bounces: false };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
@@ -1852,20 +1869,20 @@ mod tests {
         // The builds that take several samples to a pass: each finish, and
         // one with everything else on as well.
         let plain =
-            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false, mist: false });
-        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false };
+            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
         // A glow that lights nothing (Cast Light at 0): shown, not aimed at.
-        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false, mist: false });
+        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false });
         // The builds with light under the surface: each finish it goes on
         // (not resin), a sample to a pass and several, and one with
         // everything else on as well.
         let under = (0..=4).flat_map(|finish| {
-            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false, mist: false })
+            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false })
         });
-        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true, mist: false };
+        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
         // The fog laid low as a mist: alone, and with everything else on.
         let mist = [
-            Variant { finish: 3, glow: false, fog: true, paint: 0, burst: false, under: false, lights: false, near: false, mist: true },
+            Variant { finish: 3, glow: false, fog: true, paint: 0, burst: false, under: false, lights: false, near: false, mist: true, ggx_floor: true, sample_bounces: true },
             Variant { mist: true, ..full },
         ];
         for variant in plain.chain([full]).chain(unlit).chain(under).chain([under_full]).chain(mist) {
@@ -1876,7 +1893,7 @@ mod tests {
         // A wide painted glow in the view goes on with the build that aims
         // while the one without is not made (path/reach.rs); a render takes
         // the one without, and once it is made the view does too.
-        let aims = Variant { finish: 3, glow: false, fog: false, paint: 7, burst: false, under: false, lights: true, near: true, mist: false };
+        let aims = Variant { finish: 3, glow: false, fog: false, paint: 7, burst: false, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
         let bare = Variant { lights: false, near: false, ..aims };
         assert_eq!(path.build_for(GlowReach::Wide, aims, false, false), aims);
         assert_eq!(path.build_for(GlowReach::Wide, aims, false, true), bare);
