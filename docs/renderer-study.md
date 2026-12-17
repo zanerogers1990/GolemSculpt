@@ -295,3 +295,20 @@ Warm median export seconds across four alternating pairs per case, including the
 With the new cap set to 512 for a separate comparison, Gothic Pewter measured 0.5773 RGB RMS and 1.6267 edge RMS. Worn Steel measured 0.8311 and 2.4635. Both compare favourably with the original 1,024 cap on these renders. Keep the existing defaults as results on other geometry may differ.
 
 Four further alternating pairs comparing the original 1,024 cap with the new 512 cap measured median export times of 0.855 → 0.790 s for Gothic Pewter and 0.920 → 0.880 s for Worn Steel. The cap is an upper bound. Halving it only affects the areas that still needed more samples.
+
+## Multi-bounce metallic reflections
+
+The path tracer already followed eight bounces. A glossy reflection off a surface with metallic at least 0.5 can now extend the path one segment at a time, up to 16. Each additional segment needs its own qualifying hit. Matte scattering, the diffuse floor, fog and glass cannot grant extra segments. At the existing roulette stage, glossy metal samples survive with probability equal to the square root of the largest remaining RGB throughput channel, clamped to 0.05 through 1. The surviving sample is divided by that probability. This reduces the weight of individual survivors in repeated reflections. The bounded depth and existing indirect clamp remain approximations. Deep reflective geometry can cost more.
+
+Run `python tools/check_render_metal.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. The generated scene contains 39 parallel polished plates and no direct lights. In the raw 1,024-sample image, mean brightness in the gaps went from 31.60 to 40.18 on an eight-bit scale. The next strip had 827 pixels at brightness 0 or 1 before and 253 after. A separate matte control on 21 plates at 128 samples matched in every RGB channel.
+
+Mechanical spine at 896 × 896. Both versions are compared to a shared 4,096-sample raw reference from the new renderer for each scene. This measures agreement with the longer-path target. Absolute physical accuracy is untested. Edge RMS uses the same mask as above. Warm median time includes saving the 256-sample Intel-denoised export, with four alternating pairs.
+
+| Material | 128 raw RGB RMS | 256 Intel RGB RMS | 256 Intel edge RMS | Seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Polished metal, Strip Studio | 6.9949 → 6.4626 | 5.5774 → 4.9629 | 16.6368 → 14.7945 | 0.810 → 0.820 |
+| Antique Silver, Strip Studio | 1.4329 → 1.4057 | 0.9770 → 0.9621 | 2.8654 → 2.8242 | — |
+| Worn Steel, Studio with floor | 1.0797 → 1.0770 | 0.7956 → 0.7949 | 2.4829 → 2.4828 | 0.865 → 0.870 |
+| Gothic Pewter, Studio with floor | 0.5390 → 0.5390 | 0.4398 → 0.4399 | 1.1564 → 1.1569 | 0.855 → 0.830 |
+
+With Stop When Clean enabled at a 256-sample cap, edge RMS went from 16.6488 to 14.8042 on the polished spine, 2.8238 to 2.8230 on Worn Steel, and 1.6802 to 1.6813 on Gothic Pewter.

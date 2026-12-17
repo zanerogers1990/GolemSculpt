@@ -2495,7 +2495,8 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     pt_seed(pixel, sample);
     let transparent = pt.params.z > 0.5;
     let reach = pt.params.w;
-    let most = u32(pt.params.y);
+    let ordinary = u32(pt.params.y);
+    var most = ordinary;
     let clamp_indirect = pt.more.x;
     let finish = PT_FINISH;
 
@@ -3069,11 +3070,24 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         spread = max(spread, select(0.3, max(b.al.x, b.al.y), next.glossy));
         inside = false;
 
-        // Paths that carry little light end early, the rest carry more
-        // (from the second bounce: as clear a picture as from the third,
-        // sooner).
+        // Metal facing metal can reflect a panel or the sky through a
+        // narrow gap well past the ordinary limit. Grant one more segment
+        // at a time, only for a glossy metal reflection at the current
+        // limit. An intervening diffuse hit cannot extend the chain.
+        let metal = next.glossy && m.metallic >= 0.5 && !resin;
+        if (metal && bounce == most && bounce < 2u * ordinary) {
+            most += 1u;
+        }
+
+        // Prefer keeping glossy metal paths over compensating rare survivors
+        // with a bright flash. Square-root survival still sheds dim paths.
+        // Divide by exactly the probability used to keep this sample.
         if (bounce >= PT_ROULETTE_FROM) {
-            let keep = clamp(pt_max3(carried), 0.05, 0.95);
+            let power = pt_max3(carried);
+            var keep = clamp(power, 0.05, 0.95);
+            if (metal) {
+                keep = clamp(sqrt(max(power, 0.0)), 0.05, 1.0);
+            }
             if (pt_random() > keep) {
                 break;
             }

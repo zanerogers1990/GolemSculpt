@@ -6,7 +6,8 @@
 //! ray from the camera through every pixel. At each surface it meets, it
 //! adds the light that reaches that point straight from each light, then
 //! bounces on in a direction the surface scatters light into, up to
-//! `MOST_BOUNCES` times. Its picture goes where the raster pass's sample
+//! `MOST_BOUNCES` times, twice that for continuing glossy metal
+//! reflections. Its picture goes where the raster pass's sample
 //! would have gone, so refinement (refine.rs), bloom, the tone curve and the
 //! colour table treat it as they treat any picture.
 //!
@@ -33,7 +34,8 @@ pub use reach::GlowReach;
 mod settle;
 pub use settle::Judge;
 
-/// The most times a path bounces before it ends; most end sooner (they
+/// Ordinary bounce limit. Glossy metal can extend this up to twice the
+/// limit in `pt_take`. Most paths end sooner (they
 /// leave the scene, or carry too little light to go on).
 pub const MOST_BOUNCES: u32 = 8;
 /// The most light one bounce may add to a pixel's sample: rare paths that
