@@ -34,7 +34,7 @@ struct Params {
 const DN_AREA: u32 = 16u;
 
 fn dn_luminance(c: vec3<f32>) -> f32 {
-    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return dot(c, vec3<f32>(0.2126729, 0.7151522, 0.0721750));
 }
 
 fn dn_index(p: vec2<i32>) -> u32 {
@@ -94,16 +94,22 @@ fn cs_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     // How fast the distance changes here, from the pixels either side.
     var slope = 0.0;
     if (me.depth > 0.0) {
+        // A cable above the floor creates a depth jump on one side.
+        // Estimate the slope from the closer match on each axis so that
+        // jump cannot grant permission to filter across the gap.
+        var nearest = vec2<f32>(1e30);
         for (var k = 0; k < 4; k++) {
             let o = vec2<i32>(select(0, select(-1, 1, k == 1), k < 2), select(0, select(-1, 1, k == 3), k >= 2));
             let q = p + o;
             if (dn_inside(q)) {
                 let d = sums[dn_index(q) * 3u + 1u].w / dn_samples(dn_index(q));
                 if (d > 0.0) {
-                    slope = max(slope, abs(d - me.depth));
+                    nearest[k / 2] = min(nearest[k / 2], abs(d - me.depth));
                 }
             }
         }
+        nearest = select(nearest, vec2<f32>(0.0), nearest == vec2<f32>(1e30));
+        slope = max(nearest.x, nearest.y);
     }
     let albedo = dn_demodulate(me.albedo);
     guides[i] = vec4<f32>(me.normal, me.depth);

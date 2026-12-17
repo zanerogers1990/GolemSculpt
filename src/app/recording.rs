@@ -1053,8 +1053,8 @@ impl Running {
         // (app/still.rs), here and now: the next picture waits for this one.
         if run.traced && run.intel && shown >= crate::render::DENOISE_LEAST_SAMPLES {
             let size = run.target.size;
-            let Some(sums) = self.renderer.read_path_sums(&self.gpu, size, shown.max(1)) else { return };
-            match super::still::intel_denoise(&sums, size, shown.max(1) as f32) {
+            let Some((sums, areas)) = self.renderer.read_path_sums(&self.gpu, size, shown.max(1)) else { return };
+            match super::still::intel_denoise(&sums, &areas, size, shown.max(1) as f32) {
                 Ok((light, _)) => {
                     let look = &self.doc.opts.look;
                     self.renderer.show_denoised(&self.gpu, &mut run.target.side, &run.target.view, &light, size, look);

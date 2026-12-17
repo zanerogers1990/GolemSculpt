@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageChops, ImageStat
 
 
 def main():
@@ -45,6 +45,29 @@ def main():
             reflected, contact = strip(566), strip(645)
             print(f"{name}: reflected floor {reflected:.1f}, contact {contact:.1f}")
             assert reflected - contact > minimum, f"{name} lost its reflected contact shadow"
+
+
+        # The floor shadow slider controls sky occlusion as well as the rig.
+        # Vary only the contact switch and compare the floor below the sphere.
+        base = "finish=metal:gothic_pewter,floorreflect=0"
+        box = (410, 666, 486, 680)
+        far = (410, 856, 486, 880)
+
+        def mean(im, rect):
+            return ImageStat.Stat(im.crop(rect)).mean[0]
+
+        on = render("contact-on", base + ",contact=on")
+        off = render("contact-off", base + ",contact=off")
+        gain = mean(off, box) - mean(on, box)
+        print(f"contact darkening {gain:.1f}, distant change {mean(off, far) - mean(on, far):.1f}")
+        assert gain > 3, "missing local occlusion"
+        assert abs(mean(off, far) - mean(on, far)) < 1, "contact spread too far"
+        zero = base + ",floorshadow=0,mylights=0"
+        a = render("off-zero", zero + ",contact=off")
+        b = render("on-zero", zero + ",contact=on")
+        assert not ImageChops.difference(a, b).getbbox(), "contact ignored zero shadow strength"
+        bare = render("no-floor", zero + ",floor=off")
+        assert abs(mean(a, box) - mean(bare, box)) < 1, "sky shadow remained at zero strength"
 
 
 if __name__ == "__main__":

@@ -1441,18 +1441,18 @@ impl Path {
     /// Intel's denoiser (oidn.rs). Where areas stopped early (Stop When
     /// Clean), theirs are brought to `samples` (`level`), so each pixel's
     /// averages are its sums over `samples`. Waits for the card.
-    pub fn read_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<Vec<f32>> {
+    /// Keep the original area counts for estimating uncertainty after scaling.
+    pub fn read_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<(Vec<f32>, Vec<u32>)> {
         let (sums, at) = self.sums.as_ref()?;
         if *at != size || !Self::can_denoise(&gpu.device, size) {
             return None;
         }
         let mut data: Vec<f32> = read_back(gpu, sums, size.0 as u64 * size.1 as u64 * super::denoise::SUMS)?;
-        if let Some(areas) = self.read_areas(gpu, size)
-            && areas.iter().any(|a| *a != 0)
-        {
+        let areas = self.read_areas(gpu, size)?;
+        if areas.iter().any(|a| *a != 0) {
             level(&mut data, &areas, size, samples);
         }
-        Some(data)
+        Some((data, areas))
     }
 
     /// Each area's count (`pt_areas`), read back from the card.

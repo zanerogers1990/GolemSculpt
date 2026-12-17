@@ -1313,12 +1313,13 @@ fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f3
             reaching += w * through * fraction;
         }
     }
+    // Sky and panels fill each other's shadows. Only near contact does
+    // the model screen both. Match the Lambertian panel term to ambient
+    // irradiance, keeping a sky-only catcher when the entire rig is off.
+    let sky = max(luminance(ambient(up)), 0.0);
+    let total_light = given + sky;
     if (PT_CAUSTICS && given > 0.0) {
-        *focused = pt_focus(at) * (look.caustics.x * look.floor.w / max(given, 0.05));
-    }
-    var lit = vec3<f32>(1.0);
-    if (given > 0.0) {
-        lit = 1.0 - (1.0 - reaching / given) * look.floor.w;
+        *focused = pt_focus(at) * (look.caustics.x * look.floor.w / max(total_light, 0.05));
     }
     // The sky: one direction, as the floor takes light from it. With the
     // HDRI's own lights picked, toward the one of a few picks that lights
@@ -1343,8 +1344,32 @@ fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f3
             }
         }
     }
-    let open = pt_visibility(start, toward, pt.params.w);
-    return saturate(1.0 - lit * open) * floor_fade(at);
+    // Reuse the sky ray to find the gap under the model. Only close
+    // blockers suppress the studio fill. A distant overhang can still
+    // receive light from the sides. Resin keeps its tinted transmission.
+    var contact = 0.0;
+    var open: vec3<f32>;
+    if (PT_FINISH != PT_RESIN && look.contact.x > 0.0) {
+        var q: ray_query<vertex_return>;
+        rayQueryInitialize(&q, pt_scene, RayDesc(RAY_FLAG_NONE, 0xFFu, 0.0, pt.params.w, start, toward));
+        while (rayQueryProceed(&q)) {}
+        let h = rayQueryGetCommittedIntersection(&q);
+        open = vec3<f32>(1.0);
+        if (h.kind == RAY_QUERY_INTERSECTION_TRIANGLE) {
+            open = vec3<f32>(0.0);
+            // Scale with the model, independent of zoom and output size.
+            contact = 1.0 - smoothstep(0.08, 0.32, h.t / look.floor.z);
+        }
+    } else {
+        open = pt_visibility(start, toward, pt.params.w);
+    }
+    var lit = open;
+    if (total_light > 0.0) {
+        lit = (reaching + sky * open) / total_light;
+    }
+    let shade = saturate(1.0 - lit) * look.floor.w;
+    let seal = contact * smoothstep(0.0, 1.0, look.floor.w);
+    return mix(shade, vec3<f32>(1.0), seal) * floor_fade(at);
 }
 
 // ---- fog ----------------------------------------------------------------------

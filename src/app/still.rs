@@ -521,13 +521,13 @@ impl Running {
         if intel {
             // The samples' sums read back, and Intel's denoiser run on them
             // on a worker thread; the picture is saved once it is done.
-            if let Some(sums) = self.renderer.read_path_sums(&self.gpu, run.target.size, run.shown) {
+            if let Some((sums, areas)) = self.renderer.read_path_sums(&self.gpu, run.target.size, run.shown) {
                 self.renderer.release_rays();
                 let (size, samples) = (run.target.size, run.shown.max(1) as f32);
                 let slot = Arc::new(Mutex::new(None));
                 let into = slot.clone();
                 rayon::spawn(move || {
-                    let outcome = intel_denoise(&sums, size, samples);
+                    let outcome = intel_denoise(&sums, &areas, size, samples);
                     if let Ok(mut slot) = into.lock() {
                         *slot = Some(outcome);
                     }
@@ -818,7 +818,7 @@ impl Running {
 /// its `samples` samples (path.wgsl's `pt_sums`, twelve floats a pixel):
 /// its average light, guided by the average colour and normal of what the
 /// camera's ray first met.
-pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Denoised {
+pub(super) fn intel_denoise(sums: &[f32], areas: &[u32], size: (u32, u32), samples: f32) -> Denoised {
     let pixels = sums.len() / 12;
     let (mut light, mut albedo, mut normal) =
         (Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3), Vec::with_capacity(pixels * 3));
@@ -827,12 +827,63 @@ pub(super) fn intel_denoise(sums: &[f32], size: (u32, u32), samples: f32) -> Den
         albedo.extend([p[4], p[5], p[6]].map(|v| (v / samples).clamp(0.0, 1.0)));
         normal.extend([p[8], p[9], p[10]].map(|v| (v / samples).clamp(-1.0, 1.0)));
     }
-    crate::render::oidn::denoise(size, &light, &albedo, &normal)
+    let (mut clean, device) = crate::render::oidn::denoise(size, &light, &albedo, &normal)?;
+    use crate::render::{AREA, areas_in};
+    use rayon::prelude::*;
+    let across = areas_in(size).0;
+    clean.par_chunks_exact_mut(3).enumerate().for_each(|(i, rgb)| {
+        let x = i as u32 % size.0;
+        let y = i as u32 / size.0;
+        let had = areas[((y / AREA) * across + x / AREA) as usize];
+        let n = if had == 0 { samples } else { had as f32 };
+        restore_detail(rgb, &light[i * 3..][..3], sums[i * 12 + 3] / samples, n);
+    });
+    Ok((clean, device))
+}
+
+// A ridge or a narrow shadow can disappear in a denoised image. Recover
+// only changes larger than the uncertainty of the traced pixel. A rare
+// bright path also raises the second moment, so it stays filtered.
+fn restore_detail(clean: &mut [f32], raw: &[f32], second: f32, n: f32) {
+    if n < 16.0 {
+        return;
+    }
+    let luma = |c: &[f32]| 0.2126729 * c[0] + 0.7151522 * c[1] + 0.0721750 * c[2];
+    let l = luma(raw);
+    let variance = (second - l * l).max(0.0) / (n - 1.0);
+    let error = (l - luma(clean)).powi(2);
+    let threshold = 4.0 * variance + (0.003 * l + 0.0001).powi(2);
+    if error > threshold {
+        let keep = (1.0 - threshold / error) * (n / (n + 64.0));
+        for (c, r) in clean.iter_mut().zip(raw) {
+            *c += keep * (r - *c);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_recovery_distinguishes_a_ridge_from_a_rare_bright_path() {
+        let mut ridge = [0.25; 3];
+        restore_detail(&mut ridge, &[0.5; 3], 0.25, 256.0);
+        assert!(ridge[0] > 0.44 && ridge[0] <= 0.5);
+        let mut speck = [0.25; 3];
+        restore_detail(&mut speck, &[0.5; 3], 16.25, 256.0);
+        assert_eq!(speck, [0.25; 3]);
+    }
+
+    #[test]
+    fn detail_recovery_respects_the_actual_samples_in_an_adaptive_tile() {
+        let mut early = [0.25; 3];
+        let mut late = early;
+        restore_detail(&mut early, &[0.125; 3], 0.20, 32.0);
+        restore_detail(&mut late, &[0.125; 3], 0.20, 256.0);
+        assert_eq!(early, [0.25; 3]);
+        assert!(late[0] < 0.20 && late[0] >= 0.125);
+    }
 
     /// A picture bound for a denoiser may stop noisier than one that is not,
     /// and with light under the surface the built-in denoiser asks for a

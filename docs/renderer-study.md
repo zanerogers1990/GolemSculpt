@@ -248,3 +248,19 @@ For each build the same 391,144-triangle mechanical spine was rendered at 896 ×
 Run `python tools/check_render_transport.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. It measures two strips inside the silhouette of the default sphere. The reflected floor should darken near contact even with the studio lights switched off. In the sky-only case the mean brightness of the two strips was 87.4 and 116.3 before, then 80.8 and 49.4 after. The previous renderer fails this test.
 
 At 1080 × 1080 and 256 fixed samples without denoising, the warm median exporter times for Studio with Gothic Pewter were 0.57 s in both builds without a floor and 0.62 s in both with the floor. Each scene used four alternating pairs, excluding the first pair. The extra shadow rays can still cost time on longer renders. The single 4,096-sample pewter floor reference at 896 × 896 took 2.31 s before and 2.44 s after.
+
+## Floor contact and denoising
+
+The path tracer weights sky and studio visibility by their contributions to a matte floor. The existing Contact Shadows switch adds local darkening on opaque objects' floor shadows, including the floor in reflections. The sky ray finds the nearest blocker instead of stopping at the first intersection. Its influence is strongest within 8% of the floor fade radius and falls smoothly to zero at 32%. This is an artistic approximation scaled to the scene bounds. Resin retains coloured transmission. Floor Shadow at zero now removes the sky shadow too.
+
+The built-in filter estimates depth slope from the smaller change on each axis to keep separated surfaces apart. Both denoisers use the same luminance coefficients as the tracer. Intel denoising on exports now blends back some of the original colour when the brightness change exceeds two estimated standard errors plus a small tolerance. The blend ramps up with sample count and uses each adaptive tile's actual count. A single unusually bright path increases the error estimate, keeping that pixel filtered.
+
+Edge RMS against a raw 4,096-sample reference, 896 × 896 mechanical spine without a floor, before and after. The mask selects pixels where the reference brightness spans at least 32 levels in a 3 × 3 window. Lower is better.
+
+| Finish and lights | Intel 64 | Intel 256 | Built-in 64 | Built-in 256 |
+| --- | ---: | ---: | ---: | ---: |
+| Gothic Pewter, Studio | 2.5713 → 2.5261 | 1.3431 → 1.2755 | 2.9019 → 2.8750 | 1.5924 → 1.5717 |
+| Gothic Pewter, Strip Studio | 4.8694 → 4.8665 | 2.4907 → 2.4903 | 5.2622 → 5.2409 | 2.9397 → 2.9093 |
+| Antique Silver, Strip Studio | 5.2456 → 5.2358 | 2.8636 → 2.8628 | 5.7197 → 5.7101 | 3.1365 → 3.1106 |
+
+The extended transport check measured 47.1 levels of darkening under the sphere when Contact Shadows was enabled and 0.2 levels at the far strip. With Floor Shadow at zero, the switch made no difference. On the Gothic Pewter spine with floor, the 256-sample Intel export at 1080 × 1080 took 1.00 s before and 1.02 s after (median of three alternating pairs after warm-up). At 896 × 896, RGB RMS against each build’s own raw 4,096-sample floor reference fell from 0.465 to 0.440. This compares convergence, since the shadow itself changed.

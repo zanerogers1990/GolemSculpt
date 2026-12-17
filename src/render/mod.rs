@@ -1136,7 +1136,7 @@ impl Renderer {
     /// drawn into `side` at `size` (twelve floats a pixel: light and its
     /// brightness squared, surface colour and distance, normal), for Intel's
     /// denoiser. Before `release_rays`. Waits for the card.
-    pub fn read_path_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<Vec<f32>> {
+    pub fn read_path_sums(&self, gpu: &Gpu, size: (u32, u32), samples: u32) -> Option<(Vec<f32>, Vec<u32>)> {
         self.path.as_ref()?.read_sums(gpu, size, samples)
     }
 
@@ -1700,9 +1700,9 @@ impl Renderer {
             look.sh = self.env.ambient(look.bg_params[1], strength);
         }
         look.light_params[1] = if shadows { 1.0 } else { 0.0 };
-        // Contact shadows march through the normals prepass, and only while
-        // the picture holds still.
-        if !(cavity || occlusion) || moving || traced {
+        // The path tracer measures floor contact directly. Only the
+        // screen-space version needs a stationary normals prepass.
+        if !path && (!(cavity || occlusion) || moving || traced) {
             look.contact[0] = 0.0;
         }
         look.shadow_params[3] = if moving { 1.0 } else { 0.0 };
