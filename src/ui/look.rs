@@ -682,7 +682,7 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
                 "How much brighter the fog looks toward a light than away from it. High makes a bright halo and strong beams round a light behind the model.",
             );
             color_row(ui, "Fog Colour", &mut look.fog_color);
-            theme::hint(ui, "The view shows a preview of the fog (not with a matcap). Render Picture with Path Traced lighting shows it in full, with beams of light.");
+            theme::hint(ui, "Lit shading previews spotlight beams. Use Rendered View or a Path Traced picture to see shadows in the fog.");
         }
         theme::heading(ui, "Bloom");
         theme::checkbox(ui, &mut look.bloom, "Enabled", ACCENT());

@@ -126,6 +126,7 @@ struct Look {
     glow_light: vec4<f32>,
     wear: vec4<f32>,
     caustics: vec4<f32>,
+    spot: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;
@@ -504,10 +505,22 @@ struct Light {
     shadow: f32,
 };
 
+// Project the cone from the panel centre. The panel size still controls
+// shadow softness and the shape of highlights independently of the cone.
+fn spot_gain(i: i32, at: vec3<f32>, air: bool) -> f32 {
+    let cone = look.spot[i];
+    if (cone.w == 0.0) { return 1.0; }
+    let to = look.light_pos[i].xyz - at;
+    let c = dot(to, look.light_dir[i].xyz) * inverseSqrt(max(dot(to, to), 1e-12));
+    let gain = select(1.0, cone.z, air);
+    if (cone.x == cone.y) { return select(0.0, gain, c >= cone.x); }
+    return gain * smoothstep(cone.x, cone.y, c);
+}
+
 fn get_light(i: i32, s: Surface) -> Light {
     var l: Light;
     l.dir = look.light_dir[i].xyz;
-    l.color = look.light_color[i].rgb;
+    l.color = look.light_color[i].rgb * spot_gain(i, s.world, false);
     // Only the key casts a shadow from its map; every light has its contact
     // shadow.
     var contact = select(s.contact_last, s.contact[min(i, 3)], i < 4);
@@ -548,7 +561,7 @@ fn floor_weight(i: i32, at: vec3<f32>) -> f32 {
         let to = look.light_pos[i].xyz - at;
         cosine = max(to.y, 0.0) * inverseSqrt(max(dot(to, to), 1e-12)) * panel_falloff(i, to);
     }
-    return luminance(look.light_color[i].rgb) * cosine;
+    return luminance(look.light_color[i].rgb) * cosine * spot_gain(i, at, false);
 }
 
 fn light_count() -> i32 {

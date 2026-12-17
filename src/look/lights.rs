@@ -74,6 +74,12 @@ pub struct OwnLight {
     pub tall: f32,
     /// A panel aimed at a particular spot. Studio lights keep their old placement.
     pub local: bool,
+    pub spotlight: bool,
+    /// Full opening angle in degrees and fraction of the radius to soften.
+    pub cone_angle: f32,
+    pub feather: f32,
+    /// Artistic multiplier on scattering in the air only.
+    pub beam: f32,
     pub distance: f32,
     /// Offset from the scene centre in units of its bounding sphere radius.
     pub target: [f32; 3],
@@ -91,6 +97,10 @@ impl Default for OwnLight {
             wide: 10.0,
             tall: 10.0,
             local: false,
+            spotlight: false,
+            cone_angle: 32.0,
+            feather: 0.35,
+            beam: 1.0,
             distance: 1.0,
             target: [0.0; 3],
         }
@@ -178,7 +188,7 @@ impl OwnLight {
     /// own) and not a direction: Softbox Lights is on, and it is big enough
     /// to be more than a point.
     pub fn is_softbox(&self, softboxes: bool) -> bool {
-        self.local || (softboxes && self.narrow().to_radians() * 0.5 >= SOFTBOX_SMALLEST)
+        self.local || self.spotlight || (softboxes && self.narrow().to_radians() * 0.5 >= SOFTBOX_SMALLEST)
     }
 
     /// Every number brought into its range, so a file written by hand (or a
@@ -195,6 +205,10 @@ impl OwnLight {
             wide: number(self.wide, 10.0).clamp(0.0, BIGGEST),
             tall: number(self.tall, 10.0).clamp(0.0, BIGGEST),
             local: self.local,
+            spotlight: self.spotlight,
+            cone_angle: number(self.cone_angle, 32.0).clamp(3.0, 150.0),
+            feather: clamp01(number(self.feather, 0.35)),
+            beam: number(self.beam, 1.0).clamp(0.0, 8.0),
             distance: number(self.distance, 1.0).clamp(NEAREST, FARTHEST),
             target: self.target.map(|x| number(x, 0.0).clamp(-1.0, 1.0)),
         }
@@ -527,7 +541,7 @@ impl Look {
     /// on its sphere and is placed where the line through that spot meets it.
     pub fn aim_from_spot(&mut self, at: usize, point: Vec3, toward: Vec3, scene: (Vec3, Vec3)) {
         let Some(light) = self.own.lights.get_mut(at) else { return };
-        let from = if light.local {
+        let from = if light.local || light.spotlight {
             let (centre, radius) = scene_sphere(scene);
             light.target = ((point - centre) / radius).clamp(Vec3::NEG_ONE, Vec3::ONE).to_array();
             toward
@@ -601,6 +615,7 @@ impl Look {
         u.light_pos = Zeroable::zeroed();
         u.light_side = Zeroable::zeroed();
         u.light_up = Zeroable::zeroed();
+        u.spot = Zeroable::zeroed();
         for (i, light) in lit.iter().enumerate() {
             let d = direction(light.around, light.height, axes);
             let c = linear(light.colour);
@@ -612,17 +627,23 @@ impl Look {
         }
         // The angular size and brightness refer to the target. Moving a
         // local panel closer makes the falloff steeper around that spot.
-        if self.softboxes || lit.iter().any(|l| l.local) {
+        if self.softboxes || lit.iter().any(|l| l.local || l.spotlight) {
             let (centre, radius) = scene_sphere((f.scene_min, f.scene_max));
             for (i, light) in lit.iter().enumerate() {
                 if !light.is_softbox(self.softboxes) {
                     continue;
                 }
-                let (target, distance, kind) = if light.local {
+                let (target, distance, kind) = if light.local || light.spotlight {
                     (centre + radius * Vec3::from_array(light.target), radius * light.distance, 2.0)
                 } else {
                     (centre, radius * SOFTBOX_DISTANCE, 1.0)
                 };
+                if light.spotlight {
+                    let half = light.cone_angle.to_radians() * 0.5;
+                    let outer = half.cos();
+                    let inner = (half * (1.0 - light.feather)).cos();
+                    u.spot[i] = [outer, inner, light.beam, 1.0];
+                }
                 // A local light is always a rectangle, even at the smallest size.
                 let half_w = (light.wide.to_radians() * 0.5).max(1e-4);
                 let half_h = (light.tall.to_radians() * 0.5).max(1e-4);
@@ -1030,6 +1051,31 @@ mod tests {
         let json = serde_json::json!({ "on": true, "lights": [{ "name": "Lamp", "around": 90.0 }] });
         let own: OwnLights = serde_json::from_value(json).unwrap();
         assert_eq!(own.lights[0], OwnLight { name: "Lamp".into(), around: 90.0, ..OwnLight::default() });
+    }
+
+    #[test]
+    fn spotlight_tracks_its_target_and_yields_the_first_slot_to_the_sun() {
+        let mut opts = crate::doc::Options::default();
+        super::super::apply_spec(&mut opts, "mylights=2,spotlight,coneangle=60,feather=0.5,beam=3", 2.0);
+        let look = &mut opts.look;
+        let f = frame(Vec3::NEG_Z, Vec3::Y);
+        look.softboxes = false;
+        look.aim_from_spot(0, Vec3::X * 0.3, Vec3::Z, (f.scene_min, f.scene_max));
+        assert!(look.own.lights[0].target[0] > 0.0);
+        let u = look.uniform(&f);
+        assert_eq!(u.light_pos[0][3], 2.0);
+        assert_eq!(u.spot[0], [30f32.to_radians().cos(), 15f32.to_radians().cos(), 3.0, 1.0]);
+        assert_eq!(u.spot[1], [0.0; 4]);
+        look.sky.on = true;
+        look.sky.with_my_lights = true;
+        let sky = look.uniform(&f);
+        assert_eq!(sky.spot[0], [0.0; 4]);
+        assert_eq!(sky.spot[1], u.spot[0]);
+        look.sky.on = false;
+        look.own.lights[0].spotlight = false;
+        let back = look.uniform(&f);
+        assert_eq!(back.spot[0], [0.0; 4]);
+        assert_eq!(back.light_pos[0][3], 0.0);
     }
 
     #[test]

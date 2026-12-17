@@ -187,3 +187,21 @@ The knot used 80% scratches, 85% fingerprints, 60% roughness variation and 1.2×
 ### Checks
 
 Run `python tools/check_render_optics.py target/debug/sculpt.exe target/optics-check` with Pillow, a ray tracing GPU and a new output directory. It checks for concentrated light beyond the silhouette, unchanged output without a floor, each wear control, painted finishes, and alpha coverage with adaptive sampling and denoising. With all effects disabled, five 960 × 640 raw renders at 128 samples matched the RGB pixels from `5c7878d` exactly. They covered clear and gold spheres, amber and gold knots, and the painted demo sphere.
+
+## Spotlights and beams for mechanical details
+
+In **Lighting → My Lights**, select a light, turn on **Spotlight** and use **Light This Spot** to pick a socket, edge or section of cable. The lamp orbits that target. Switching Spotlight off restores the panel mode. Existing lights start with Spotlight off.
+
+- **Cone Angle** is the full opening from 3° to 150°. Try 25° and Distance 1.65. Size still controls shadow softness and the reflection of the source.
+- **Feather** softens the outer part of the cone. Zero gives a hard cutoff. Try 40% for a broad polished rib and a smaller value to isolate an engraving.
+- **Fog Beam** multiplies the light scattered by atmospheric fog from this lamp, from 0× to 8×. At 1× the light uses its ordinary intensity. Higher values are artistic boosts. The direct light on the metal stays the same. The button **Add Light Fog** sets the scene fog to 12% when it is off. Fog is shared by the rig and still attenuates light when the beam is at zero.
+
+The cone is projected from the centre of the panel. The lit viewport clips the camera ray to the cone and estimates scattering in six intervals of equal visible fog. This preview omits shadows in the air and multiple scattering. Use Rendered View or a path traced picture to see the model interrupt the beam. A Matcap hides the lighting.
+
+The bridge exposes `spotlight`, `cone_angle`, `feather`, `beam` and `distance` on `add_light` and `change_light`, alongside the existing aim controls. Set scene fog through `environment`. For the command line, the spotlight options apply to the first of My Lights. The warm key and cool rim example uses `--look "matcap=off,gradient=off,backdrop=0.095,shadows=on,softboxes=on,grain=0,finish=metal:gothic_pewter,light=cinematic,mylights=3,fog=0.15,fogtoward=0.22,spotlight,beam=7,spotdistance=1.65,coneangle=25,feather=0.4,exposure=1.45,scratches=0.25,roughnessvariation=0.18"`.
+
+### Checks and timings
+
+Run `python tools/check_render_spotlights.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. It checks cone width, edge softness, unchanged dry lighting at different beam gains and increased light in the air outside the silhouette in both preview and path tracing.
+
+On a 391,144-triangle ribbed spine at 1080 × 1080 and 256 fixed samples without denoising, the warm median export took 0.59 s with the standard panel, 0.59 s with the spotlight, and 0.74 s with the spotlight and 15% fog. Four rounds rotated the order, excluding the first round from the median. These short runs measure one scene on one machine. A separate 128-sample control kept fog on and spotlights off. Its RGB pixels matched the previous build exactly.

@@ -164,7 +164,7 @@ pub static COMMANDS: &[Command] = &[
             number("floor_reflection", "How strongly the floor reflects the model, 0 to 1."),
             flag("floor_ggx", "Use GGX rough reflections on a path traced floor."),
             number("floor_blur", "How blurred the reflection is, 0 (a mirror) to 1."),
-            number("fog", "Haze round the model, lit by the lights and cut into beams by the model's shadows, 0 (none) to 1 (thick). The view shows a preview (lit shading only, no beams); Path Traced renders and Rendered View show it in full. 0.2 to 0.4 is a haze. Beams show best with a light behind the model."),
+            number("fog", "Haze round the model, lit by the lights and cut into beams by the model's shadows, 0 (none) to 1 (thick). The lit viewport previews spotlight cones. Path Traced renders and Rendered View include shadows in the fog. 0.2 to 0.4 is a haze. Beams show best with a light behind the model."),
             number("fog_spread", "How far the fog reaches round the model, in model sizes, 0.25 to 6."),
             number("fog_toward_lights", "How much brighter the fog is looking toward a light, 0 (same every way) to 0.95 (a bright halo and strong beams)."),
             Setting { name: "fog_colour", kind: Kind::Colour, about: "The fog's colour, [red, green, blue] each 0 to 255, or \"#rrggbb\"." },

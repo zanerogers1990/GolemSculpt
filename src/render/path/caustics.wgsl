@@ -73,6 +73,7 @@ fn cs_photons(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             return;
         }
+        if (step == 0u) { power *= spot_gain(i, h.at, false); }
         if (h.front == inside) { return; }
         if (inside) {
             let tint = max(look.finish.v[0].rgb, vec3<f32>(1e-3));

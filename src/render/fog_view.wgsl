@@ -4,8 +4,8 @@
 // the light the fog sends toward the eye is added, from the same amounts of
 // fog the path tracer has (fog.wgsl, put ahead of this file). It is lit
 // from each light as a path-traced fog is, by Henyey and Greenstein's phase,
-// and by the sky's average, but nothing is in the way of the light: no
-// beams, and no light that bounces in the fog more than once.
+// and by the sky's average, but nothing is in the way of the light: spotlight beams
+// show their shape without cast shadows or multiple scattering.
 
 struct FogView {
     // Clip space back to the world, for this frame's view (jitter and all).
@@ -32,6 +32,7 @@ struct FogView {
     light_dir: array<vec4<f32>, 8>,
     light_given: array<vec4<f32>, 8>,
     light_face: array<vec4<f32>, 8>,
+    spot: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0) var<uniform> fv: FogView;
@@ -80,6 +81,67 @@ fn fv_through(o: vec3<f32>, dir: vec3<f32>, far: f32) -> f32 {
     return through;
 }
 
+// Clip the camera ray to the forward cone before sampling the haze.
+// Working from the ray's closest point to the lamp keeps the quadratic
+// well conditioned when zoomed out. The back half of the cone is unlit.
+fn fv_beam(i: i32, o: vec3<f32>, d: vec3<f32>, far: f32, haze: f32) -> f32 {
+    let cone = fv.spot[i];
+    if (cone.z == 0.0 || haze < 1e-6) { return 0.0; }
+    let face = fv.light_face[i];
+    let delta = fv.light_dir[i].xyz - o;
+    let mid = dot(delta, d);
+    let off = mid * d - delta;
+    let h = dot(off, face.xyz);
+    let slope = dot(d, face.xyz);
+    let cos2 = cone.x * cone.x;
+    let a = slope * slope - cos2;
+    let b = h * slope;
+    let c = h * h - cos2 * dot(off, off);
+    var lo = -mid;
+    var hi = far - mid;
+    if (abs(a) < 1e-6) {
+        if (h <= 0.0) { return 0.0; }
+        if (slope > 0.0) { lo = max(lo, -0.5 * c / b); }
+        else { hi = min(hi, -0.5 * c / b); }
+    } else {
+        let disc = b * b - a * c;
+        if (disc < 0.0) { return 0.0; }
+        let root = sqrt(disc);
+        if (a < 0.0) {
+            if (h <= 0.0) { return 0.0; }
+            lo = max(lo, (-b + root) / a);
+            hi = min(hi, (-b - root) / a);
+        } else {
+            // Looking along the cone, only one root is on its front.
+            let q = -b - select(-root, root, b >= 0.0);
+            let r1 = q / a;
+            let r2 = select(0.0, c / q, q != 0.0);
+            if (slope > 0.0) { lo = max(lo, max(r1, r2)); }
+            else { hi = min(hi, min(r1, r2)); }
+        }
+    }
+    if (hi <= lo) { return 0.0; }
+    // The visible mass from the near plane to each end of the interval.
+    // Sampling in optical depth keeps thin ground mist represented too.
+    let start = 1.0 - exp(-fog_depth(o, d, max(mid + lo, 0.0), fv.fog, fv.at, fv.color.w));
+    let end = min(haze, 1.0 - exp(-fog_depth(o, d, mid + hi, fv.fog, fv.at, fv.color.w)));
+    if (end <= start) { return 0.0; }
+    var sum = 0.0;
+    for (var k = 0; k < 6; k++) {
+        let u = mix(start, end, (f32(k) + 0.5) / 6.0);
+        let t = fog_flight(o, d, far, u, fv.fog, fv.at, fv.color.w);
+        if (t < 0.0) { continue; }
+        let to = delta - d * t;
+        let d2 = max(dot(to, to), 1e-12);
+        let toward = to * inverseSqrt(d2);
+        let cosine = max(-dot(toward, face.xyz), 0.0);
+        var edge = 1.0;
+        if (cone.y > cone.x) { edge = smoothstep(cone.x, cone.y, cosine); }
+        sum += edge * cosine * fv_phase(dot(d, toward)) / max(d2, face.w);
+    }
+    return cone.z * sum * (end - start) / (6.0 * haze);
+}
+
 @fragment
 fn fs_fog_view(in: FogViewOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(fv_depth));
@@ -122,6 +184,11 @@ fn fs_fog_view(in: FogViewOut) -> @location(0) vec4<f32> {
     for (var i = 0; i < count; i++) {
         var l = fv.light_dir[i].xyz;
         var given = fv.light_given[i].rgb;
+        let cone = fv.spot[i];
+        if (cone.w > 0.0) {
+            light += given * fv_beam(i, o, dir, far, haze);
+            continue;
+        }
         if (fv.light_dir[i].w > 0.5) {
             let to = l - at;
             let d2 = max(dot(to, to), fv.light_face[i].w);

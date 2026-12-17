@@ -94,14 +94,15 @@ const DRIFT: f32 = 1e-5;
 const STOOD: f32 = 0.01;
 
 /// A light's numbers, as bits.
-fn numbers(light: &OwnLight) -> [u32; 12] {
+fn numbers(light: &OwnLight) -> [u32; 15] {
     let [r, g, b] = light.colour;
     let [x, y, z] = light.target;
-    [light.around, light.height, r, g, b, light.brightness, light.wide, light.tall, light.distance, x, y, z].map(f32::to_bits)
+    [light.around, light.height, r, g, b, light.brightness, light.wide, light.tall, light.distance, x, y, z,
+        light.cone_angle, light.feather, light.beam].map(f32::to_bits)
 }
 
 fn same_light(a: &OwnLight, b: &OwnLight) -> bool {
-    a.name == b.name && a.on == b.on && a.local == b.local && numbers(a) == numbers(b)
+    a.name == b.name && a.on == b.on && a.local == b.local && a.spotlight == b.spotlight && numbers(a) == numbers(b)
 }
 
 fn same_list(a: &[OwnLight], b: &[OwnLight]) -> bool {
@@ -131,7 +132,8 @@ fn same_sky(a: &SkySettings, b: &SkySettings) -> bool {
 /// own name, a little way round, and the same otherwise.
 fn copy_of(of: &OwnLight, copy: &OwnLight) -> bool {
     let round = super::wrap_degrees(of.around + 30.0);
-    of.name != copy.name && of.on == copy.on && of.local == copy.local && copy.around.to_bits() == round.to_bits() && numbers(of)[1..] == numbers(copy)[1..]
+    of.name != copy.name && of.on == copy.on && of.local == copy.local && of.spotlight == copy.spotlight
+        && copy.around.to_bits() == round.to_bits() && numbers(of)[1..] == numbers(copy)[1..]
 }
 
 /// What a change to one light is called.
@@ -141,7 +143,11 @@ fn one_light_change(was: &OwnLight, is: &OwnLight) -> &'static str {
         (was.name != is.name, "Rename Light"),
         (was.on != is.on, if is.on { "Switch Light On" } else { "Switch Light Off" }),
         (was.local != is.local, "Local Light"),
-        (a[..2] != b[..2] || a[9..] != b[9..], "Move Light"),
+        (was.spotlight != is.spotlight, "Spotlight"),
+        (a[12] != b[12], "Cone Angle"),
+        (a[13] != b[13], "Feather"),
+        (a[14] != b[14], "Fog Beam"),
+        (a[..2] != b[..2] || a[9..12] != b[9..12], "Move Light"),
         (a[8] != b[8], "Light Distance"),
         (a[2..5] != b[2..5], "Light Colour"),
         (a[5] != b[5], "Light Brightness"),
@@ -281,7 +287,7 @@ impl Lighting {
     /// what a slider or a dot can do (app/lights/undo.rs waits a moment
     /// before making a step of such a change: the first tap of a double tap).
     pub fn only_numbers_differ(&self, now: &Lighting) -> bool {
-        let named = |light: &OwnLight| (light.name.clone(), light.on, light.local);
+        let named = |light: &OwnLight| (light.name.clone(), light.on, light.local, light.spotlight);
         let switches = |all: &Option<All>| all.map(|all| (all.shadows, all.softboxes));
         self.mine == now.mine
             && self.lights.len() == now.lights.len()
@@ -696,6 +702,10 @@ mod tests {
         assert_eq!(name_of(&mut look, |look| look.aim_own_light(1, Vec3::new(0.3, 0.8, 0.5))), "Move Light");
         assert_eq!(name_of(&mut look, |look| look.own.lights[1].height = 12.0), "Move Light");
         assert_eq!(name_of(&mut look, |look| look.own.lights[1].local = true), "Local Light");
+        assert_eq!(name_of(&mut look, |look| look.own.lights[1].spotlight = true), "Spotlight");
+        assert_eq!(name_of(&mut look, |look| look.own.lights[1].cone_angle = 18.0), "Cone Angle");
+        assert_eq!(name_of(&mut look, |look| look.own.lights[1].feather = 0.5), "Feather");
+        assert_eq!(name_of(&mut look, |look| look.own.lights[1].beam = 2.0), "Fog Beam");
         assert_eq!(name_of(&mut look, |look| look.own.lights[1].distance = 0.3), "Light Distance");
         assert_eq!(name_of(&mut look, |look| look.own.lights[1].target[1] = 0.2), "Move Light");
         assert_eq!(name_of(&mut look, |look| look.own.lights[0].brightness = 2.0), "Light Brightness");

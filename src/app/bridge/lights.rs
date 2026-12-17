@@ -89,6 +89,8 @@ impl Running {
                     "colour": [(c[0] * 255.0).round(), (c[1] * 255.0).round(), (c[2] * 255.0).round()],
                     "size": round(light.size()), "shape": light.shape().key(),
                     "wide": round(light.wide), "tall": round(light.tall),
+                    "spotlight": light.spotlight, "cone_angle": round(light.cone_angle),
+                    "feather": round(light.feather), "beam": round(light.beam),
                     "local": light.local, "distance": round(light.distance), "target_offset": light.target,
                     "casts_viewport_shadow": own.on && caster == Some(i),
                 })
@@ -235,6 +237,18 @@ impl Running {
         }
         if let Some(v) = within(args, "tall", 0.0, lights::BIGGEST) {
             light.tall = v;
+        }
+        if let Some(v) = flag(args, "spotlight") {
+            light.spotlight = v;
+        }
+        if let Some(v) = within(args, "cone_angle", 3.0, 150.0) {
+            light.cone_angle = v;
+        }
+        if let Some(v) = within(args, "feather", 0.0, 1.0) {
+            light.feather = v;
+        }
+        if let Some(v) = within(args, "beam", 0.0, 8.0) {
+            light.beam = v;
         }
         if let Some(v) = flag(args, "local") {
             light.local = v;

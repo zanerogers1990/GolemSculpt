@@ -219,6 +219,7 @@ pub struct ViewUniform {
     light_dir: [[f32; 4]; MAX_LIGHTS],
     light_given: [[f32; 4]; MAX_LIGHTS],
     light_face: [[f32; 4]; MAX_LIGHTS],
+    spot: [[f32; 4]; MAX_LIGHTS],
 }
 
 /// What the preview of `look`'s fog needs for the view `view_proj`, or None
@@ -288,6 +289,7 @@ pub fn view_uniform(look: &LookUniform, view_proj: &[[f32; 4]; 4]) -> Option<Vie
         light_dir,
         light_given,
         light_face,
+        spot: look.spot,
     })
 }
 
@@ -586,7 +588,7 @@ mod tests {
     #[test]
     fn the_preview_takes_every_light_the_look_can_hold() {
         let lists = format!("array<vec4<f32>, {MAX_LIGHTS}>");
-        assert_eq!(view_source().matches(&lists).count(), 3, "fog_view.wgsl's light lists");
+        assert_eq!(view_source().matches(&lists).count(), 4, "fog_view.wgsl's light lists");
 
         let mut look = <LookUniform as bytemuck::Zeroable>::zeroed();
         look.fog = [0.1, 2.0, 0.5, 1.0];

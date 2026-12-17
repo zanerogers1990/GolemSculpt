@@ -212,11 +212,29 @@ fn one(ui: &mut egui::Ui, look: &mut Look, at: usize, tips: bool) {
     );
     color_row(ui, "Colour", &mut light.colour);
     tip(
-        theme::checkbox(ui, &mut light.local, "Local Light", ACCENT()),
+        theme::checkbox(ui, &mut light.spotlight, "Spotlight", ACCENT()),
         tips,
-        "Place a panel near the model. Light This Spot or Put Shine Here sets its target. The dot moves it around that target. Use Rendered View for accurate shadows.",
+        "Focus this light on a detail. Use Light This Spot to pick the target. Turn off to restore the previous panel.",
     );
-    if light.local {
+    if light.spotlight {
+        theme::slider(ui, "Cone Angle", &mut light.cone_angle, 3.0..=150.0, degrees);
+        theme::slider(ui, "Feather", &mut light.feather, 0.0..=1.0, |v| format!("{:.0}%", v * 100.0));
+        tip(
+            theme::slider(ui, "Fog Beam", &mut light.beam, 0.0..=8.0, |v| format!("{v:.2}×")),
+            tips,
+            "Boost this beam in fog while keeping the surface lighting. Use Rendered View for shadows in the beam.",
+        );
+        if look.fog <= 0.0 && theme::button(ui, ui.available_width(), "Add Light Fog", ButtonStyle::default()).clicked() {
+            look.fog = 0.12;
+        }
+    } else {
+        tip(
+            theme::checkbox(ui, &mut light.local, "Local Light", ACCENT()),
+            tips,
+            "Place a panel near the model. Light This Spot or Put Shine Here sets its target. The dot moves it around that target. Use Rendered View for accurate shadows.",
+        );
+    }
+    if light.local || light.spotlight {
         tip(
             theme::slider(ui, "Distance", &mut light.distance, lights::NEAREST..=lights::FARTHEST, two),
             tips,

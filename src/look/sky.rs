@@ -427,6 +427,7 @@ impl Look {
                 u.light_pos[i + 1] = u.light_pos[i];
                 u.light_side[i + 1] = u.light_side[i];
                 u.light_up[i + 1] = u.light_up[i];
+                u.spot[i + 1] = u.spot[i];
             }
             for i in others + 1..MAX_LIGHTS {
                 (u.light_dir[i], u.light_color[i]) = ([0.0; 4], [0.0; 4]);
@@ -438,11 +439,13 @@ impl Look {
             u.light_pos = Zeroable::zeroed();
             u.light_side = Zeroable::zeroed();
             u.light_up = Zeroable::zeroed();
+            u.spot = Zeroable::zeroed();
         }
         let d = day.toward;
         let sun_tan = (day.size.to_radians() * 0.5).tan();
         u.light_dir[0] = [d.x, d.y, d.z, sun_tan];
         u.light_color[0] = [day.colour[0] * brightness, day.colour[1] * brightness, day.colour[2] * brightness, 0.0];
+        u.spot[0] = [0.0; 4];
         // A light far away: no softbox.
         (u.light_pos[0], u.light_side[0], u.light_up[0]) = ([0.0; 4], [0.0; 4], [0.0; 4]);
         u.light_params[0] = (1 + others) as f32;

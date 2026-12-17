@@ -2416,6 +2416,8 @@ pub struct LookUniform {
     pub wear: [f32; 4],
     /// Strength, scene centre height, enclosing radius and padding.
     pub caustics: [f32; 4],
+    /// Outer and inner cone cosines, fog multiplier, enabled.
+    pub spot: [[f32; 4]; MAX_LIGHTS],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -3291,6 +3293,18 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                 }
             }
             "mylights" => look.own_lights_of(number.map_or(3, |n| n.max(0.0) as usize)),
+            "spotlight" | "coneangle" | "feather" | "beam" | "spotdistance" => {
+                look.use_own_lights(true);
+                if let Some(light) = look.own.lights.first_mut() {
+                    match key {
+                        "spotlight" => light.spotlight = on,
+                        "coneangle" => light.cone_angle = number.unwrap_or(32.0).clamp(3.0, 150.0),
+                        "feather" => light.feather = number.unwrap_or(0.35).clamp(0.0, 1.0),
+                        "beam" => light.beam = number.unwrap_or(1.0).clamp(0.0, 8.0),
+                        _ => light.distance = number.unwrap_or(1.0).clamp(lights::NEAREST, lights::FARTHEST),
+                    }
+                }
+            }
             "sky" => look.sky.on = on,
             "skytime" => look.sky.time = number.unwrap_or(9.0).clamp(sky::SUNRISE, sky::SUNSET),
             "skydir" => look.sky.direction = lights::wrap_degrees(number.unwrap_or(-40.0)),

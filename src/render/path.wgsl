@@ -1162,6 +1162,8 @@ fn pt_direct(b: PtBsdf, at: vec3<f32>, start: vec3<f32>, geo: vec3<f32>, v: vec3
             if (facing <= 0.0) {
                 continue;
             }
+            gain *= spot_gain(i, at, false);
+            if (gain <= 0.0) { continue; }
             box_pdf = pt_softbox_pdf(i, d, facing);
             strength = pt_softbox_radiance(i) / box_pdf;
         } else {
@@ -1492,7 +1494,7 @@ fn pt_hg_turn(dir: vec3<f32>, u: vec2<f32>, g: f32) -> vec3<f32> {
 
 // The light the fog at `at` scatters back along a ray that came along
 // `dir`, straight from every light, through the fog and past the model.
-fn pt_medium_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim, g: f32) -> vec3<f32> {
+fn pt_medium_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim, g: f32, air: bool) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     let count = light_count();
     // A glowing spot aimed at is one more light of the loop (`pt_direct`).
@@ -1525,7 +1527,9 @@ fn pt_medium_direct(at: vec3<f32>, dir: vec3<f32>, glow: PtGlowAim, g: f32) -> v
                 continue;
             }
             let pdf = pt_softbox_pdf(i, d, facing);
-            strength = pt_softbox_radiance(i) / pdf;
+            let cone = spot_gain(i, at, air);
+            if (cone <= 0.0) { continue; }
+            strength = pt_softbox_radiance(i) * cone / pdf;
             weight = pt_mis(pdf, pt_phase(dot(dir, l), g));
         } else {
             l = pt_distant_toward(i);
@@ -2555,6 +2559,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
     // The first resin reflection can account for a panel even when
     // the path goes through the glass. Count that panel just once.
     var first_panels = false;
+    var from_air = false;
     // The ray left a matte surface (it sees the sky's light), and how likely
     // it was picked (0 when it was not picked by a surface lit straight
     // from the lights, so a softbox it meets counts in full).
@@ -2631,7 +2636,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                         let facing = -dot(dir, pt_softbox_facing(i));
                         weight = pt_mis(picked_pdf, pt_softbox_pdf(i, t, facing));
                     }
-                    var add = carried * pt_softbox_radiance(i) * weight;
+                    var add = carried * pt_softbox_radiance(i) * weight * spot_gain(i, origin, from_air);
                     if (clamp_indirect > 0.0 && bounce > 1u) {
                         add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
                     }
@@ -2639,6 +2644,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 }
             }
         }
+        from_air = false;
         if (fog_t > 0.0) {
             // Scattered in fog or resin: lit there straight from the lights,
             // then on in a new direction.
@@ -2661,7 +2667,8 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 glow_aim = pt_glow_fog_aim(at, dir, bounce * 4u + 2u);
                 glow_aim.brings *= look.glow_light.x;
             }
-            var add = carried * pt_medium_direct(at, dir, glow_aim, g);
+            from_air = !volume;
+            var add = carried * pt_medium_direct(at, dir, glow_aim, g, from_air);
             if (clamp_indirect > 0.0 && bounce > 0u) {
                 add *= min(1.0, clamp_indirect / max(luminance(add), 1e-6));
             }
@@ -2864,7 +2871,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                                         visible -= floor_fade(lifted + t * mirror);
                                     }
                                 }
-                                glint += pt_softbox_radiance(i) * (visible * reflects * pt_g1(abs(dot(n, mirror)), a));
+                                glint += pt_softbox_radiance(i) * spot_gain(i, h.at, false) * (visible * reflects * pt_g1(abs(dot(n, mirror)), a));
                             }
                         }
                         continue;
