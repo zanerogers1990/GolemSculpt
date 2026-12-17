@@ -16,6 +16,7 @@ use crate::mesh::Mesh;
 
 mod cache;
 mod chunks;
+mod detail;
 mod dfg;
 mod dof;
 pub mod env;
@@ -106,6 +107,11 @@ impl Gpu {
             max_buffer_size: adapter.limits().max_buffer_size,
             // The face group colours read a dense mesh's own buffers (render/groups.rs).
             max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
+            // A window can be wider than the 8192 default: a tablet shown
+            // through SuperDisplay gave one 10055 pixels, and every picture
+            // the size of the window was refused. The card's own limit is
+            // usually 16384 or more.
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
             ..Default::default()
         };
         let descriptor = |rays: bool| wgpu::DeviceDescriptor {
@@ -158,8 +164,9 @@ impl Gpu {
             .or_else(|| caps.formats.first().copied())
             .ok_or("The window surface reports no pixel formats")?;
         let format = surface_format.remove_srgb_suffix();
+        let side = device.limits().max_texture_dimension_2d;
         let mut config = surface
-            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .get_default_config(&adapter, size.width.clamp(1, side), size.height.clamp(1, side))
             .ok_or("The window surface is not supported by this adapter")?;
         config.format = surface_format;
         config.view_formats = if format != surface_format { vec![format] } else { vec![] };
@@ -200,9 +207,16 @@ impl Gpu {
         if width == 0 || height == 0 {
             return;
         }
+        let (width, height) = self.drawable(width, height);
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+    }
+
+    /// A window size cut down to what the card can draw in one picture.
+    pub fn drawable(&self, width: u32, height: u32) -> (u32, u32) {
+        let side = self.device.limits().max_texture_dimension_2d;
+        (width.min(side), height.min(side))
     }
 
     pub fn max_texture_side(&self) -> usize {
@@ -468,6 +482,9 @@ pub struct Renderer {
     /// The split-sum reflection table (dfg.rs), and the softboxes' (ltc.rs).
     dfg: wgpu::TextureView,
     ltc: wgpu::TextureView,
+    /// The detail volume the finishes read their grain, pits and scratches
+    /// from (detail.rs).
+    detail: detail::Volume,
     /// The colour table the picture is graded by (lut.rs), as the composite
     /// pass reads it, and its points a side.
     lut: wgpu::BindGroup,
@@ -747,6 +764,9 @@ impl Renderer {
                 texture_entry(17, exact, flat),
                 texture_entry(18, exact, flat),
                 texture_entry(19, exact, flat),
+                // The detail volume (detail.rs).
+                texture_entry(20, smooth, wgpu::TextureViewDimension::D3),
+                sampler_entry(21, wgpu::SamplerBindingType::Filtering),
             ],
         });
         let bind_pre = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -907,6 +927,7 @@ impl Renderer {
             shadow_sampler,
             dfg: dfg::texture(gpu),
             ltc: ltc::texture(gpu),
+            detail: detail::Volume::new(gpu),
             lut: post::lut_bind(device, &post::lut_layout(device), &lut::texture(gpu, &lut::Lut::identity())),
             lut_size: 2,
             env: env::Env::new(gpu),
@@ -1489,6 +1510,11 @@ impl Renderer {
             .iter()
             .map(|i| self.painted.draws(self.meshes.get(&i.mesh).is_some_and(|m| m.paint.is_some())))
             .collect();
+        // The detail volume (detail.rs) is worked out in the background from
+        // the start: a frame whose finish reads it (the metal, the clay or
+        // the wood, or a painted material, which may be one of them) waits
+        // for it if it has not come yet.
+        self.detail.settle(gpu, lit && (matches!(surface, 2..=4) || painted.contains(&true)));
         // The plastic reads the back faces' depth, as the Look's finish or
         // as a painted material of an object in the picture.
         let upload = self.painted.upload();
@@ -1780,6 +1806,8 @@ impl Renderer {
                     wgpu::BindGroupEntry { binding: 17, resource: view(rays.map_or(&self.ray_none, |r| &r.diffuse)) },
                     wgpu::BindGroupEntry { binding: 18, resource: view(rays.map_or(&self.ray_none, |r| &r.specular)) },
                     wgpu::BindGroupEntry { binding: 19, resource: view(rays.map_or(&self.ray_none, |r| &r.through)) },
+                    wgpu::BindGroupEntry { binding: 20, resource: view(&self.detail.view) },
+                    wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::Sampler(&self.detail.sampler) },
                 ],
             });
             let (main, mirror) = (bind("main", &targets.floor_reflection), bind("mirror", &self.floor.nothing));
@@ -1960,6 +1988,8 @@ impl Renderer {
                 hdri_sampler: &self.env.hdri_sampler,
                 dfg: &self.dfg,
                 through: &self.ray_none,
+                detail: &self.detail.view,
+                detail_sampler: &self.detail.sampler,
                 env_pick: &self.env.hdri_pick,
             };
             // The HDRI's own lights picked (HDRI Casts Shadows), while it

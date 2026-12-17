@@ -7,8 +7,10 @@ use sculpt_solid::field::piece_raycast;
 use sculpt_solid::{Kind, Piece};
 use sculpt_toolkit::{Ctx, GizmoPhase, Placement};
 
+use crate::lasso::Lasso;
+use crate::pull::Side;
 use crate::session::Snapshot;
-use crate::shapes::{new_piece, unit_half};
+use crate::shapes::new_piece;
 use sculpt_solid::Build;
 use crate::tool::{ShapesTool, reference_size, scene_bounds};
 
@@ -20,12 +22,16 @@ const SIZE_SLOP: f32 = 6.0;
 pub enum Gesture {
     #[default]
     None,
+    Drawing(Lasso),
     /// A shape was just placed with its centre at `centre` (in the world); the drag sizes it.
     Placing { index: usize, centre: Vec3, press: Vec2, before: Snapshot, sized: bool },
     /// A shape is being moved: the pointer grabbed it at `grab` on the plane facing the camera through
     /// its centre, which was at `from`. `drill` is the shape pressed on when its group was picked
     /// whole already: let go without a drag, that shape alone is picked.
-    Moving { grab: Vec3, from: Vec3, before: Snapshot, press: Vec2, drill: Option<usize> },
+    Moving { grab: Vec3, from: Vec3, before: Snapshot, press: Vec2, drill: Option<usize>, mirror_side: Vec3 },
+    /// A side of shape `index` is being pulled by its dot (`pull.rs`): the shape as it `was`, and
+    /// how far out along the side's line the press landed.
+    Pulling { index: usize, side: Side, was: Piece, grab: f32, before: Snapshot },
 }
 
 impl Gesture {
@@ -64,6 +70,16 @@ impl ShapesTool {
             // shape, or one of a hidden group, is not there to click.
             let ghost = (shapes.build.takes_part(index) && !shapes.build.adds(index)) || self.session.selected == Some(index);
             if !ghost {
+                continue;
+            }
+            // In a bent group it is where it is seen that is clicked: the shape on its own, bent
+            // as its group is.
+            let group = shapes.build.group_of(piece).filter(|group| group.deform.is_on());
+            if let Some((group, bent)) = group.and_then(|group| Some((group, crate::bend::bent(&shapes.build, group)?))) {
+                let alone = crate::bend::alone(*piece, shapes.build.mirror, shapes.build.radial, group.repeat, Some(bent));
+                if let Some(pick) = alone.field().pick(origin, dir) {
+                    consider(index, pick.position);
+                }
                 continue;
             }
             for twin in twins(piece, &shapes.build) {
@@ -137,7 +153,7 @@ impl ShapesTool {
     /// group `into` (after its shapes) when one is given, else at the end of the list.
     pub(crate) fn add_piece(&mut self, cx: &Ctx, mut piece: Piece, name: Option<String>, into: Option<u32>) -> usize {
         let before = self.session.snapshot();
-        self.centre_on_first(&mut piece);
+        self.centre_on_first(cx, &mut piece);
         let index = match into {
             Some(id) => self.session.shapes.push_into(id, piece, name),
             None => self.session.shapes.push(piece, name),
@@ -160,14 +176,15 @@ impl ShapesTool {
 
     /// The first shape of a new object is where its middle is: the build's origin (and so the planes
     /// it mirrors across) moves there.
-    pub(crate) fn centre_on_first(&mut self, piece: &mut Piece) {
+    pub(crate) fn centre_on_first(&mut self, cx: &Ctx, piece: &mut Piece) {
         if !self.session.shapes.is_empty() || self.session.object().is_some() {
             return;
         }
         let world = self.space.to_world(piece.position);
-        self.session.shapes.offset = world;
-        piece.position = Vec3::ZERO;
-        self.space.offset = world;
+        let origin = if piece.kind == Kind::Lasso { self.lasso_origin(cx) } else { world };
+        self.session.shapes.offset = origin;
+        self.space.offset = origin;
+        piece.position = self.space.to_build(world);
     }
 
     /// The build's box in the world.
@@ -189,12 +206,22 @@ impl ShapesTool {
     /// `radius` (build units).
     pub(crate) fn make_piece(&self, kind: Kind, world: Vec3, radius: f32) -> Piece {
         let mut piece = new_piece(kind, self.session.selected_piece(), radius, self.session.shapes.fixed_edges);
+        if let (Kind::Stamp, Some(stamp)) = (kind, &self.armed_stamp) {
+            crate::stamps::put_on(&mut piece, stamp, radius);
+        }
         piece.position = self.space.to_build(world);
         piece
     }
 
     pub(crate) fn press(&mut self, cx: &mut Ctx) -> bool {
         if self.gesture.is_dragging() {
+            return true;
+        }
+        // Only words placed by this press hand the keyboard to their box.
+        self.focus_words = false;
+        if self.armed == Some(Kind::Lasso) {
+            self.note = None;
+            self.gesture = Gesture::Drawing(Lasso::new(cx, self.lasso_plane(cx)));
             return true;
         }
         if let Some(name) = self.armed_part.take() {
@@ -210,17 +237,36 @@ impl ShapesTool {
             let before = self.session.snapshot();
             let into = self.group_for_new();
             let mut piece = self.make_piece(kind, centre, self.default_radius(cx));
+            // Words or a picture go in with their stamp, called by the words or the picture's name.
+            let stamp = self.armed_stamp.take().filter(|_| kind == Kind::Stamp);
+            if kind == Kind::Stamp && stamp.is_none() {
+                self.armed = None;
+                return true;
+            }
+            let name = stamp.as_deref().and_then(crate::stamps::stamp_name);
             piece.rotation = self.standing_turn(normal);
-            self.centre_on_first(&mut piece);
+            self.centre_on_first(cx, &mut piece);
+            // Placed on a bent group it joins, it is kept where the group as made has that spot.
+            if let Some(warp) = into.and_then(|id| sculpt_solid::Warp::of_group(&self.session.shapes.build, id)) {
+                piece = crate::bend::unseen(&piece, &warp, warp.middle());
+            }
             let index = match into {
-                Some(id) => self.session.shapes.push_into(id, piece, None),
-                None => self.session.shapes.push(piece, None),
+                Some(id) => self.session.shapes.push_into(id, piece, name),
+                None => self.session.shapes.push(piece, name),
             };
+            if let Some(stamp) = &stamp {
+                crate::stamps::keep(&mut self.session.shapes.build, stamp);
+                self.focus_words = matches!(crate::stamps::source(stamp), Some(crate::stamps::Source::Text { .. }));
+            }
             self.session.pick_one(Some(index));
             self.session.changed_at = cx.time;
             self.armed = None;
             self.placing_at = None;
             self.gesture = Gesture::Placing { index, centre, press: cx.pointer, before, sized: false };
+            return true;
+        }
+        // A dot on a side of the picked shape pulls that side.
+        if self.press_pull(cx) {
             return true;
         }
         let Some(index) = self.pick_piece(cx, cx.pointer) else { return false };
@@ -240,15 +286,21 @@ impl ShapesTool {
                 None => self.session.pick_one(Some(index)),
             }
         }
-        let from = self.space.to_world(self.session.shapes.build.pieces[index].position);
+        // Where the shape is seen, which in a bent group is not where it is kept.
+        let piece = self.session.shapes.build.pieces[index];
+        let warp = crate::bend::warp_of(&self.session.shapes, index);
+        let mirror_side = if warp.is_some() { Vec3::ONE } else { self.lasso_drag_side(cx, &piece) };
+        let from = self.space.to_world(warp.map_or(piece.position * mirror_side, |warp| warp.forward(piece.position)));
         let grab = cx.view.on_facing_plane(cx.pointer, from).unwrap_or(from);
-        self.gesture = Gesture::Moving { grab, from, before: self.session.snapshot(), press: cx.pointer, drill };
+        self.gesture = Gesture::Moving { grab, from, before: self.session.snapshot(), press: cx.pointer, drill, mirror_side };
         true
     }
 
     pub(crate) fn drag(&mut self, cx: &mut Ctx) {
         match &mut self.gesture {
             Gesture::None => {}
+            Gesture::Drawing(trace) => trace.sample(cx.pointer),
+            Gesture::Pulling { .. } => self.drag_pull(cx),
             Gesture::Placing { index, centre, press, sized, .. } => {
                 *sized |= press.distance(cx.pointer) > SIZE_SLOP;
                 if !*sized {
@@ -262,11 +314,11 @@ impl ShapesTool {
                 }
                 let radius = self.space.length_to_build(reach).max(1e-3);
                 if let Some(piece) = self.session.shapes.build.pieces.get_mut(*index) {
-                    piece.half = unit_half(piece.kind) * radius;
+                    piece.half = crate::shapes::unit_half_of(piece.kind, piece.sculpt) * radius;
                 }
                 self.session.changed_at = cx.time;
             }
-            Gesture::Moving { grab, from, before, .. } => {
+            Gesture::Moving { grab, from, before, mirror_side, .. } => {
                 let at = cx.view.on_facing_plane(cx.pointer, *from).unwrap_or(*grab);
                 let mut by = at - *grab;
                 // In whole steps from where it began, as the gizmo snaps.
@@ -275,9 +327,20 @@ impl ShapesTool {
                 }
                 // Every picked shape goes the same way, from where it was when the drag began.
                 let space = self.space;
+                if *mirror_side != Vec3::ONE {
+                    let matrix = space.matrix();
+                    by = matrix.transform_vector3(matrix.inverse().transform_vector3(by) * *mirror_side);
+                }
+                let whole = self.session.picked_group().is_some();
                 for i in self.session.group() {
+                    // A shape of a bent group, dragged on its own, follows the pointer where it is
+                    // seen: along the curve.
+                    let warp = if whole { None } else { crate::bend::warp_of(&before.shapes, i) };
                     if let (Some(was), Some(piece)) = (before.shapes.build.pieces.get(i), self.session.shapes.build.pieces.get_mut(i)) {
-                        piece.position = space.to_build(space.to_world(was.position) + by);
+                        piece.position = match warp {
+                            Some(warp) => warp.inverse(space.to_build(space.to_world(warp.forward(was.position)) + by), was.position),
+                            None => space.to_build(space.to_world(was.position) + by),
+                        };
                         piece.repeat.centre = space.to_build(space.to_world(was.repeat.centre) + by);
                     }
                 }
@@ -295,6 +358,7 @@ impl ShapesTool {
     pub(crate) fn release(&mut self, cx: &mut Ctx) {
         match std::mem::take(&mut self.gesture) {
             Gesture::None => {}
+            Gesture::Drawing(trace) => self.finish_lasso(cx, trace),
             Gesture::Placing { index, before, .. } => {
                 self.session.changed(before, cx.time, true);
                 let name = self.session.shapes.names.get(index).cloned().unwrap_or_default();
@@ -316,12 +380,16 @@ impl ShapesTool {
                 }
                 self.session.changed(before, cx.time, true)
             }
+            // A press let go without a drag changed nothing: no step.
+            Gesture::Pulling { before, .. } => self.session.changed(before, cx.time, true),
         }
     }
 
     /// A drag cut short (the tool put away) ends where it is, as one step.
     pub(crate) fn end_gesture(&mut self, cx: &mut Ctx) {
-        if self.gesture.is_dragging() {
+        if matches!(self.gesture, Gesture::Drawing(_)) {
+            self.gesture = Gesture::None;
+        } else if self.gesture.is_dragging() {
             self.release(cx);
         }
         if let Some(before) = self.session.gizmo_before.take() {
@@ -350,12 +418,28 @@ impl ShapesTool {
         if let (Some(&index), Some(before)) = (group.first(), self.session.gizmo_before.as_ref()) {
             let start = &before.shapes.build.pieces;
             if index < start.len() {
-                let from = self.space.piece_to_world(&start[index]);
+                // In a bent group the gizmo stands where the shape is seen (`refresh_gizmo`), and
+                // what it does there is taken back to the shapes as they are kept.
+                let warp = crate::bend::warp_of(&before.shapes, index);
+                let whole = self.session.picked_group();
+                let (from, to) = match (&warp, whole) {
+                    // The whole group goes as one thing, from where the gizmo stood to where it
+                    // stands: its bend goes with it.
+                    (Some(warp), Some(_)) => (self.space.piece_to_world(&crate::bend::seen(&start[index], warp, false)), placement),
+                    // One shape of it goes to where its seen self was put.
+                    (Some(warp), None) => {
+                        let put = self.space.piece_from_world(&crate::bend::seen(&start[index], warp, true), placement);
+                        (self.space.piece_to_world(&start[index]), self.space.piece_to_world(&crate::bend::unseen(&put, warp, start[index].position)))
+                    }
+                    (None, _) => (self.space.piece_to_world(&start[index]), placement),
+                };
                 for &i in &group {
                     let Some(was) = start.get(i) else { continue };
-                    let moved = if i == index { self.space.piece_from_world(was, placement) } else { self.carried(was, from, placement) };
+                    let alone = i == index && !(warp.is_some() && whole.is_some());
+                    let moved = if alone { self.space.piece_from_world(was, to) } else { self.carried(was, from, to) };
                     self.session.shapes.build.pieces[i] = moved;
                 }
+                let placement = to;
                 // A whole group's own copies are carried with it.
                 if let Some(id) = self.session.picked_group() {
                     if let Some(centre) = before.shapes.build.group(id).map(|group| group.repeat.centre) {
@@ -499,6 +583,14 @@ impl ShapesTool {
         let before = self.session.snapshot();
         let (id, joined) = match (groups.as_slice(), loose.is_empty()) {
             (&[id], false) => {
+                // Joining a bent group they stay where they are seen, as near as can be: kept
+                // where the group as it was made has that spot.
+                if let Some(warp) = sculpt_solid::Warp::of_group(&self.session.shapes.build, id) {
+                    for &i in &loose {
+                        let piece = &mut self.session.shapes.build.pieces[i];
+                        *piece = crate::bend::unseen(piece, &warp, warp.middle());
+                    }
+                }
                 self.session.shapes.add_to_group(id, &loose);
                 (id, Some(loose.len()))
             }
@@ -527,11 +619,15 @@ impl ShapesTool {
             .or_else(|| self.session.selected.and_then(|index| self.session.shapes.group_of(index)).map(|group| group.id))
             .ok_or("Pick a group, or a shape of one, to take apart.")?;
         let name = self.session.shapes.group_name(id).to_owned();
+        let bent = self.session.shapes.build.group(id).is_some_and(|group| group.deform.is_on());
         let before = self.session.snapshot();
         let members = self.session.shapes.ungroup(id);
         self.session.set_group(&members);
         self.session.changed(before, cx.time, true);
-        Ok(format!("Took {name} apart: its shapes act on their own again, each on every shape above it."))
+        Ok(match bent {
+            true => format!("Took {name} apart: its shapes are straight again, as they were made, and act on their own. Ctrl+Z puts the group and its bend back."),
+            false => format!("Took {name} apart: its shapes act on their own again, each on every shape above it."),
+        })
     }
 
     /// Takes the selected shape out of its group, as one step: it goes just after the group in the
@@ -541,6 +637,11 @@ impl ShapesTool {
         let group = self.session.shapes.group_of(index).ok_or("That shape is not in a group.")?;
         let (name, of) = (self.session.shapes.names[index].clone(), self.session.shapes.group_name(group.id).to_owned());
         let before = self.session.snapshot();
+        // Out of a bent group it stays where it was seen, straight again itself.
+        if let Some(warp) = crate::bend::warp_of(&self.session.shapes, index) {
+            let piece = &mut self.session.shapes.build.pieces[index];
+            *piece = crate::bend::seen(piece, &warp, true);
+        }
         let at = self.session.shapes.take_out(index);
         self.session.pick_one(Some(at));
         self.session.changed(before, cx.time, true);
@@ -574,14 +675,24 @@ impl ShapesTool {
         };
         // A whole group goes down as one, on its first shape: the rest of it is not what it lands on.
         let mut under = self.session.shapes.build.clone();
+        let is_bent = under.group_of(&piece).is_some_and(|group| group.deform.is_on());
         if let Some(id) = whole {
             let mut at = 0;
             under.pieces.retain(|other| {
                 at += 1;
                 other.group != id || at - 1 == index
             });
+        } else if let Some(group) = under.group_mut(piece.group).filter(|_| is_bent) {
+            // A shape of a bent group is set down in the group as it was made, straight: what it
+            // rests on there, it rests on once that is bent.
+            group.deform = sculpt_solid::Deform::default();
         }
-        match sit_on(&under, index) {
+        // A whole group that is bent goes down as it is seen, all of it.
+        let to = match whole.filter(|_| is_bent) {
+            Some(id) => sit_bent(&self.session.shapes.build, id).map(|by| piece.position + by),
+            None => sit_on(&under, index),
+        };
+        match to {
             Some(to) => {
                 // The others picked with it go down with it.
                 let by = to - piece.position;
@@ -621,7 +732,7 @@ impl ShapesTool {
     /// Where the armed shape would go under the pointer, for its ghost.
     pub(crate) fn refresh_placing(&mut self, cx: &Ctx) {
         self.placing_at = match self.armed {
-            Some(_) if cx.hovering && !self.gesture.is_dragging() => {
+            Some(kind) if kind != Kind::Lasso && cx.hovering && !self.gesture.is_dragging() => {
                 let (centre, normal) = self.spot_on(cx, cx.pointer);
                 Some((self.space.to_build(centre), self.default_radius(cx), self.standing_turn(normal)))
             }
@@ -672,7 +783,7 @@ impl ShapesTool {
         }
         let before = self.session.snapshot();
         let mut anchor = Piece::new(Kind::Ball).at(self.space.to_build(world));
-        self.centre_on_first(&mut anchor);
+        self.centre_on_first(cx, &mut anchor);
         let scale = part.unit / self.space.length_to_world(1.0).max(1e-12);
         let turn = if crate::parts::repeats(&part) { Quat::IDENTITY } else { self.standing_turn(normal) };
         let first = self.session.shapes.len();
@@ -700,6 +811,12 @@ impl ShapesTool {
                 sculpts.push(sculpt.clone());
             }
         }
+        for stamp in &part.stamps {
+            let stamps = &mut self.session.shapes.build.stamps;
+            if !stamps.iter().any(|s| s.key() == stamp.key()) {
+                stamps.push(stamp.clone());
+            }
+        }
         let placed: Vec<usize> = (first..self.session.shapes.len()).collect();
         self.session.set_group(&placed);
         // A part that is one group comes in picked as that group.
@@ -715,8 +832,18 @@ impl ShapesTool {
 
     /// The line the panel shows when there is no message.
     pub(crate) fn hint(&self, _cx: &Ctx) -> String {
+        if self.armed == Some(Kind::Lasso) {
+            return "Draw a silhouette in the viewport, then release to give it depth.".to_owned();
+        }
         if let Some(name) = &self.armed_part {
             return format!("Click where the part {name} goes: it stands on the surface there.");
+        }
+        if let Some(words) = self.armed_text() {
+            return if words {
+                "Click where the words go: they lie on the surface there. Drag to size them, then type your own in the panel.".to_owned()
+            } else {
+                "Click where the picture goes: it lies on the surface there. Drag to size it.".to_owned()
+            };
         }
         if let Some(kind) = self.armed {
             return format!("Click where the {} goes. Drag to size it.", kind.name().to_lowercase());
@@ -730,8 +857,15 @@ impl ShapesTool {
         if self.session.group().len() > 1 {
             return "The gizmo moves them together. G groups them, so they act on each other first: a cutter then cuts only its group.".to_owned();
         }
+        if self.pull_has_pointer() {
+            return "Drag the dot to pull this side out or push it in. The opposite side stays where it is.".to_owned();
+        }
+        // A shape of a bent group is handled where it is seen, and has no dots to pull.
+        if self.session.selected.is_some_and(|index| crate::bend::warp_of(&self.session.shapes, index).is_some()) {
+            return "Its group is bent, and it rides the bend: use the gizmo, or drag it, to move it along the curve. S sets it down on the shape under it, C copies it, Delete removes it.".to_owned();
+        }
         if self.session.selected.is_some() {
-            return "Use the gizmo to move, turn or size it. S sets it down on the surface, C copies it, Delete removes it.".to_owned();
+            return "Use the gizmo to move, turn or size it, or drag a dot on one of its sides to pull that side alone. S sets it down on the surface, C copies it, Delete removes it.".to_owned();
         }
         "Click a shape to pick it, or pick a shape above to add one.".to_owned()
     }
@@ -766,29 +900,95 @@ pub(crate) fn sit_on(build: &Build, index: usize) -> Option<Vec3> {
             let at = |n: usize| n as f32 / (ACROSS - 1) as f32 * 2.0 - 1.0;
             let below = piece.position + piece.rotation * Vec3::new(at(i) * h.x * 0.98, -h.y * 1.05 - size * 1e-3, at(k) * h.z * 0.98);
             let Some(t) = piece_raycast(&piece, below, up) else { continue };
-            let foot = below + up * t;
-            let gap = field.distance(foot);
-            let s = if gap >= 0.0 {
-                match field.pick(foot, down) {
-                    Some(hit) => hit.distance,
-                    None => continue,
-                }
-            } else {
-                // Inside: back out along +Y until outside.
-                let mut t = 0.0;
-                let mut steps = 0;
-                loop {
-                    let d = field.distance(foot + up * t);
-                    if d >= 0.0 || steps > 512 {
-                        break;
-                    }
-                    t += (-d / field.lipschitz()).max(size * 1e-5);
-                    steps += 1;
-                }
-                -t
-            };
+            let Some(s) = fall(&field, below + up * t, up, size) else { continue };
             travel = Some(travel.map_or(s, |m: f32| m.min(s)));
         }
     }
     travel.map(|t| piece.position + down * t)
+}
+
+/// How far the point `foot` of an underside goes down (against `up`) to meet `field`: below zero
+/// when it is inside and has to come up. `None` with nothing under it.
+fn fall(field: &sculpt_solid::Field, foot: Vec3, up: Vec3, size: f32) -> Option<f32> {
+    if field.distance(foot) >= 0.0 {
+        return field.pick(foot, -up).map(|hit| hit.distance);
+    }
+    // Inside: back out along `up` until outside.
+    let mut t = 0.0;
+    let mut steps = 0;
+    loop {
+        let d = field.distance(foot + up * t);
+        if d >= 0.0 || steps > 512 {
+            break;
+        }
+        t += (-d / field.lipschitz()).max(size * 1e-5);
+        steps += 1;
+    }
+    Some(-t)
+}
+
+/// How far the whole bent group `id` goes, along its first shape's down, to rest on the shapes
+/// above it in the list (below it, for the first of the list): the group as it is seen, bend and
+/// all, met from below on a grid of lines up through it.
+pub(crate) fn sit_bent(build: &Build, id: u32) -> Option<Vec3> {
+    let members = build.members(id);
+    let first = *members.first()?;
+    let lead = build.pieces[first].sane();
+    // The group on its own, as the solid it makes, and what it lands on.
+    let mut alone = build.clone();
+    alone.pieces.retain(|piece| piece.group == id);
+    alone.groups.retain(|group| group.id == id);
+    for group in &mut alone.groups {
+        *group = sculpt_solid::Group { mode: sculpt_solid::Mode::Add, blend: 0.0, shown: true, repeat: Default::default(), ..*group };
+    }
+    (alone.mirror, alone.radial) = ([false; 3], Default::default());
+    let mut others = build.clone();
+    match first {
+        0 => others.pieces.retain(|piece| piece.group != id),
+        _ => others.pieces.truncate(first),
+    }
+    if !others.has_solid() || !alone.has_solid() {
+        return None;
+    }
+    let (group, field) = (alone.field(), others.field());
+    let size = field.bounds().size().max_element().max(1e-4);
+    let (x, up, z) = (lead.rotation * Vec3::X, lead.rotation * Vec3::Y, lead.rotation * Vec3::Z);
+    // The group's box across its down, and how far down it reaches.
+    let bounds = group.bounds();
+    let (mut low, mut high, mut bottom) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY), f32::INFINITY);
+    for corner in 0..8 {
+        let pick = |bit: usize, axis: usize| if corner & bit != 0 { bounds.max[axis] } else { bounds.min[axis] };
+        let corner = Vec3::new(pick(1, 0), pick(2, 1), pick(4, 2));
+        let across = Vec2::new(corner.dot(x), corner.dot(z));
+        (low, high, bottom) = (low.min(across), high.max(across), bottom.min(corner.dot(up)));
+    }
+    // How far the underside falls on the line up through `across`.
+    let fall_at = |across: Vec2| {
+        let below = x * across.x + z * across.y + up * (bottom - size * 1e-3);
+        fall(&field, group.pick(below, up)?.position, up, size)
+    };
+    const ACROSS: usize = 9;
+    let mut least: Option<(f32, Vec2)> = None;
+    let consider = |across: Vec2, least: &mut Option<(f32, Vec2)>| {
+        if let Some(s) = fall_at(across).filter(|&s| least.is_none_or(|(least, _)| s < least)) {
+            *least = Some((s, across));
+        }
+    };
+    for i in 0..ACROSS {
+        for k in 0..ACROSS {
+            let share = |n: usize| (n as f32 + 0.5) / ACROSS as f32;
+            consider(low + (high - low) * Vec2::new(share(i), share(k)), &mut least);
+        }
+    }
+    // A bent underside is lowest at a spot between the lines, as a rule: closed in on from the
+    // lowest line, by halves.
+    let mut step = (high - low) / ACROSS as f32 * 0.5;
+    for _ in 0..7 {
+        let Some((_, middle)) = least else { break };
+        for (i, k) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+            consider((middle + step * Vec2::new(i, k)).clamp(low, high), &mut least);
+        }
+        step *= 0.5;
+    }
+    least.map(|(t, _)| -up * t)
 }

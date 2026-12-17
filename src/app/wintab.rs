@@ -47,6 +47,11 @@ pub(super) fn fallback(ink_seen: bool, reading: Option<f32>) -> Option<f32> {
     if ink_seen { None } else { reading }
 }
 
+/// How long, in seconds, the last packet's reading holds without another.
+/// A real pen's press always comes with a fresh packet; only mid-stroke may
+/// it go quiet, where no reading is harmless (the stroke keeps its pressure).
+const STALE_SECONDS: f64 = 0.25;
+
 /// A WinTab context open on the app's window, or the stub elsewhere.
 pub(super) use platform::Tablet;
 
@@ -56,11 +61,20 @@ impl Running {
     /// Ink is reporting the pen already, or there is no WinTab. Keeps the
     /// pen readout up to date with it.
     pub(super) fn wintab_reading(&mut self) -> Option<f32> {
+        let now = self.time();
         let Some(tablet) = &mut self.wintab else { return None };
         let Some(latest) = tablet.drain() else {
-            // No packet since last asked: what the last one said still holds.
+            // No packet since last asked: what the last one said still holds,
+            // for a while. A tablet that went away with its tip down (a
+            // SuperDisplay tablet unplugged) never sends the lift, and its
+            // last reading would make every later mouse press, the Huion
+            // pen's included, a stroke at no pressure at all.
+            if now - self.input.wintab_at > STALE_SECONDS {
+                self.input.wintab_tip = None;
+            }
             return fallback(self.input.ink_seen, self.input.wintab_tip);
         };
+        self.input.wintab_at = now;
         let reading = fallback(self.input.ink_seen, latest);
         let before = self.input.wintab_tip;
         self.input.wintab_tip = reading;

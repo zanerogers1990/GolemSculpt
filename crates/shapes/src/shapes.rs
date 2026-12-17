@@ -56,6 +56,14 @@ pub fn unit_half(kind: Kind) -> Vec3 {
     half / half.max_element()
 }
 
+/// The half sizes of a new piece when its largest is 1: a stamp's follow its picture.
+pub fn unit_half_of(kind: Kind, stamp: u64) -> Vec3 {
+    match sculpt_solid::stamp::find(stamp).filter(|_| kind == Kind::Stamp) {
+        Some(stamp) => crate::stamps::unit_half(&stamp),
+        None => unit_half(kind),
+    }
+}
+
 impl Shapes {
     pub fn len(&self) -> usize {
         self.build.pieces.len()

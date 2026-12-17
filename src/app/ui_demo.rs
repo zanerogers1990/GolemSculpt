@@ -85,7 +85,7 @@ struct Play {
 /// Whether `spec` (the `--demo-ui` list) asks for the self-check: a run that
 /// closes by itself, and so must not take the keyboard or the bridge's port.
 pub(super) fn plays(spec: Option<&str>) -> bool {
-    spec.is_some_and(|spec| spec.split(',').any(|item| matches!(item.trim(), "play" | "lights")))
+    spec.is_some_and(|spec| spec.split(',').any(|item| matches!(item.trim(), "play" | "tablet=check" | "lights")))
 }
 
 impl Running {
@@ -105,6 +105,34 @@ impl Running {
                 ("hand", stroke) => self.hand_demo(stroke),
                 ("shift", _) => self.input.mods = winit::keyboard::ModifiersState::SHIFT,
                 ("fold", which) => self.doc.opts.folded = [which != "right", which != "left"],
+                // Tablet Mode (ui/tablet.rs), with its Menu, a window or a latch: tablet=menu, =brushes, =tools, =smooth, =sub.
+                ("tablet", what) => {
+                    let t = &mut self.doc.opts.tablet;
+                    t.on = true;
+                    match what {
+                        "menu" => t.menu = true,
+                        "brushes" => t.popup = crate::ui::tablet::Popup::Brushes,
+                        "tools" => t.popup = crate::ui::tablet::Popup::Tools,
+                        "smooth" => t.smooth = true,
+                        "sub" => t.invert = true,
+                        "scene" => t.scene = true,
+                        "keyboard" => t.keyboard_demo = true,
+                        "mesh" => t.popup = crate::ui::tablet::Popup::Mesh,
+                        "view" => t.popup = crate::ui::tablet::Popup::View,
+                        "brush" => t.popup = crate::ui::tablet::Popup::Brush,
+                        "mirror" => t.popup = crate::ui::tablet::Popup::Mirror,
+                        "strip" => {
+                            t.scene = true;
+                            self.doc.tool = crate::doc::Tool::Transform;
+                        }
+                        "box" => {
+                            t.box_mask = true;
+                            self.doc.sculptor.settings.mask_mode = true;
+                        }
+                        "check" => self.tablet_check_start(),
+                        _ => {}
+                    }
+                }
                 ("theme", name) => match sculpt_toolkit::palette::named(name) {
                     Some(theme) => self.doc.opts.theme = theme,
                     None => eprintln!("--demo-ui: no theme is called {name}"),

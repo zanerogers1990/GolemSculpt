@@ -100,7 +100,7 @@ impl ShapesTool {
         piece.half = sculpt.half();
         piece.sculpt = sculpt.key();
         piece.position = self.space.to_build(world);
-        self.centre_on_first(&mut piece);
+        self.centre_on_first(cx, &mut piece);
         if !self.session.shapes.build.sculpts.iter().any(|s| s.key() == sculpt.key()) {
             self.session.shapes.build.sculpts.push(sculpt);
         }

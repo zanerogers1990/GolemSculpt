@@ -741,6 +741,7 @@ impl Running {
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "objects": objects,
             "brush": self.brush_state(),
+            "surface_pattern": self.doc.opts.pattern,
             "camera": self.camera_state(),
             "undo_steps": undo,
             "redo_steps": redo,
@@ -1079,6 +1080,27 @@ impl Running {
         .to_string())
     }
 
+    fn surface_pattern(&mut self, args: &Value) -> Result<String, String> {
+        let mode = text(args, "mode").unwrap_or("inspect");
+        if mode == "inspect" {
+            let names: Vec<_> = crate::sculpt::alpha::listing().into_iter().map(|a| a.name).collect();
+            return Ok(json!({"settings": self.doc.opts.pattern, "alphas": names}).to_string());
+        }
+        let p = self.doc.opts.pattern.patch(args)?;
+        if mode == "preview" {
+            return p.project(&mut self.doc.mesh, false).map(|(message, _)| message);
+        }
+        if !matches!(mode, "configure" | "apply") {
+            return Err("Unknown surface_pattern mode.".into());
+        }
+        self.doc.opts.pattern = p;
+        self.redraw = true;
+        if mode == "configure" {
+            return Ok(json!(self.doc.opts.pattern).to_string());
+        }
+        self.reported(|app| app.act(Action::SurfacePattern))
+    }
+
     fn command(&mut self, args: &Value) -> Result<String, String> {
         let name = command_named(args).ok_or("command needs a name.")?;
         let mask = |op| Action::Mask(op);
@@ -1103,6 +1125,7 @@ impl Running {
                 }
                 Action::Remesh
             }
+            "surfacepattern" => return self.surface_pattern(args),
             "maskinvert" => mask(MaskOp::Invert),
             "maskclear" => mask(MaskOp::Clear),
             "maskblur" => mask(MaskOp::Blur),

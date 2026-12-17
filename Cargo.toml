@@ -27,6 +27,7 @@ pollster = "1.0.1"
 rayon = "1.12.0"
 rfd = "0.17.2"
 sculpt-array = { path = "crates/array" }
+sculpt-body = { path = "crates/body" }
 sculpt-cut = { path = "crates/cut" }
 sculpt-geom = { path = "crates/geom" }
 sculpt-hands = { path = "crates/hands" }
@@ -34,6 +35,7 @@ sculpt-maskfit = { path = "crates/maskfit" }
 sculpt-keys = { path = "crates/keys" }
 sculpt-lathe = { path = "crates/lathe" }
 sculpt-measure = { path = "crates/measure" }
+sculpt-mold = { path = "crates/mold" }
 sculpt-multires = { path = "crates/multires" }
 sculpt-region = { path = "crates/region" }
 sculpt-shapes = { path = "crates/shapes" }
@@ -99,6 +101,7 @@ members = [
     "crates/symmetry",
     "crates/lathe",
     "crates/array",
+    "crates/body",
     "crates/toolkit",
     "crates/measure",
     "crates/tube",
@@ -110,6 +113,7 @@ members = [
     "crates/uv",
     "crates/solid",
     "crates/shapes",
+    "crates/mold",
 ]
 
 [workspace.dependencies]

@@ -272,6 +272,16 @@ impl Running {
     /// drag begins and this returns true. A handle wins over the model
     /// whatever is in front: the gizmo is drawn on top, and what you can see
     /// is what you can grab.
+    /// Whether a handle of the gizmo is under `pos`. A finger landing there
+    /// grabs it as the pen would; elsewhere a finger steers the view
+    /// (app/tablet.rs).
+    pub(super) fn gizmo_handle_at(&mut self, pos: Vec2) -> bool {
+        self.sync_view();
+        let Some(setup) = self.gizmo_setup() else { return false };
+        let Some(frame) = self.gizmo_frame(&setup) else { return false };
+        frame.pick(&self.view, pos, self.pixels_per_point()).is_some()
+    }
+
     pub(super) fn gizmo_pressed(&mut self) -> bool {
         self.sync_view();
         let pos = self.input.pointer;

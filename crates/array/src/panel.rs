@@ -62,17 +62,21 @@ pub fn summary(state: &ArrayState) -> String {
 pub fn show(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx) {
     let object = tool.target(cx);
     let state = tool.arrays.state(object);
-    theme::category(ui, "Array", ACCENT_ARRAY, &summary(&state), true, |ui| {
+    theme::category_as(ui, "Array", "Array Controls", ACCENT_ARRAY, &summary(&state), true, |ui| {
         let busy = tool.building.is_some();
         ui.add_enabled_ui(!busy, |ui| make_row(tool, ui, cx, &state));
         status_line(tool, ui, cx);
         ui.add_enabled_ui(!busy, |ui| {
             if !state.is_none() {
-                settings(tool, ui, cx, &state);
-            }
-            done_row(tool, ui, cx, &state);
-            if !state.is_none() {
                 make_real(tool, ui, cx);
+                settings(tool, ui, cx, &state);
+                delete_point(tool, ui, cx, &state);
+                let r = theme::button(ui, ui.available_width(), "Remove Array", ButtonStyle::default());
+                if theme::tip(r, cx.tips, "Takes the copies away and leaves the object as it is. Undo (Ctrl+Z) brings them back.")
+                    .clicked()
+                {
+                    tool.remove(cx);
+                }
             }
         });
         theme::hint(
@@ -80,6 +84,13 @@ pub fn show(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx) {
             "An array stays with its object and is saved in the .sclp file, so it comes back live. Ctrl+Z steps it while \
              Array is up. Make it real to turn the copies into geometry.",
         );
+        if sculpt_toolkit::floating::is_floating(ui.ctx(), "Array") {
+            let style = ButtonStyle { badge: "Y", ..Default::default() };
+            let r = theme::button(ui, ui.available_width(), "Back to Brush", style);
+            if theme::tip(r, cx.tips, "Return to the Brush tab. Live copies stay visible and follow the object.").clicked() {
+                cx.finish();
+            }
+        }
     });
 
     theme::category(ui, "Array Shortcuts", Color32::from_rgb(120, 196, 230), "", false, |ui| {
@@ -354,30 +365,19 @@ fn circle_controls(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx, s: &Ar
     }
 }
 
-/// Back to Sculpt, and Delete Point.
-fn done_row(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx, state: &ArrayState) {
-    ui.horizontal(|ui| {
-        let w = theme::row_width(ui, 2, 6.0);
-        let style = ButtonStyle { active: Some(ACCENT()), badge: "Y", ..Default::default() };
-        let r = theme::button(ui, w, "Done", style);
-        let help = "Put the tool away and sculpt. The copies stay on screen and follow the object; press Y to edit the \
-                    path again.";
-        if theme::tip(r, cx.tips, help).clicked() {
-            cx.finish();
+fn delete_point(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx, state: &ArrayState) {
+    let deletable = tool.picked.is_some_and(|p| p > 0) && state.settings.is_path() && state.points.len() > 2;
+    ui.add_enabled_ui(deletable, |ui| {
+        let r = theme::button(ui, ui.available_width(), "Delete Point", ButtonStyle::default());
+        let help = "Removes the picked path point (Delete, or right-click a point).";
+        let clicked = theme::tip(r, cx.tips, help).clicked();
+        if let (true, Some(index)) = (clicked, tool.picked) {
+            tool.delete_point(cx, index);
         }
-        let deletable = tool.picked.is_some_and(|p| p > 0) && state.settings.is_path() && state.points.len() > 2;
-        ui.add_enabled_ui(deletable, |ui| {
-            let r = theme::button(ui, w, "Delete Point", ButtonStyle::default());
-            let help = "Removes the picked path point (Delete, or right-click a point).";
-            let clicked = theme::tip(r, cx.tips, help).clicked();
-            if let (true, Some(index)) = (clicked, tool.picked) {
-                tool.delete_point(cx, index);
-            }
-        });
     });
 }
 
-/// One Object, Separate Objects, Remove Array.
+/// One Object and Separate Objects.
 fn make_real(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx) {
     theme::heading(ui, "Make it real");
     ui.horizontal(|ui| {
@@ -395,12 +395,6 @@ fn make_real(tool: &mut ArrayTool, ui: &mut egui::Ui, cx: &mut Ctx) {
             tool.apply(cx, Apply::Separate);
         }
     });
-    let r = theme::button(ui, ui.available_width(), "Remove Array", ButtonStyle::default());
-    if theme::tip(r, cx.tips, "Takes the copies away and leaves the object as it is. Undo (Ctrl+Z) brings them back.")
-        .clicked()
-    {
-        tool.remove(cx);
-    }
 }
 
 #[cfg(test)]

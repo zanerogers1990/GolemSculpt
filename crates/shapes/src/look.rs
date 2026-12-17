@@ -20,10 +20,12 @@ use std::time::Instant;
 use wasm_clock::Instant;
 
 use glam::{Mat4, Vec3};
-use sculpt_solid::{Build, Group, Kind, Mode, Piece, Radial, Repeat};
+use sculpt_solid::{Build, Kind, Mode, Piece, Radial, Repeat};
 use sculpt_toolkit::draw::smooth_normals;
 use sculpt_toolkit::{Color32, Draw, Preview, PreviewData, Style};
 use sculpt_volume::Surface;
+
+use crate::bend::Bent;
 
 /// Lattice cells across the build's longest side for the quick preview, when the build is quick
 /// enough for it.
@@ -156,9 +158,9 @@ pub struct Look {
     pub error: Option<String>,
     /// One per piece, by index: the piece, mirror, radial copies and copies of its group a ghost was
     /// made from, and the ghost.
-    ghosts: Vec<Option<(Piece, [bool; 3], Radial, Repeat, Preview)>>,
+    ghosts: Vec<Option<(Piece, [bool; 3], Radial, Repeat, Option<Bent>, Preview)>>,
     /// A piece of each kind one unit across, for the shape a tile is about to place.
-    unit: Vec<(Kind, Preview)>,
+    unit: Vec<(Kind, u64, Preview)>,
 }
 
 impl Look {
@@ -372,23 +374,18 @@ impl Look {
     }
 
     /// The ghost of piece `index` and its copies, made again if the piece, the mirror, the radial
-    /// copies or its group's own copies (`copies`) changed.
-    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3], radial: Radial, copies: Repeat) -> Option<&Preview> {
+    /// copies, its group's own copies (`copies`) or how its group is bent (`bent`) changed.
+    fn ghost(&mut self, index: usize, piece: &Piece, mirror: [bool; 3], radial: Radial, copies: Repeat, bent: Option<Bent>) -> Option<&Preview> {
         if self.ghosts.len() <= index {
             self.ghosts.resize_with(index + 1, || None);
         }
-        let stale = !matches!(&self.ghosts[index], Some((made, m, r, c, _)) if made == piece && *m == mirror && *r == radial && *c == copies);
+        let stale = !matches!(&self.ghosts[index], Some((made, m, r, c, b, _)) if made == piece && *m == mirror && *r == radial && *c == copies && *b == bent);
         if stale {
             let cell = (piece.half.max_element() * 2.0 / GHOST_DETAIL).max(1e-4);
             let grow = piece.half.max_element() * GHOST_GROW;
-            // In a group of its own that is copied as its group is, so every copy has its ghost.
-            let alone = Build {
-                pieces: vec![Piece { mode: Mode::Add, shown: true, blend: 0.0, half: piece.half + Vec3::splat(grow), group: 1, ..*piece }],
-                groups: vec![Group { blend: 0.0, repeat: copies, ..Group::new(1) }],
-                mirror,
-                radial,
-                ..Build::default()
-            };
+            // In a group of its own that is copied as its group is, so every copy has its ghost,
+            // and bent as its group is.
+            let alone = crate::bend::alone(Piece { half: piece.half + Vec3::splat(grow), ..*piece }, mirror, radial, copies, bent);
             // The piece on its own, and its twins, as one solid: what the field sees of it.
             // A little larger than the piece, so a ghost over the build's own surface (the selected
             // shape when it adds, a cutter's cut face) shows over it instead of flickering through it.
@@ -396,9 +393,9 @@ impl Look {
             if let Ok(surface) = alone.surface(cell) {
                 preview.set_parts(preview_data(surface));
             }
-            self.ghosts[index] = Some((*piece, mirror, radial, copies, preview));
+            self.ghosts[index] = Some((*piece, mirror, radial, copies, bent, preview));
         }
-        self.ghosts[index].as_ref().map(|(_, _, _, _, preview)| preview)
+        self.ghosts[index].as_ref().map(|(.., preview)| preview)
     }
 
     /// Draws the ghosts of the build's cutters and overlaps, and of the picked shapes (`picked`), at
@@ -423,7 +420,8 @@ impl Look {
                 }
             };
             let copies = group.map_or(Repeat::default(), |group| group.repeat);
-            if let Some(ghost) = self.ghost(index, piece, build.mirror, build.radial, copies) {
+            let bent = group.filter(|group| group.deform.is_on()).and_then(|group| crate::bend::bent(build, group));
+            if let Some(ghost) = self.ghost(index, piece, build.mirror, build.radial, copies, bent) {
                 draw.instances(ghost, Style::shell(color), &[matrix]);
             }
         }
@@ -431,16 +429,18 @@ impl Look {
 
     /// Draws the shape a tile is about to place: `kind`, with largest half size `radius`, at
     /// `centre` (in the build's space).
-    pub fn draw_placing(&mut self, draw: &mut Draw, kind: Kind, centre: Vec3, radius: f32, turn: glam::Quat, matrix: Mat4) {
-        if !self.unit.iter().any(|(k, _)| *k == kind) {
-            let piece = Piece { half: crate::shapes::unit_half(kind), ..Piece::new(kind) };
+    pub fn draw_placing(&mut self, draw: &mut Draw, kind: Kind, stamp: u64, centre: Vec3, radius: f32, turn: glam::Quat, matrix: Mat4) {
+        if !self.unit.iter().any(|(k, s, _)| *k == kind && *s == stamp) {
+            let piece = Piece { half: crate::shapes::unit_half_of(kind, stamp), sculpt: stamp, ..Piece::new(kind) };
             let mut preview = Preview::new();
             if let Ok(surface) = piece.surface(2.0 / GHOST_DETAIL) {
                 preview.set_parts(preview_data(surface));
             }
-            self.unit.push((kind, preview));
+            // One stamp's ghost is kept at a time: the one that is armed.
+            self.unit.retain(|(k, _, _)| *k != Kind::Stamp || kind != Kind::Stamp);
+            self.unit.push((kind, stamp, preview));
         }
-        let Some((_, preview)) = self.unit.iter().find(|(k, _)| *k == kind) else { return };
+        let Some((_, _, preview)) = self.unit.iter().find(|(k, s, _)| *k == kind && *s == stamp) else { return };
         let at = matrix * Mat4::from_scale_rotation_translation(Vec3::splat(radius.max(1e-4)), turn, centre);
         draw.instances(preview, Style::shell(PLACE_GHOST), &[at]);
     }

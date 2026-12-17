@@ -100,6 +100,12 @@ pub use live::{Symmetry, TubeState};
 pub use tool::TubeTool;
 pub use types::{CapStyle, ControlPoint, Kind, Sample, Tip, TubePoint, TubeSettings};
 
+const FUSE_LABEL: &str = "Fuse to Model";
+
+fn separate_label(count: usize) -> &'static str {
+    if count == 1 { "Create Separate Object" } else { "Create Separate Objects" }
+}
+
 /// The tool, ready to register with the app.
 pub fn tool() -> Box<dyn Tool> {
     Box::new(TubeTool::default())
@@ -215,11 +221,11 @@ impl Tool for TubeTool {
     /// counts; see [`TubeTool::unmerged`] for which a new scene costs.
     fn scaffold_at_risk(&self, loss: Loss) -> Option<String> {
         let kind = self.kind();
-        match self.unmerged(loss) {
-            0 => None,
-            1 => Some(format!("1 unmerged {} (Merge or Keep Separate first)", kind.one())),
-            count => Some(format!("{count} unmerged {} (Merge or Keep Separate first)", kind.many())),
-        }
+        let count = self.unmerged(loss);
+        (count > 0).then(|| {
+            let word = if count == 1 { kind.one() } else { kind.many() };
+            format!("{count} unmerged {word} ({FUSE_LABEL} or {} first)", separate_label(self.tube_count()))
+        })
     }
 
     /// A file keeps nothing of this tool's. What matters here is how the

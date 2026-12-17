@@ -259,6 +259,7 @@ impl Running {
         opts.lens = kept.lens();
         opts.snap = kept.snap();
         opts.pair_move = kept.pair_move;
+        opts.tablet.on = kept.tablet_mode;
         self.doc.camera.set_lens(opts.lens);
         // The shortcuts: the library's brushes and the tools first, then the changes on top.
         super::keys::refresh(&mut self.doc);
@@ -321,6 +322,7 @@ impl Running {
             snap_turn: opts.snap.angle.to_degrees(),
             snap_size: opts.snap.size,
             pair_move: opts.pair_move,
+            tablet_mode: opts.tablet.on,
         }
     }
 

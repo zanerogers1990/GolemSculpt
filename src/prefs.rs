@@ -833,6 +833,8 @@ pub struct Prefs {
     pub snap_size: f32,
     /// Move pairs together (from 2026-12-05; a file from before has it on).
     pub pair_move: bool,
+    /// Tablet Mode (ui/tablet.rs; from 2026-12-08, a file from before has it off).
+    pub tablet_mode: bool,
 }
 
 impl Default for Prefs {
@@ -874,6 +876,7 @@ impl Default for Prefs {
             snap_turn: opts.snap.angle.to_degrees(),
             snap_size: opts.snap.size,
             pair_move: opts.pair_move,
+            tablet_mode: opts.tablet.on,
         }
     }
 }

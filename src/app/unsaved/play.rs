@@ -124,7 +124,7 @@ impl Running {
         self.tools_demo("tube");
         // The demo sets the object's symmetry for its picture, which is a change of its own.
         self.lost_save(file);
-        let tube = vec!["1 unmerged tube (Merge or Keep Separate first)".to_owned()];
+        let tube = vec!["1 unmerged tube (Fuse to Model or Create Separate Object first)".to_owned()];
         say("a live tube on a saved scene: closing asks, and names it", self.closing() == Some((false, tube.clone())));
         self.tools_leave();
         say("put away, the tube is still named", self.closing() == Some((false, tube.clone())));

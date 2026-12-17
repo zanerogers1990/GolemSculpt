@@ -104,6 +104,13 @@ fn interface(ui: &mut egui::Ui, o: &mut Options, tips: bool) {
             }
         });
         theme::hint(ui, "Ctrl + = and Ctrl + - also work.");
+        let mut tablet = o.tablet.on;
+        let label = if tablet { "Tablet Mode: On" } else { "Tablet Mode: Off" };
+        let help = "Lay the interface out for fingers and a pen with no keyboard, as on a tablet: big Size and Strength bars and the Smooth, Sub, Mask, Undo and Redo buttons down the left, the brushes down the right. Its Desktop button comes back here.";
+        if tip(theme::checkbox(ui, &mut tablet, label, ACCENT()), tips, help).changed() {
+            o.tablet.leave();
+            o.tablet.on = tablet;
+        }
         let label = if o.tooltips { "Tooltips: On" } else { "Tooltips: Off" };
         tip(theme::checkbox(ui, &mut o.tooltips, label, ACCENT()), tips, "Say what a button does when the pointer rests on it.");
         sculpt_toolkit::translate::picker(ui, &mut o.tooltip_language, tips);

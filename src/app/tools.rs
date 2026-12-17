@@ -35,6 +35,7 @@ mod files;
 fn registry() -> Vec<Box<dyn kit::Tool>> {
     vec![
         sculpt_measure::tool(),
+        sculpt_body::tool(),
         sculpt_tube::tool(),
         sculpt_tube::muscle(),
         sculpt_tube::strap(),
@@ -47,6 +48,7 @@ fn registry() -> Vec<Box<dyn kit::Tool>> {
         sculpt_region::trim(),
         sculpt_region::split(),
         sculpt_keys::tool(),
+        sculpt_mold::tool(),
         sculpt_region::extract(),
         sculpt_maskfit::tool(),
     ]
@@ -156,6 +158,13 @@ impl Tools {
     /// Which tool is up, given the app's own tool setting.
     pub fn active(&self, tool: Tool) -> Option<usize> {
         self.active.filter(|_| tool == Tool::Plugin)
+    }
+
+    /// Tools whose controls lead their panel and whose exit opens the Brush tab.
+    pub fn active_with_brush_return(&self, tool: Tool) -> Option<(usize, kit::Info)> {
+        let index = self.active(tool)?;
+        let info = self.info(index)?;
+        matches!(info.id, "tube" | "muscle" | "strap" | "lathe" | "array" | "body").then_some((index, info))
     }
 
     /// The interface asks for a tool: brought up if it is not, put away if
@@ -884,6 +893,9 @@ impl Running {
     /// Puts the hosted tool away and goes back to sculpting.
     pub(super) fn tools_leave(&mut self) {
         if self.doc.tool == Tool::Plugin {
+            if self.doc.tools.active_with_brush_return(self.doc.tool).is_some() {
+                self.doc.opts.tabs.sculpt = crate::ui::tabs::Sculpt::Brush;
+            }
             self.set_tool(Tool::Sculpt);
         }
         self.tools_sync();

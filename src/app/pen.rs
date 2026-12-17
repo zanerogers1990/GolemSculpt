@@ -65,9 +65,9 @@ pub(super) fn touched(input: &mut Input, meter: &mut PenMeter, touch: &Touch) ->
             Step::Press(input.pen_pressure)
         }
         TouchPhase::Started | TouchPhase::Moved if ours => {
-            input.pen_pressure = force;
-            meter.moved(force);
-            Step::Move(force)
+            let pressure = meter.tip_moved(force);
+            input.pen_pressure = pressure;
+            Step::Move(pressure)
         }
         TouchPhase::Started | TouchPhase::Moved => {
             input.pen_pressure = force;
@@ -189,10 +189,23 @@ fn stroke_timing(step: Step, now: f64, at: Vec2) {
 impl Running {
     /// A touch event from the window: the pen, or a finger.
     pub(super) fn on_touch(&mut self, touch: &Touch) {
-        // A finger steers the view and never draws (app/fingers.rs).
+        // A finger on a handle (the gizmo's) moves it as the pen would (app/tablet.rs).
+        if self.finger_grab(touch) {
+            return;
+        }
+        // Elsewhere a finger steers the view and never draws (app/fingers.rs).
         if self.finger_touch(touch) {
             return;
         }
+        // With a tool up in Tablet Mode, the pen held still is a right-click (app/tablet.rs).
+        if self.tablet_hold(touch) {
+            return;
+        }
+        self.pen_touch(touch);
+    }
+
+    /// The pen's touch, as the brush and the tools have it.
+    pub(super) fn pen_touch(&mut self, touch: &Touch) {
         let pos = Vec2::new(touch.location.x as f32, touch.location.y as f32);
         let step = touched(&mut self.input, &mut self.doc.sculptor.pen_meter, touch);
         let now = self.time();
@@ -252,7 +265,7 @@ mod tests {
         let steps = feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (400.0, 300.0), None)]);
         assert_eq!(steps, [Step::Press(None)], "it opens as a mouse would: full strength, full size");
         assert_eq!((input.pointer, input.pen_down, input.pen_touch), (Vec2::new(400.0, 300.0), true, Some(PEN)));
-        assert_eq!(meter, PenMeter { seen: false, known: false, now: None, wintab: false, wintab_tablet: false });
+        assert_eq!(meter, PenMeter::default());
 
         // Pressure arrives mid-stroke: it is a pen, and is from here on.
         let steps = feed(&mut input, &mut meter, &[touch(TouchPhase::Moved, PEN, (410.0, 300.0), Some(0.4))]);
@@ -275,6 +288,30 @@ mod tests {
         let steps = feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (500.0, 300.0), Some(0.25))]);
         assert_eq!(steps, [Step::Press(Some(0.25))]);
     }
+
+    #[test]
+    fn a_pen_without_pressure_still_sculpts_after_one_with_pressure_was_used() {
+        let (mut input, mut meter) = (Input::default(), PenMeter { known: true, ..PenMeter::default() });
+        // The first stroke opens at a guessed no-pressure, as a light pen's would.
+        assert_eq!(feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (400.0, 300.0), None)]), [Step::Press(Some(0.0))]);
+        let moves: Vec<Touch> = (1..=8).map(|i| touch(TouchPhase::Moved, PEN, (400.0 + i as f64, 300.0), None)).collect();
+        let steps = feed(&mut input, &mut meter, &moves);
+        // No pressure ever comes: the stroke goes on at full pressure.
+        assert_eq!(steps[..GUESS_POINTS_FOR_TEST], [Step::Move(None); GUESS_POINTS_FOR_TEST]);
+        assert_eq!(steps[GUESS_POINTS_FOR_TEST..], [Step::Move(Some(1.0)); 8 - GUESS_POINTS_FOR_TEST]);
+        feed(&mut input, &mut meter, &[touch(TouchPhase::Ended, PEN, (410.0, 300.0), None)]);
+        // The next stroke draws as a mouse's from its first point.
+        assert_eq!(feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (500.0, 300.0), None)]), [Step::Press(None)]);
+        feed(&mut input, &mut meter, &[touch(TouchPhase::Ended, PEN, (500.0, 300.0), None)]);
+        // Until a pen reports pressure again.
+        feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (500.0, 300.0), Some(0.3))]);
+        feed(&mut input, &mut meter, &[touch(TouchPhase::Ended, PEN, (500.0, 300.0), None)]);
+        assert_eq!(feed(&mut input, &mut meter, &[touch(TouchPhase::Started, PEN, (500.0, 300.0), None)]), [Step::Press(Some(0.0))]);
+    }
+
+    /// Moves a guessed stroke goes without pressure before it draws at full:
+    /// six points with the press.
+    const GUESS_POINTS_FOR_TEST: usize = 5;
 
     #[test]
     fn a_second_touch_mid_stroke_neither_takes_the_stroke_nor_ends_it() {

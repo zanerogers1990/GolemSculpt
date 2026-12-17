@@ -394,6 +394,7 @@ impl Material {
                 s.pattern_size = fit(s.pattern_size, 0.25, 3.0, 1.0);
                 s.gloss = fit(s.gloss, 0.0, 2.0, 1.0);
                 s.seed = unit(s.seed, 0.0);
+                s.weathering = fit(s.weathering, 0.0, 2.0, 1.0);
             }
             Settings::Resin(s) => {
                 s.clarity = fit(s.clarity, 0.1, 4.0, 1.0);
@@ -407,6 +408,7 @@ impl Material {
                 s.recess = fit(s.recess, 0.0, 2.0, 1.0);
                 s.detail = fit(s.detail, 0.25, 3.0, 1.0);
                 s.grain = fit(s.grain, 0.0, 3.0, 1.0);
+                s.tool_marks = fit(s.tool_marks, 0.0, 2.0, 1.0);
             }
             Settings::Wood(s) => {
                 s.axis = s.axis.clamp(0, 2);
@@ -418,6 +420,7 @@ impl Material {
                 s.sheen = fit(s.sheen, 0.0, 2.0, 1.0);
                 s.cracks = fit(s.cracks, 0.0, 2.0, 1.0);
                 s.seed = unit(s.seed, 0.0);
+                s.weathering = fit(s.weathering, 0.0, 2.0, 1.0);
             }
             Settings::Glow(g) => {
                 let s = &mut g.glow;

@@ -276,6 +276,81 @@ fn perturb_normal(normal: vec3<f32>, p: vec3<f32>, strength: f32) -> vec3<f32> {
     return normalize(n - (grad - n * dot(grad, n)) * strength);
 }
 
+// ---- the detail volume ------------------------------------------------------
+//
+// Ready-made surface detail (render/detail.rs): a block of it that repeats
+// in every direction, read at a place in it (1 across is the whole block) and
+// at a size (0 the full one; each next one half as fine, so detail smaller
+// than a pixel reads as its average and does not shimmer). One read gives
+// four kinds at once, each 0..1: clouds (r, average 0.5), smooth bumps (g,
+// average 0.5), cells (b: 0 at the middle of a pit, 1 far from any) and
+// scratches (a: 0 none, up to 1 on a deep one).
+@group(0) @binding(20) var detail_tex: texture_3d<f32>;
+@group(0) @binding(21) var detail_smp: sampler;
+
+// Texels along the volume's side, and its smallest size.
+const DETAIL_SIDE: f32 = 128.0;
+const DETAIL_LEVELS: f32 = 7.0;
+
+// Turns that take a layer of detail off the object's axes and off the other
+// layer's, so the block's repeats never line up with a flat face or with each
+// other.
+const DETAIL_TURN_A: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(0.36, -0.80, 0.48), vec3<f32>(0.48, 0.60, 0.64), vec3<f32>(-0.80, 0.00, 0.60));
+const DETAIL_TURN_B: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(0.6666667, -0.6666667, 0.3333333), vec3<f32>(0.6666667, 0.3333333, -0.6666667),
+    vec3<f32>(0.3333333, 0.6666667, 0.6666667));
+
+// The size of the volume to read where one pixel covers `footprint` of it
+// (as a fraction of the whole block).
+fn detail_level(footprint: f32) -> f32 {
+    return clamp(log2(max(footprint * DETAIL_SIDE, 1e-6)), 0.0, DETAIL_LEVELS);
+}
+
+fn detail_read(q: vec3<f32>, level: f32) -> vec4<f32> {
+    return textureSampleLevel(detail_tex, detail_smp, q, level);
+}
+
+// Four reads a texel apart: the detail at a point and one step on along each
+// axis, for the slope of a height built from it. `step` is how far apart
+// they are, in full-size texels.
+struct DetailTaps {
+    at: vec4<f32>,
+    x: vec4<f32>,
+    y: vec4<f32>,
+    z: vec4<f32>,
+    step: f32,
+};
+
+fn detail_taps(q: vec3<f32>, level: f32) -> DetailTaps {
+    var t: DetailTaps;
+    t.step = exp2(level);
+    let e = t.step / DETAIL_SIDE;
+    t.at = detail_read(q, level);
+    t.x = detail_read(q + vec3<f32>(e, 0.0, 0.0), level);
+    t.y = detail_read(q + vec3<f32>(0.0, e, 0.0), level);
+    t.z = detail_read(q + vec3<f32>(0.0, 0.0, e), level);
+    return t;
+}
+
+// The normal `n` bumped by a height known at four taps (`h`: at the point,
+// then a step on along x, y and z), in full-size texels, so a height that
+// climbs one texel per texel leans the normal 45 degrees. `turn` is the turn
+// the taps were read through.
+fn detail_normal(s: Surface, n_in: vec3<f32>, turn: mat3x3<f32>, step: f32, h: vec4<f32>) -> vec3<f32> {
+    let slope = transpose(turn) * ((h.yzw - h.x) / step);
+    let grad = s.mx * (slope.x / s.scale.x) + s.my * (slope.y / s.scale.y) + s.mz * (slope.z / s.scale.z);
+    let n = normalize(n_in);
+    return normalize(n - (grad - n * dot(grad, n)));
+}
+
+// How deep into a pit a point is (0 outside, 1 at its middle), from the
+// volume's cells.
+fn detail_pit(cells: f32) -> f32 {
+    let d = saturate(1.0 - cells / 0.22);
+    return d * d * (3.0 - 2.0 * d);
+}
+
 // ---- lighting -------------------------------------------------------------
 
 // What a finish reads of the pixel it shades.
@@ -1540,6 +1615,12 @@ fn finish_plastic(s: Surface, params: FinishParams) -> MaterialSample {
 // and what sells them is where each ends up: bare metal polished bright on
 // the raised edges, a coat in broad patches thickest in the recesses, and a
 // dark wash pooled in the deepest ones.
+//
+// What makes them read as metal and not as paint is the fine detail over
+// that (the detail volume): a coat that ends in a chipped, frayed edge, not
+// an airbrushed fade, with a little thickness to it; shine that is never
+// even, dulled in smudges and cut by fine scratches; pits and blooms in the
+// corrosion; and runs where the weather has carried it down the piece.
 
 // -1 (deep recess) .. +1 (sharp ridge), from the mesh's own curvature, so it
 // stays where it is as the camera moves. `detail` rescales it: how much
@@ -1551,12 +1632,36 @@ fn surface_convexity(curv: f32, detail: f32) -> f32 {
     return x / (1.0 + abs(x));
 }
 
+// How much of a point is coated: `cover` is how much of the neighbourhood is
+// (0..1), and the point is coated if that reaches its own threshold, `broad`
+// shifted by the fine clouds `r`. Thresholds are spread evenly over 0..1, so
+// a neighbourhood half covered is half coated points and half bare ones.
+// `chipping` is how sharp the edge between them is: a crust that has flaked
+// off whole (1), or a film that thins out in soft mottles (0).
+fn metal_coated(cover: f32, broad: f32, r: f32, chipping: f32) -> f32 {
+    let edge = mix(0.3, 0.05, saturate(chipping));
+    return smoothstep(-edge, edge, cover * (1.0 + 2.0 * edge) - edge - saturate(broad + (r - 0.5) * 1.0));
+}
+
+// The surface's height at one tap of the fine detail, in texels: the grain,
+// the coat's own thickness where the tap is coated, pits in the coat and
+// scratches in the bare metal. x grain, y coat thickness, z pits, w scratches.
+fn metal_height(tap: vec4<f32>, depths: vec4<f32>, cover: f32, broad: f32, chipping: f32, mottled: f32) -> f32 {
+    let coated = mix(cover, metal_coated(cover, broad, tap.r, chipping), mottled);
+    let pit = detail_pit(tap.b);
+    return tap.g * depths.x * mix(0.25, 1.0, coated)
+        + coated * (depths.y - pit * depths.z)
+        - tap.a * depths.w * (1.0 - coated);
+}
+
 // v[0] the bare metal's colour, v[1] and v[2] the coat's two colours, v[3]
 // the wash's, v[4] the pattern's offset; v[5] x metal smoothness, y metal
 // metallic, z coat metallic, w coat smoothness; v[6] x wash, y coverage,
 // z edge wear, w patch size; v[7] x patch contrast, y patch amount, z coat
 // follows recesses, w grain size; v[8] x grain, y detail, z patch breakup,
-// w sparkle; v[9] x undulation, y its size; v[10] burnish, grime, oxidation, heat tint.
+// w sparkle; v[9] x undulation, y its size, z weathering (0 none, 1 as the
+// preset has it, up to 2), w scratches; v[10] x smudges, y pitting, z runs,
+// w chipping; v[11] burnish, grime, oxidation, heat tint.
 fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
     let metal_color_in = params.v[0];
     let coat_a = params.v[1];
@@ -1568,46 +1673,104 @@ fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
     let metal_p2 = params.v[7];
     let metal_p3 = params.v[8];
     let metal_p4 = params.v[9];
+    let metal_p5 = params.v[10];
     var n = s.n;
     let p = s.p;
     let cv = surface_convexity(s.curv, metal_p3.y);
+    let fine = metal_p4.z;
     // The offset slides the model through the noise, moving every blotch.
     let patch_p = p / max(metal_p1.w, 1e-5) + metal_offset.xyz;
     var patches = fbm(patch_p);
     let tint = fbm(patch_p * 2.7 + 41.7);
-    // Grain finer than a pixel is only shimmer: fade it out as it gets there.
     let grain_size = max(metal_p2.w, 1e-6);
+    // Grain finer than a pixel is only shimmer: fade it out as it gets there.
     let grain_lod = saturate(1.5 - s.footprint / grain_size);
-    let grain = value_noise(p / grain_size + 7.3);
+
+    // Two layers of the detail volume. The broad one, a block 48 grains
+    // across read once: what frays the patches, smudges the shine and lays
+    // the long scratches. The fine one, 12 grains across and read at four
+    // taps for its slope: the grain itself, pits and hairline scratches.
+    let broad_span = grain_size * 48.0;
+    let broad_level = detail_level(s.footprint / broad_span);
+    let broad = detail_read(DETAIL_TURN_A * (p / broad_span) + metal_offset.xyz * 0.37, broad_level);
+    let fine_span = grain_size * 12.0;
+    let taps = detail_taps(DETAIL_TURN_B * (p / fine_span) + metal_offset.zxy * 0.61, detail_level(s.footprint / fine_span));
+    let grain = taps.at.g;
+    // How much of the broad layer's contrast is left at the size it is read
+    // at: the fine detail built on it eases out as the piece gets small.
+    let detailed = saturate(fine) * saturate(1.0 - broad_level / 5.0);
+
     let breakup = metal_p3.z;
     if (breakup > 0.001) {
         // Etched steel goes dull in lacy clusters, not soft blobs.
-        patches += ((fbm(patch_p * 3.7 + 11.3) - 0.5) + (grain - 0.5) * 0.4 * grain_lod) * breakup;
+        patches += ((broad.r - 0.5) * 1.3 + (grain - 0.5) * 0.4 * grain_lod) * breakup;
     }
 
-    // Worn to bare metal along the ridges, broken up by the patches.
-    let wear = saturate(smoothstep(0.1, 0.55, cv) * metal_p1.z * (0.55 + 0.9 * patches));
+    // Runs: detail stretched twenty times down the object's upright, where
+    // the weather has washed the coat down the piece.
+    let runs = metal_p5.z * fine;
+    var run = 0.0;
+    if (runs > 0.001) {
+        let run_span = grain_size * 30.0;
+        let q = vec3<f32>(p.x, p.y * 0.05, p.z) / run_span + metal_offset.yzx * 0.23;
+        run = (detail_read(q, detail_level(s.footprint / run_span)).r - 0.5) * 2.0 * runs;
+    }
+
+    // Scratches: the long ones of the broad layer and the fine one's
+    // hairlines, which show when the view comes close.
+    let scratch = saturate(smoothstep(0.15, 0.9, broad.a) + taps.at.a * 0.5) * metal_p4.w * fine;
+
+    // Worn to bare metal along the ridges, broken up by the patches: how
+    // much of each neighbourhood, and then point by point, chipped along the
+    // fine detail and opened up along the scratches.
+    let wear_soft = saturate(smoothstep(0.1, 0.55, cv) * metal_p1.z * (0.55 + 0.9 * patches));
+    let chipped = detailed * metal_p5.w;
+    let wear_at = saturate(0.5 + (broad.g - 0.5) * 1.3 + (taps.at.r - 0.5) * 1.0 - scratch * 0.5);
+    let wear = mix(wear_soft, smoothstep(-0.05, 0.05, wear_soft * 1.1 - 0.05 - wear_at), max(chipped, 0.5 * detailed));
     // The coat covers wherever the patch noise sits under the coverage
     // level, and recesses hold more of it than raised areas.
-    let coat_level = metal_p1.y - cv * metal_p2.z;
+    let coat_level = metal_p1.y - cv * metal_p2.z + run * 0.12;
     let patch_level = mix(0.5, patches, metal_p2.y);
-    let coat = saturate((coat_level - patch_level) * metal_p2.x + 0.5) * (1.0 - wear);
-    let wash = smoothstep(0.03, 0.6, -cv) * metal_p1.x;
+    let cover = saturate((coat_level - patch_level) * metal_p2.x + 0.5);
+    let cover_at = 0.5 + (broad.r - 0.5) * 1.3;
+    let mottled = detailed * saturate(metal_p5.w);
+    var coat = mix(cover, metal_coated(cover, cover_at, taps.at.r, metal_p5.w), mottled);
+    // A scratch goes through the coat to the metal under it.
+    coat *= (1.0 - wear) * (1.0 - 0.5 * scratch * chipped);
+    let wash = saturate(smoothstep(0.03, 0.6, -cv) * metal_p1.x * (1.0 + (broad.r - 0.5) * 0.5 * detailed));
 
-    var coat_color = mix(coat_a.rgb, coat_b.rgb, saturate((tint - 0.5) * 2.5 + 0.5 - cv * 0.5));
+    // The coat: its two colours by the broad drift, the clouds and the
+    // runs, darker in the blooms of its pitting and the pits themselves.
+    let pitting = metal_p5.y * fine;
+    let bloom = (1.0 - smoothstep(0.05, 0.5, broad.b)) * saturate(pitting) * detailed;
+    let pit = detail_pit(taps.at.b) * pitting * grain_lod;
+    var coat_color = mix(coat_a.rgb, coat_b.rgb,
+        saturate((tint - 0.5) * 2.5 + 0.5 - cv * 0.5 + (broad.r - 0.5) * 0.7 * detailed + run * 0.4));
     coat_color *= mix(1.0, mix(0.7, 1.2, grain), metal_p3.x * grain_lod);
+    coat_color *= (1.0 - 0.45 * bloom) * (1.0 - 0.3 * pit) * (1.0 + run * 0.25)
+        * (1.0 + (taps.at.r - 0.5) * 0.5 * saturate(pitting) * grain_lod);
+    var coat_smoothness = metal_p0.w * (1.0 + (broad.r - 0.5) * 0.7 * detailed) * (1.0 - 0.5 * pit);
+
+    // The bare metal: never one even shine. Rubbed brighter on the ridges,
+    // dulled and a touch darker in smudges, and rough along each scratch.
     var metal_color = metal_color_in.rgb * mix(0.88, 1.08, tint);
     let sparkle = metal_p3.w;
     if (sparkle > 0.001) {
         // Fine bright specks: the tops of the grain left between pits.
         let sparkle_lod = saturate(1.5 - s.footprint * 2.0 / grain_size);
-        let speck = smoothstep(0.4, 0.9, value_noise(p / grain_size * 2.0 + 19.7));
+        let speck = smoothstep(0.5, 0.8, taps.at.r);
         metal_color *= mix(1.0, 0.82 + 0.6 * speck, sparkle * sparkle_lod);
     }
+    let smudge = smoothstep(0.4, 0.8, broad.g * 0.55 + broad.r * 0.45) * metal_p5.x * detailed;
+    metal_color *= 1.0 - 0.1 * smudge;
+    var metal_smoothness = metal_p0.x * (1.0 + 0.2 * smoothstep(0.05, 0.6, cv) * saturate(fine));
+    metal_smoothness *= (1.0 - 0.4 * smudge) * (1.0 - 0.45 * scratch);
 
     var albedo = mix(metal_color, coat_color, coat);
     var metallic = mix(metal_p0.y, metal_p0.z, coat);
-    var smoothness = mix(metal_p0.x, metal_p0.w, coat);
+    var smoothness = saturate(mix(metal_smoothness, coat_smoothness, coat));
+    // Grime gathers along the coat's edge, where it meets the metal.
+    albedo *= 1.0 - 0.3 * coat * (1.0 - coat) * 4.0 * chipped * (1.0 - wear);
     albedo = mix(albedo, wash_color.rgb, wash);
     metallic *= 1.0 - wash;
     smoothness *= 1.0 - 0.35 * wash;
@@ -1615,7 +1778,7 @@ fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
     // Reuse the finish's object-space pattern and smoothed mesh curvature.
     // Oxide lies on the temper colours, the high points rub clean, and
     // only the sheltered areas hold the last layer of dirt.
-    let ageing = params.v[10];
+    let ageing = params.v[11];
     if (any(ageing > vec4<f32>(0.0))) {
         let tooth = (grain - 0.5) * grain_lod;
         let ridge = smoothstep(0.025, 0.43, cv + 0.09 * tooth);
@@ -1657,10 +1820,15 @@ fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
         n = perturb_normal(n, ripple_p, undulation * 0.35);
         n = perturb_normal(n, ripple_p * 2.3 + 5.1, undulation * 0.2);
     }
-    // Pitted where coated, much less on the polished metal.
-    let bump = metal_p3.x * grain_lod * mix(0.25, 1.0, coat);
-    if (bump > 0.001) {
-        n = perturb_normal(n, p / grain_size, bump * 0.6);
+    // The fine relief: grain (pitted where coated, much less on the polished
+    // metal), the step up onto the coat, its pits and the scratches' grooves.
+    let depths = vec4<f32>(metal_p3.x * 3.0, 1.2 * chipped, 1.6 * pitting, 1.2 * metal_p4.w * fine) * grain_lod;
+    if (any(depths > vec4<f32>(0.001))) {
+        n = detail_normal(s, n, DETAIL_TURN_B, taps.step, vec4<f32>(
+            metal_height(taps.at, depths, cover, cover_at, metal_p5.w, mottled),
+            metal_height(taps.x, depths, cover, cover_at, metal_p5.w, mottled),
+            metal_height(taps.y, depths, cover, cover_at, metal_p5.w, mottled),
+            metal_height(taps.z, depths, cover, cover_at, metal_p5.w, mottled)));
     }
     var m = material(s, albedo);
     m.metallic = metallic;
@@ -1675,10 +1843,35 @@ fn finish_metal(s: Surface, params: FinishParams) -> MaterialSample {
 // Oil clay reads as clay rather than grey plastic through a satin sheen, a
 // thin wet highlight riding on it, light bleeding a little past the shadow
 // line, and recesses darker and richer than the flats.
+//
+// And as clay somebody has worked, not a casting of it, through what hands
+// and tools leave behind (the detail volume): a surface that is never quite
+// flat, rubbed darker and shinier in smears and left matte between them,
+// scraped paler along the grooves of a rake, with grit and the odd pinhole
+// in the body.
+
+// How far into a tool mark a point is (0 outside, 1 in the groove), from the
+// volume's scratches.
+fn clay_scrape(scratches: f32) -> f32 {
+    return smoothstep(0.15, 0.9, scratches);
+}
+
+// The surface's height at one tap of the broad detail, in texels: the lumps
+// modelling by hand leaves (x) and the grooves of the tool marks (y).
+fn clay_worked_height(tap: vec4<f32>, depths: vec2<f32>) -> f32 {
+    return (tap.g + tap.r) * 0.6 * depths.x - clay_scrape(tap.a) * depths.y;
+}
+
+// And at one tap of the fine detail: grit (x) and pinholes (y).
+fn clay_grit_height(tap: vec4<f32>, depths: vec2<f32>) -> f32 {
+    return tap.g * depths.x - detail_pit(tap.b) * depths.y;
+}
 
 // v[0] the clay's colour, v[1] the recesses', v[2] the scattered light's;
 // v[3] x smoothness, y wetness, z wet power, w subsurface; v[4] x recess,
-// y ridge, z mottle, w mottle size; v[5] x grain, y grain size, z detail.
+// y ridge, z mottle, w mottle size; v[5] x grain, y grain size, z detail,
+// w tool marks (0 none, 1 as the preset has them, up to 2); v[6] x smears,
+// y lumps, z rake, w pinholes.
 fn finish_clay(s: Surface, params: FinishParams) -> MaterialSample {
     let clay_color = params.v[0];
     let clay_recess = params.v[1];
@@ -1686,27 +1879,64 @@ fn finish_clay(s: Surface, params: FinishParams) -> MaterialSample {
     let clay_p0 = params.v[3];
     let clay_p1 = params.v[4];
     let clay_p2 = params.v[5];
+    let clay_p3 = params.v[6];
     var n = s.n;
     let p = s.p;
     let cv = surface_convexity(s.curv, clay_p2.z);
+    let grain_size = max(clay_p2.y, 1e-6);
+    // Grit finer than a pixel is only shimmer: fade it out as it gets there.
+    let grain_lod = saturate(1.5 - s.footprint / grain_size);
+
+    // Two layers of the detail volume, each read at four taps for its slope.
+    // The broad one, a block 64 grains across: the lumps, smears and tool
+    // marks. The fine one, 12 grains across: the grit and the pinholes.
+    let broad_span = grain_size * 64.0;
+    let broad_level = detail_level(s.footprint / broad_span);
+    let broad = detail_taps(DETAIL_TURN_A * (p / broad_span), broad_level);
+    let fine_span = grain_size * 12.0;
+    let fine = detail_taps(DETAIL_TURN_B * (p / fine_span), detail_level(s.footprint / fine_span));
+    // The marks ease out as the piece gets small enough to blur the broad
+    // layer away.
+    let marks = clay_p2.w * saturate(1.0 - broad_level / 5.0);
 
     // Clay is never one flat colour: a broad, faint drift in tone.
     let mottle = fbm(p / max(clay_p1.w, 1e-5));
     var albedo = clay_color.rgb * (1.0 + (mottle - 0.5) * 2.0 * clay_p1.z);
 
+    // Rubbed clay packs down darker and shinier; between the smears it stays
+    // open and matte. Scraped clay is paler and dull along the tool's teeth.
+    let rubbed = ((mottle - 0.5) * 1.2 + (broad.at.r - 0.5) * 1.6) * clay_p3.x * marks;
+    let scrape = saturate(clay_scrape(broad.at.a) * clay_p3.z * marks);
+    albedo *= (1.0 - 0.08 * rubbed) * (1.0 + 0.14 * scrape);
+
     let recess = saturate(smoothstep(0.0, 0.45, -cv) * clay_p1.x);
     let ridge = smoothstep(0.1, 0.6, cv) * clay_p1.y;
     albedo = mix(albedo, clay_recess.rgb, recess);
     albedo *= 1.0 + 0.25 * ridge;
-    let smoothness = saturate(clay_p0.x + 0.15 * ridge - 0.2 * recess);
+    let smoothness = saturate((clay_p0.x + 0.15 * ridge - 0.2 * recess) * (1.0 + 0.45 * rubbed) * (1.0 - 0.5 * scrape));
 
-    // Fine grit in the clay body, faded out before it is smaller than a pixel.
-    let grain_size = max(clay_p2.y, 1e-6);
-    let grain = clay_p2.x * saturate(1.5 - s.footprint / grain_size);
-    if (grain > 0.001) {
-        n = perturb_normal(n, p / grain_size, grain * 0.12);
-        let speck = value_noise(p / grain_size * 1.7 + 11.3);
-        albedo *= mix(1.0, mix(0.9, 1.06, speck), saturate(grain));
+    // Fine grit in the clay body, and pinholes where air was folded in.
+    let grit = clay_p2.x * grain_lod;
+    let pinholes = clay_p3.w * clay_p2.w * grain_lod;
+    albedo *= mix(1.0, mix(0.9, 1.06, fine.at.r), saturate(grit));
+    albedo *= 1.0 - 0.35 * saturate(detail_pit(fine.at.b) * pinholes);
+
+    // The relief: the worked surface first, then the grit on it.
+    let worked_depths = vec2<f32>(1.2 * clay_p3.y, 0.8 * clay_p3.z) * marks;
+    if (any(worked_depths > vec2<f32>(0.001))) {
+        n = detail_normal(s, n, DETAIL_TURN_A, broad.step, vec4<f32>(
+            clay_worked_height(broad.at, worked_depths),
+            clay_worked_height(broad.x, worked_depths),
+            clay_worked_height(broad.y, worked_depths),
+            clay_worked_height(broad.z, worked_depths)));
+    }
+    let grit_depths = vec2<f32>(3.0 * grit, 1.5 * pinholes);
+    if (any(grit_depths > vec2<f32>(0.001))) {
+        n = detail_normal(s, n, DETAIL_TURN_B, fine.step, vec4<f32>(
+            clay_grit_height(fine.at, grit_depths),
+            clay_grit_height(fine.x, grit_depths),
+            clay_grit_height(fine.y, grit_depths),
+            clay_grit_height(fine.z, grit_depths)));
     }
 
     var m = material(s, albedo);
@@ -1714,9 +1944,10 @@ fn finish_clay(s: Surface, params: FinishParams) -> MaterialSample {
     m.occlusion = 1.0 - 0.6 * recess;
     m.normal = n;
     // A thin wet highlight riding on the satin, thinning out in the
-    // recesses, where the tools did not drag it.
+    // recesses, where the tools did not drag it, brighter where the clay
+    // was rubbed and gone where it was scraped.
     m.sheen_power = clay_p0.z;
-    m.sheen_amount = clay_p0.y * (1.0 - 0.7 * recess);
+    m.sheen_amount = clay_p0.y * (1.0 - 0.7 * recess) * saturate(1.0 + 0.6 * rubbed) * (1.0 - 0.6 * scrape);
     // Scattered light gets a little past the terminator.
     m.scatter_color = clay_scatter.rgb * clay_p0.w;
     m.scatter_wrap = 0.5;
@@ -1732,11 +1963,33 @@ fn finish_clay(s: Surface, params: FinishParams) -> MaterialSample {
 // (rings are shells around a pith line through the model, so a long-grain
 // face shows flames and an end-grain face rings), grime settled dark into
 // the recesses with the edges rubbed back lighter, and a dull wax shine.
+//
+// What makes it wood under the hand and not a print of it is the fine detail
+// over that (the detail volume, stretched along the grain): fibres that stand
+// a little proud and fray each ring's edge, pores cut open as fine dark
+// dashes, and a colour that is never the same from one year's growth to the
+// next and drifts in long streaks down the log. And what age has done to the
+// finish: wax polished unevenly, scuffed through to paler wood, flecked with
+// dark specks.
 
-// Fibres: value noise stretched about 30x along the grain.
-fn wood_streak_height(q: vec3<f32>, a: vec3<f32>, u: vec3<f32>, w: vec3<f32>, streak_size: f32) -> f32 {
-    let s = vec3<f32>(dot(q, u), dot(q, w), dot(q, a) / 30.0) / streak_size;
-    return value_noise(s) * 0.65 + value_noise(s * 2.3 + 5.1) * 0.35;
+// How many times longer than wide the grain's detail is.
+const WOOD_STRETCH: f32 = 16.0;
+
+// How proud the fibres stand at one tap of the fibre detail, about 0.5: the
+// clouds' long streaks, lower where the bumps (the vessels) are.
+fn wood_fibre(tap: vec4<f32>) -> f32 {
+    return tap.r + (0.5 - tap.g) * 0.5;
+}
+
+// How open the grain is there: 0 closed, 1 the middle of a vessel.
+fn wood_pore(tap: vec4<f32>) -> f32 {
+    return smoothstep(0.66, 0.76, tap.g);
+}
+
+// The surface's height at one tap of the fibre detail, in texels: fibres
+// standing proud (x) and pores sunk (y).
+fn wood_grain_height(tap: vec4<f32>, depths: vec2<f32>) -> f32 {
+    return wood_fibre(tap) * depths.x - wood_pore(tap) * depths.y;
 }
 
 // v[0] earlywood's colour, v[1] latewood's, v[2] the worn edges', v[3] the
@@ -1744,7 +1997,9 @@ fn wood_streak_height(q: vec3<f32>, a: vec3<f32>, u: vec3<f32>, w: vec3<f32>, st
 // pith's place; v[7] x ring size, y ring contrast, z latewood fraction,
 // w wobble; v[8] x figure size, y streaks, z streak size, w pores; v[9]
 // x end grain, y patina, z wear, w smoothness; v[10] x wax, y wax power,
-// z subsurface, w checks; v[11] x detail.
+// z subsurface, w checks; v[11] x detail, y weathering (0 none, 1 as the
+// preset has it, up to 2), z figure, w open grain; v[12] x scuffs, y specks,
+// z uneven polish.
 fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     let wood_early = params.v[0];
     let wood_late = params.v[1];
@@ -1758,9 +2013,11 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     let wood_p2 = params.v[9];
     let wood_p3 = params.v[10];
     let wood_p4 = params.v[11];
+    let wood_p5 = params.v[12];
     var n = s.n;
     let p = s.p;
     let cv = surface_convexity(s.curv, wood_p4.x);
+    let figure = wood_p4.z;
 
     // The log's frame: `a` along the grain, (u, w) across it.
     let a = normalize(wood_axis.xyz);
@@ -1770,6 +2027,33 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     let along = dot(q, a);
     let radial = vec2<f32>(dot(q, u), dot(q, w));
     let radius = length(radial);
+
+    // The detail volume, three ways. The log's long streaks: a block 200
+    // streaks across and five times that along the grain. The fibres: a
+    // block 12 streaks across and sixteen times that along, read at four
+    // taps for its slope, and nudged sideways by the long streaks, so the
+    // grain wanders and the block's repeats never line up. And what age did,
+    // which follows no grain: a block 120 streaks across.
+    let streaks = wood_p1.y;
+    let streak_size = max(wood_p1.z, 1e-6);
+    // Fibres finer than a pixel are only shimmer: fade them out as they get there.
+    let streak_lod = saturate(1.5 - s.footprint / streak_size);
+    let long_span = streak_size * 200.0;
+    let long = detail_read(
+        vec3<f32>(radial.x * 0.8 + radial.y * 0.6, radial.y * 0.8 - radial.x * 0.6, along / 5.0) / long_span
+            + vec3<f32>(0.61, 0.23, 0.47),
+        detail_level(s.footprint / long_span));
+    let drift = long.r - 0.5;
+    let grain_turn = transpose(mat3x3<f32>(u, w, a / WOOD_STRETCH));
+    let fibre_span = streak_size * 12.0;
+    let fibres = detail_taps((grain_turn * q) / fibre_span + vec3<f32>(0.37, 0.11, 0.73)
+        + vec3<f32>(long.g - 0.5, drift, 0.0) * 1.5, detail_level(s.footprint / fibre_span));
+    let fibre = wood_fibre(fibres.at);
+    let age_span = streak_size * 120.0;
+    let age_level = detail_level(s.footprint / age_span);
+    let age = detail_read(DETAIL_TURN_A * (p / age_span), age_level);
+    // The weathering eases out as the piece gets small enough to blur it away.
+    let weathering = wood_p4.y * saturate(1.0 - age_level / 5.0);
 
     // Growth rings. A trunk is never a true cylinder: low-frequency noise
     // pushes the rings in and out, stretched along the axis so they stay
@@ -1781,6 +2065,8 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     var phase = (radius + wob * wood_p0.w * ring_size * 4.0) / ring_size;
     // Good years and lean years: ring widths vary.
     phase += value_noise(vec3<f32>(phase * 0.3, along / fig_size * 0.4, 7.7)) * 1.5;
+    // A year ends fibre by fibre, not along a ruled line.
+    phase += (fibres.at.r - 0.5) * 0.35 * figure * streak_lod;
     let t = fract(phase);
     // How far the phase moves across one pixel. Not `fwidth(phase)`: a
     // finish may run inside a branch (a painted material, chosen pixel by
@@ -1789,42 +2075,50 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     // way, in rings (the wobble and the uneven years are slow beside it).
     let outward = (u * radial.x + w * radial.y) / max(radius, 1e-6);
     let fw = surface_width(s, outward / ring_size);
-    // Earlywood eases into dark latewood, which stops dead at the next year.
-    var late = smoothstep(1.0 - sharp * 1.8, 1.0 - sharp * 0.3, t)
-        * (1.0 - smoothstep(1.0 - max(fw, 0.02), 1.0, t));
+    // Earlywood eases into dark latewood, which gives way to the next year
+    // over the last fifth of the ring: a carver's hardwoods show no ruled line
+    // there, as a pine would.
+    let year_end = smoothstep(1.0 - max(fw, 0.2), 1.0, t);
+    var late = smoothstep(1.0 - sharp * 1.8, 1.0 - sharp * 0.3, t) * (1.0 - year_end);
     // Once a pixel spans most of a ring, settle on the average.
     let ring_lod = saturate(1.3 - fw * 1.6);
     late = mix(sharp * 0.8, late, ring_lod);
     var wood = mix(wood_early.rgb, wood_late.rgb, saturate(late * wood_p0.y));
+    // No two years are one colour, and the log's own colour drifts in long
+    // streaks down the grain.
+    let year = floor(phase);
+    let year_tone = mix(hash13(vec3<f32>(year, 3.7, 9.1)), hash13(vec3<f32>(year + 1.0, 3.7, 9.1)), year_end) - 0.5;
+    wood *= 1.0 + (year_tone * 0.22 * ring_lod + drift * 0.5) * figure;
 
     // Fibres and pores, faded before they are smaller than a pixel.
-    let streaks = wood_p1.y;
-    let streak_size = max(wood_p1.z, 1e-6);
-    let streak_lod = saturate(1.5 - s.footprint / streak_size);
-    let streak = wood_streak_height(q, a, u, w, streak_size);
-    wood *= 1.0 + (streak - 0.5) * 0.7 * streaks * streak_lod;
-    let pores = wood_p1.w;
-    if (pores > 0.001) {
-        // Ring-porous: big vessels in the earlywood, cut open as dark dashes.
-        let ps = vec3<f32>(radial.x, radial.y, along / 6.0) / (streak_size * 0.6);
-        let pore = smoothstep(0.7, 0.82, value_noise(ps + 13.7)) * (1.0 - late)
-            * saturate(1.5 - s.footprint / (streak_size * 0.6));
-        wood *= 1.0 - 0.55 * saturate(pore * pores);
-    }
+    wood *= 1.0 + (fibre - 0.5) * 0.9 * streaks * streak_lod;
+    // Big vessels cut open as dark dashes, most of them in the first of each
+    // year's growth: the lines of pores that mark an oak's rings.
+    let spring = mix(0.3, 1.0 - smoothstep(0.12, 0.45, t), ring_lod);
+    let pores = wood_p1.w * mix(1.0 - late, spring, 0.7) * streak_lod;
+    let pore = saturate(wood_pore(fibres.at) * pores);
+    wood *= 1.0 - 0.6 * pore;
 
     // End grain drinks the finish and goes darker.
     let surface_s = normalize(to_object_normal(s, s.smooth_n) / s.scale);
     let end_grain = smoothstep(0.55, 0.95, abs(dot(surface_s, a))) * wood_p2.x;
     wood *= 1.0 - 0.35 * end_grain;
 
-    // Age: grime in the recesses, rubbed-back edges on the high points.
-    let wear_noise = fbm(p / fig_size * 3.0 + 23.1);
+    // Age: grime in the recesses, rubbed-back edges on the high points,
+    // neither with an airbrushed edge: each is broken up along the detail.
+    let wear_noise = saturate(0.5 + (age.g - 0.5) * 1.6 + (fibre - 0.5) * 0.6 * streak_lod);
     let wear = saturate(smoothstep(0.12, 0.55, cv) * wood_p2.z * (0.55 + 0.9 * wear_noise));
     // The worn colour keeps the figure: scaled by how light this bit of wood is.
     let wood_lum = luminance(wood) / max(luminance(wood_early.rgb), 1e-3);
     var albedo = mix(wood, wood_worn.rgb * wood_lum, wear);
-    let recess = saturate(smoothstep(0.0, 0.4, -cv) * wood_p2.y);
+    // Scuffs go through the finish to the paler wood under it.
+    let scuff = saturate(smoothstep(0.3, 0.95, age.a) * wood_p5.x * weathering);
+    albedo = mix(albedo, wood_worn.rgb * wood_lum, 0.35 * scuff);
+    let recess = saturate(smoothstep(0.0, 0.4, -cv) * wood_p2.y * (1.0 + (age.r - 0.5) * 0.8 * saturate(weathering)));
     albedo = mix(albedo, wood_recess.rgb, recess);
+    // Specks: the dark flecks an old finish collects.
+    let speck = detail_pit(age.b) * saturate(wood_p5.y * weathering);
+    albedo = mix(albedo, wood_recess.rgb, 0.7 * speck);
 
     // Checks: seasoning cracks, radial from the pith, running along the grain.
     var crack = 0.0;
@@ -1848,18 +2142,22 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     }
     albedo = mix(albedo, wood_recess.rgb * 0.5, crack);
 
-    let smoothness = saturate(wood_p2.w + 0.12 * wear - 0.3 * recess) * (1.0 - crack);
+    // The shine is never even: wax built up in some places and rubbed thin
+    // in others, dull along a scuff and in an open pore.
+    let polish = (age.r - 0.5) * 2.0 * wood_p5.z * weathering;
+    let smoothness = saturate((wood_p2.w + 0.12 * wear - 0.3 * recess)
+        * (1.0 + 0.35 * polish) * (1.0 - 0.4 * scuff) * (1.0 - 0.5 * pore)) * (1.0 - crack);
 
-    // Fibres raise the surface a hair, which breaks the sheen along the grain.
-    let bump = streaks * streak_lod;
-    if (bump > 0.001) {
-        let e = streak_size * 0.35;
-        let grad = vec3<f32>(
-            wood_streak_height(q + vec3<f32>(e, 0.0, 0.0), a, u, w, streak_size) - streak,
-            wood_streak_height(q + vec3<f32>(0.0, e, 0.0), a, u, w, streak_size) - streak,
-            wood_streak_height(q + vec3<f32>(0.0, 0.0, e), a, u, w, streak_size) - streak) / e;
-        let grad_ws = s.mx * (grad.x / s.scale.x) + s.my * (grad.y / s.scale.y) + s.mz * (grad.z / s.scale.z);
-        n = normalize(n - (grad_ws - n * dot(grad_ws, n)) * (bump * 0.05 * streak_size));
+    // Fibres raise the surface a hair and the pores are sunk in it, which
+    // breaks the sheen along the grain.
+    let open_grain = wood_p4.w * streak_lod;
+    let depths = vec2<f32>(2.5 * streaks, 2.0 * pores) * open_grain;
+    if (any(depths > vec2<f32>(0.001))) {
+        n = detail_normal(s, n, grain_turn, fibres.step, vec4<f32>(
+            wood_grain_height(fibres.at, depths),
+            wood_grain_height(fibres.x, depths),
+            wood_grain_height(fibres.y, depths),
+            wood_grain_height(fibres.z, depths)));
     }
 
     var m = material(s, albedo);
@@ -1869,7 +2167,8 @@ fn finish_wood(s: Surface, params: FinishParams) -> MaterialSample {
     // As the clay's wet film, but broad: rubbed wax is a soft glow. Wax
     // builds up where hands polish it and is dull with grime in the recesses.
     m.sheen_power = wood_p3.y;
-    m.sheen_amount = wood_p3.x * (1.0 - 0.8 * recess) * (0.7 + 0.6 * wear) * (1.0 - crack);
+    m.sheen_amount = wood_p3.x * (1.0 - 0.8 * recess) * (0.7 + 0.6 * wear) * (1.0 - crack)
+        * saturate(1.0 + 0.6 * polish) * (1.0 - 0.6 * scuff);
     m.scatter_color = wood_scatter.rgb * wood_p3.z * (1.0 - recess);
     m.scatter_wrap = 0.4;
     m.scatter_shadow = 0.6;

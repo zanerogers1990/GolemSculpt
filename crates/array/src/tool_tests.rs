@@ -1121,9 +1121,12 @@ fn the_panels_axis_buttons_make_real_buttons_and_remove_do_what_they_say() {
 }
 
 #[test]
-fn the_done_button_puts_the_tool_away() {
-    let (mut bench, mut tool, _) = circle();
+fn the_floating_panel_can_return_to_brush_with_the_array_live() {
+    let (mut bench, mut tool, object) = circle();
     let mut panel = Panel::new();
-    panel.click(&mut bench, &mut tool, "Done");
+    sculpt_toolkit::floating::float(&panel.ctx, "Array", egui::pos2(4.0, 4.0));
+    panel.run(&mut bench, &mut tool, vec![]);
+    panel.click(&mut bench, &mut tool, "Back to Brush");
     assert!(bench.finished);
+    assert!(tool.has_array(object));
 }

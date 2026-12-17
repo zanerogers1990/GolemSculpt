@@ -1,10 +1,11 @@
-//! The little drawing board in the panel where an Outline shape's outline, or a Turned shape's
-//! profile, is drawn: drag a corner to move it, tap an edge to put a corner there, double tap or
-//! right-click a corner to take it away. Ready-made outlines sit on buttons under it.
+//! The little drawing board in the panel where an Outline shape's outline, a Turned shape's
+//! profile or a Pipe's path is drawn: drag a corner to move it, tap an edge to put a corner there,
+//! double tap or right-click a corner to take it away; a path is carried on from its nearer end by
+//! a tap on an empty spot. Ready-made ones sit on buttons under it.
 
 use egui::{Align2, Color32, Pos2, Sense, Stroke, pos2, vec2};
 use glam::Vec2;
-use sculpt_solid::model::{MAX_POINTS, Outline, outline_presets};
+use sculpt_solid::model::{Drawing, MAX_POINTS, Outline, outline_presets};
 use sculpt_toolkit::theme::{self, ButtonStyle};
 use sculpt_toolkit::Ctx;
 
@@ -23,8 +24,10 @@ pub(crate) struct Drawn {
 }
 
 /// The board for `outline`. A turned shape's profile is drawn right of the dashed line it turns
-/// round, its mirror image faint on the left.
-pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool) -> Option<Drawn> {
+/// round, its mirror image faint on the left; a pipe's path is a line that is not closed, its start
+/// marked.
+pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, drawing: Drawing) -> Option<Drawn> {
+    let (turned, path) = (drawing == Drawing::Profile, drawing == Drawing::Path);
     let side = ui.available_width().min(280.0);
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
     let inner = rect.shrink(12.0);
@@ -42,7 +45,8 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
     let near_edge = |at: Pos2| -> Option<(usize, Vec2)> {
         let unit = to_unit(at);
         let mut best: Option<(usize, Vec2, f32)> = None;
-        for i in 0..points.len() {
+        // A path has no edge from its last point back to its first.
+        for i in 0..points.len() - path as usize {
             let (a, b) = (points[i], points[(i + 1) % points.len()]);
             let e = b - a;
             let t = ((unit - a).dot(e) / e.length_squared().max(1e-12)).clamp(0.0, 1.0);
@@ -86,7 +90,7 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
     let take_away = response.double_clicked() || response.secondary_clicked();
     if let Some(at) = response.interact_pointer_pos().filter(|_| take_away) {
         if let Some(i) = near_point(at) {
-            if points.len() > 3 {
+            if points.len() > drawing.fewest() {
                 let mut fewer = points.to_vec();
                 fewer.remove(i);
                 out = Some(Drawn { outline: Outline::new(&fewer), fresh: true });
@@ -100,6 +104,17 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
     {
         let mut more = points.to_vec();
         more.insert(i + 1, place(foot));
+        out = Some(Drawn { outline: Outline::new(&more), fresh: true });
+    } else if path
+        && response.clicked()
+        && let Some(at) = response.interact_pointer_pos()
+        && near_point(at).is_none()
+        && points.len() < MAX_POINTS
+    {
+        // A tap on an empty spot carries the path on to there, from whichever end is nearer.
+        let mut more = points.to_vec();
+        let spot = place(to_unit(at));
+        if nearer_the_start(points, spot) { more.insert(0, spot) } else { more.push(spot) }
         out = Some(Drawn { outline: Outline::new(&more), fresh: true });
     }
 
@@ -117,7 +132,9 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
     let shown: Vec<Vec2> = out.as_ref().map_or_else(|| points.to_vec(), |d| d.outline.points().to_vec());
     let ring = |pts: &[Vec2], color: Color32, width: f32| {
         let mut line: Vec<Pos2> = pts.iter().map(|q| to_screen(*q)).collect();
-        line.push(line[0]);
+        if !path {
+            line.push(line[0]);
+        }
         p.add(egui::Shape::line(line, Stroke::new(width, color)));
     };
     if turned {
@@ -132,24 +149,44 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
         let lit = held == Some(i) || (held.is_none() && hovered == Some(i));
         p.circle(to_screen(*q), if lit { 6.0 } else { 4.5 }, if lit { Color32::WHITE } else { ACCENT_SHAPES }, Stroke::new(1.0, Color32::BLACK));
     }
-    if held.is_none() && hovered.is_none()
-        && let Some((_, foot)) = pointer.and_then(near_edge)
-        && shown.len() < MAX_POINTS
-    {
-        p.circle_stroke(to_screen(foot), 4.5, Stroke::new(1.5, Color32::WHITE));
+    if held.is_none() && hovered.is_none() && shown.len() < MAX_POINTS {
+        if let Some((_, foot)) = pointer.and_then(near_edge) {
+            p.circle_stroke(to_screen(foot), 4.5, Stroke::new(1.5, Color32::WHITE));
+        } else if path
+            && let Some(at) = pointer.filter(|at| inner.expand(6.0).contains(*at))
+        {
+            // Where a tap would carry the path on to, and from which end.
+            let spot = place(to_unit(at));
+            let from = if nearer_the_start(&shown, spot) { shown[0] } else { shown[shown.len() - 1] };
+            p.add(egui::Shape::dashed_line(&[to_screen(from), to_screen(spot)], Stroke::new(1.5, Color32::from_white_alpha(110)), 5.0, 4.0));
+            p.circle_stroke(to_screen(spot), 4.5, Stroke::new(1.5, Color32::WHITE));
+        }
     }
     if turned {
         p.text(rect.left_bottom() + vec2(8.0, -4.0), Align2::LEFT_BOTTOM, "turns round the dashed line", theme::font(10.0), theme::HINT());
     }
-    let help = if turned {
-        "The shape's profile, turned round the dashed line to make it, as on a lathe. Drag a corner to move it; tap an edge to put a corner there; double tap or right-click a corner to take it away."
-    } else {
-        "The shape's outline, seen from above; it stands up as tall as the shape. Drag a corner to move it; tap an edge to put a corner there; double tap or right-click a corner to take it away."
+    if path {
+        // Which end the pipe starts at: a taper thins it towards the other.
+        let start = to_screen(shown[0]);
+        let below = start.y < rect.center().y;
+        let (offset, align) = if below { (vec2(0.0, 9.0), Align2::CENTER_TOP) } else { (vec2(0.0, -9.0), Align2::CENTER_BOTTOM) };
+        p.text(start + offset, align, "start", theme::font(10.0), theme::HINT());
+    }
+    let help = match drawing {
+        Drawing::Profile => {
+            "The shape's profile, turned round the dashed line to make it, as on a lathe. Drag a corner to move it; tap an edge to put a corner there; double tap or right-click a corner to take it away."
+        }
+        Drawing::Outline => {
+            "The shape's outline, seen from above; it stands up as tall as the shape. Drag a corner to move it; tap an edge to put a corner there; double tap or right-click a corner to take it away."
+        }
+        Drawing::Path => {
+            "The path the pipe follows, seen from above. Drag a point to move it; tap the line to put a point there; tap an empty spot to carry the path on from its nearer end; double tap or right-click a point to take it away."
+        }
     };
     theme::tip(response, cx.tips, help);
 
     // The ready-made ones.
-    let presets = outline_presets(turned);
+    let presets = outline_presets(drawing);
     let gap = 6.0;
     for row in presets.chunks(3) {
         ui.horizontal(|ui| {
@@ -167,6 +204,14 @@ pub(crate) fn board(ui: &mut egui::Ui, cx: &Ctx, outline: &Outline, turned: bool
     out
 }
 
+/// Whether `spot` is nearer the first point of a path than its last: the end a new point joins.
+fn nearer_the_start(points: &[Vec2], spot: Vec2) -> bool {
+    match (points.first(), points.last()) {
+        (Some(first), Some(last)) => first.distance_squared(spot) < last.distance_squared(spot),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,13 +221,21 @@ mod tests {
         let ctx = egui::Context::default();
         sculpt_toolkit::theme::install(&ctx);
         let mut bench = sculpt_toolkit::testing::Bench::new();
-        for turned in [false, true] {
-            let outline = Outline::from_corners(outline_presets(turned)[0].1);
+        for drawing in [Drawing::Outline, Drawing::Profile, Drawing::Path] {
+            let outline = Outline::from_corners(outline_presets(drawing)[0].1);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                bench.call(|cx| assert!(board(ui, cx, &outline, turned).is_none()));
+                bench.call(|cx| assert!(board(ui, cx, &outline, drawing).is_none()));
             });
             assert!(!output.shapes.is_empty());
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn a_new_point_joins_the_nearer_end_of_a_path() {
+        let path = [Vec2::new(-1.0, 1.0), Vec2::new(-1.0, -1.0), Vec2::new(1.0, -1.0)];
+        assert!(nearer_the_start(&path, Vec2::new(-0.5, 1.0)));
+        assert!(!nearer_the_start(&path, Vec2::new(1.0, 0.0)));
+        assert!(!nearer_the_start(&[], Vec2::ZERO));
     }
 }

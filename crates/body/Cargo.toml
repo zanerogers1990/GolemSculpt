@@ -1,0 +1,15 @@
+[package]
+name = "sculpt-body"
+version = "0.1.0"
+edition = "2024"
+description = "Parametric character blockouts for GolemSculpt."
+
+[dependencies]
+egui = { workspace = true }
+glam = { workspace = true }
+rayon = { workspace = true }
+sculpt-geom = { path = "../geom" }
+sculpt-hands = { path = "../hands" }
+sculpt-toolkit = { path = "../toolkit" }
+sculpt-tube = { path = "../tube" }
+sculpt-volume = { path = "../volume" }

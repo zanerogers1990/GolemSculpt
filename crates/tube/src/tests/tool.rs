@@ -807,7 +807,7 @@ fn tubes_with_nothing_to_merge_into_say_so() {
     assert_eq!((tool.tube_count(), tool.mergeable_count()), (1, 0));
     assert!(bench.key(&mut tool, Key::Enter));
     assert!(!tool.is_merging());
-    assert!(status(&bench).contains("Keep Separate"), "{}", status(&bench));
+    assert!(status(&bench).contains("Create Separate Object"), "{}", status(&bench));
     // Kept, it is centred on itself.
     bench.call(|cx| tool.keep_separate(cx));
     let made = bench.doc.active_info().unwrap();
@@ -1004,17 +1004,20 @@ fn live_tubes_are_work_that_closing_would_lose_until_they_are_merged_kept_or_del
     }
 
     draw_horn(&mut bench, &mut tool);
-    let one = Some("1 unmerged tube (Merge or Keep Separate first)".to_owned());
+    let one = Some("1 unmerged tube (Fuse to Model or Create Separate Object first)".to_owned());
     assert_eq!(at_risk(&tool, Loss::Closing), one);
     assert_eq!(at_risk(&tool, Loss::SceneReplaced), one, "it stands on the body, which a new scene takes away");
     // Put away, the tubes wait out of sight: they are still there to lose.
     bench.leave(&mut tool);
     assert_eq!(at_risk(&tool, Loss::Closing), one);
+    assert_eq!(status(&bench), "1 live tube paused. Reopen Tube to continue editing.");
+    assert_eq!(bench.toasts.last().map(String::as_str), Some("1 live tube paused"));
     bench.enter(&mut tool);
+    assert_eq!(status(&bench), "1 live tube ready to edit.");
 
     let start = on_sphere(-0.3, 0.1);
     stroke(&mut bench, &mut tool, &[start, Vec3::new(-0.6, 0.45, start.z), Vec3::new(-1.0, 0.5, start.z)]);
-    let two = Some("2 unmerged tubes (Merge or Keep Separate first)".to_owned());
+    let two = Some("2 unmerged tubes (Fuse to Model or Create Separate Objects first)".to_owned());
     assert_eq!(at_risk(&tool, Loss::Closing), two);
 
     // Deleted: one fewer. Kept separate: none, they are objects of the scene now.

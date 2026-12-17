@@ -398,6 +398,7 @@ pub(super) fn metal(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
         "Temper exposed metal from straw through violet to blue. Pattern Size and Pattern move the patches.",
     );
     theme::slider(ui, "Detail", &mut s.detail, 0.25..=3.0, two);
+    theme::slider(ui, "Weathering", &mut s.weathering, 0.0..=2.0, two);
     theme::slider(ui, "Pattern Size", &mut s.pattern_size, 0.25..=3.0, two);
     theme::slider(ui, "Gloss", &mut s.gloss, 0.0..=2.0, two);
     theme::slider(ui, "Pattern", &mut s.seed, 0.0..=1.0, percent);
@@ -422,6 +423,7 @@ pub(super) fn clay(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
     theme::slider(ui, "Recess", &mut s.recess, 0.0..=2.0, two);
     theme::slider(ui, "Detail", &mut s.detail, 0.25..=3.0, two);
     theme::slider(ui, "Grain", &mut s.grain, 0.0..=3.0, two);
+    theme::slider(ui, "Tool Marks", &mut s.tool_marks, 0.0..=2.0, two);
 }
 
 pub(super) fn wood(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
@@ -440,6 +442,7 @@ pub(super) fn wood(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
     theme::slider(ui, "Edge Wear", &mut s.edge_wear, 0.0..=2.0, two);
     theme::slider(ui, "Patina", &mut s.patina, 0.0..=2.0, two);
     theme::slider(ui, "Detail", &mut s.detail, 0.25..=3.0, two);
+    theme::slider(ui, "Weathering", &mut s.weathering, 0.0..=2.0, two);
     theme::slider(ui, "Sheen", &mut s.sheen, 0.0..=2.0, two);
     theme::slider(ui, "Cracks", &mut s.cracks, 0.0..=2.0, two);
     theme::slider(ui, "Heart of the Log", &mut s.seed, 0.0..=1.0, percent);

@@ -6,6 +6,7 @@
 //! `status`). The colours are a theme the user picks (see `settings`).
 
 mod alpha;
+mod pattern;
 mod bake;
 pub mod alpha_preview;
 pub mod assets;
@@ -44,6 +45,7 @@ pub mod status;
 mod stroke;
 mod symmetry;
 pub mod tabs;
+pub mod tablet;
 pub mod theme;
 mod tools;
 mod rebuild_notes;
@@ -115,6 +117,9 @@ pub struct UiState {
     /// The command the Keyboard Shortcuts card is waiting for a key for, by
     /// its id (keymap.rs): the next key pressed goes to it (app/keys.rs).
     pub shortcut_capture: Option<String>,
+    /// Where Tablet Mode's held buttons and keyboard keys are this frame:
+    /// the app takes presses there before egui (ui/tablet.rs, app/tablet.rs).
+    pub tablet_claims: Vec<(egui::Rect, tablet::Claim)>,
 }
 
 impl UiState {
@@ -137,6 +142,7 @@ impl UiState {
             plate_pinned: false,
             older: Default::default(),
             shortcut_capture: None,
+            tablet_claims: Vec::new(),
         }
     }
 }
@@ -179,10 +185,17 @@ pub fn build(
 
     if !doc.opts.clean_view {
         // Each panel, unless it is folded away, and the tab that folds it.
+        // In Tablet Mode the panels are up only as it says (tablet.rs), and
+        // the folding tabs and what they keep are left alone.
+        let tablet = doc.opts.tablet.on;
         let (tips, mut folded) = (doc.opts.tooltips, doc.opts.folded);
+        if tablet {
+            let (left, right) = doc.opts.tablet.panels(doc.tool);
+            folded = [!left, !right];
+        }
         sculpt_toolkit::floating::set_room(&ctx, panels::room_for_cards(screen, folded));
         // Each tab of the Sculpt panel keeps its own place in its scroll too.
-        let page = doc.opts.tabs.sculpt.name();
+        let page = doc.tools.active_with_brush_return(doc.tool).map_or(doc.opts.tabs.sculpt.name(), |(_, info)| info.id);
         panels::panel(ui, Side::Left, folded[0], page, &mut |ui, part| match part {
             Part::Head => sculpt_head(ui, doc, state, &mut actions),
             Part::Body => sculpt_panel(ui, doc, state, &mut actions),
@@ -193,49 +206,68 @@ pub fn build(
             Part::Head => scene_head(ui, doc, state),
             Part::Body => scene_panel(ui, doc, state, &mut actions),
         });
-        for side in [Side::Left, Side::Right] {
-            let away = &mut folded[side.index()];
-            *away ^= panels::tab(&ctx, side, *away, tips);
+        if !tablet {
+            for side in [Side::Left, Side::Right] {
+                let away = &mut folded[side.index()];
+                *away ^= panels::tab(&ctx, side, *away, tips);
+            }
         }
 
-        overlay::view_gizmo(&ctx, doc, panels::gizmo_origin(screen, folded[1]), &mut actions);
+        // In Tablet Mode the brushes have the right edge, and the gizmo goes beside them.
+        let gizmo = if tablet && folded[1] { tablet::gizmo_origin(screen) } else { panels::gizmo_origin(screen, folded[1]) };
+        overlay::view_gizmo(&ctx, doc, gizmo, &mut actions);
         // The user's own lights as dots in the view, while the Lighting card shows them (lights.rs).
         lights::markers(&ctx, &mut doc.opts, screen, folded);
 
         // Bottom bar: the ways of looking at the surface toggled constantly.
         // Its first row sits where it always has; in a window too narrow for
-        // all of it between the panels, the rest goes on a row above.
+        // all of it between the panels, the rest goes on a row above. In
+        // Tablet Mode it comes up with the panels (Menu).
         let origin = panels::bottom_bar_origin(screen, folded[0]);
-        egui::Area::new(Id::new("bottom_bar"))
-            .order(Order::Middle)
-            .fade_in(false)
-            .pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(origin + vec2(0.0, 22.0))
-            .show(&ctx, |ui| {
-                ui.set_max_width(panels::bottom_bar_width(screen, folded));
-                // What every stroke works under, above the switches (status_row.rs).
-                status_row::show(ui, doc);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let flat = theme::checkbox(ui, &mut doc.opts.flat_shading, "Flat Shading", ACCENT());
-                    tip(flat, tips, "Shade every triangle flat, so the facets of the mesh show.");
-                    let wire = theme::checkbox(ui, &mut doc.opts.wireframe, "Wireframe", ACCENT());
-                    tip(wire, tips, "Draw the edges of the triangles over the model.");
-                    let backs = theme::checkbox(ui, &mut doc.opts.show_backfaces, "Show Backfaces", ACCENT());
-                    tip(
-                        backs,
-                        tips,
-                        "Draw the inside of the surface too, tinted blue-grey. Off, where the model is open (a hole, a cut, \
-                         hidden faces) you look straight through it to what is behind.",
-                    );
-                    let groups = theme::checkbox(ui, &mut doc.opts.groups.colours, "Group Colours", ACCENT());
-                    tip(groups, tips, "Colour each face group of the model differently (Mesh tab, Face Groups card).");
-                    crate::still::live_switch(ui, doc);
+        if !tablet || doc.opts.tablet.menu {
+            egui::Area::new(Id::new("bottom_bar"))
+                .order(Order::Middle)
+                .fade_in(false)
+                .pivot(Align2::LEFT_BOTTOM)
+                .fixed_pos(origin + vec2(0.0, 22.0))
+                .show(&ctx, |ui| {
+                    ui.set_max_width(panels::bottom_bar_width(screen, folded));
+                    // What every stroke works under, above the switches (status_row.rs).
+                    status_row::show(ui, doc);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        let flat = theme::checkbox(ui, &mut doc.opts.flat_shading, "Flat Shading", ACCENT());
+                        tip(flat, tips, "Shade every triangle flat, so the facets of the mesh show.");
+                        let wire = theme::checkbox(ui, &mut doc.opts.wireframe, "Wireframe", ACCENT());
+                        tip(wire, tips, "Draw the edges of the triangles over the model.");
+                        let backs = theme::checkbox(ui, &mut doc.opts.show_backfaces, "Show Backfaces", ACCENT());
+                        tip(
+                            backs,
+                            tips,
+                            "Draw the inside of the surface too, tinted blue-grey. Off, where the model is open (a hole, a cut, \
+                             hidden faces) you look straight through it to what is behind.",
+                        );
+                        let groups = theme::checkbox(ui, &mut doc.opts.groups.colours, "Group Colours", ACCENT());
+                        tip(groups, tips, "Colour each face group of the model differently (Mesh tab, Face Groups card).");
+                        crate::still::live_switch(ui, doc);
+                        // The way into Tablet Mode, and out of it while its Menu is up (tablet.rs).
+                        let mut on = doc.opts.tablet.on;
+                        let tablet_box = theme::checkbox(ui, &mut on, "Tablet Mode", ACCENT());
+                        let help = "Lay the interface out for fingers and a pen with no keyboard: big Size and Strength bars, Smooth, Sub, Mask, Undo and Redo down the left, the brushes down the right, and Menu for everything else.";
+                        if tip(tablet_box, tips, help).changed() {
+                            set_tablet(doc, on);
+                        }
+                    });
                 });
-            });
-        doc.opts.folded = folded;
+        }
+        if !tablet {
+            doc.opts.folded = folded;
+        }
         // What a folded panel alone would have said: the status line first of all.
         status::overlay(&ctx, doc, state, folded, time);
+        if tablet {
+            tablet::show(&ctx, doc, state, folded, &mut actions);
+        }
     }
 
     overlay::radial_menu(&ctx, doc, state, &mut actions);
@@ -253,10 +285,20 @@ pub fn build(
     actions
 }
 
+/// Turns Tablet Mode on or off (tablet.rs), every latch of it let go.
+pub fn set_tablet(doc: &mut Doc, on: bool) {
+    doc.opts.tablet.leave();
+    doc.opts.tablet.on = on;
+}
+
 /// The Sculpt panel's cards, under what is pinned at its top (`sculpt_head`).
 fn sculpt_panel(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mut Vec<Action>) {
-    // A hosted tool or SSpheres up: the tools to change to, then its panel.
     if !tabbed(doc) {
+        if doc.tools.active_with_brush_return(doc.tool).is_some() {
+            tools::panel(ui, doc, state);
+            tools::buttons(ui, doc, state);
+            return;
+        }
         tools::buttons(ui, doc, state);
         if tools::panel(ui, doc, state) {
             return;
@@ -361,14 +403,15 @@ fn tabbed(doc: &Doc) -> bool {
 }
 
 /// How much room the Sculpt panel keeps for its cards under what is pinned
-/// at its top, in the interface's points. With less, the size and strength
-/// plate goes back to the top of the Brush tab and scrolls with the rest.
+/// at its top, in the interface's points. With less, the brush controls
+/// go back to the top of the Brush tab and scroll with the rest.
 const ROOM_FOR_CARDS: f32 = 220.0;
+const BRUSH_PLATE_HEIGHT: &str = "brush_plate_height";
 
 /// What stays at the top of the Sculpt panel however far its cards are
 /// scrolled: the title, Undo and Redo, the Sculpt / Transform / SSpheres
-/// row, the Brush / Mesh / Tools tabs, and on the Brush tab the size and
-/// strength plate, when the panel is tall enough to keep that and still
+/// row, the Brush / Mesh / Tools tabs, and on the Brush tab the picker
+/// and controls, when the panel is tall enough to keep them and still
 /// show cards under it.
 fn sculpt_head(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mut Vec<Action>) {
     let tips = doc.opts.tooltips;
@@ -409,6 +452,23 @@ fn sculpt_head(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &
     });
 
     spheres::tool_row(ui, doc, state, actions);
+    if let Some((index, info)) = doc.tools.active_with_brush_return(doc.tool) {
+        let help = match info.id {
+            "lathe" => "Return to the Brush tab. The profile is kept for the next time you open Lathe.",
+            "array" => "Return to the Brush tab. Live copies stay visible and follow the object.",
+            "body" => "Return to the Brush tab. The current blockout settings wait in Body Builder.",
+            _ => "Return to the Brush tab. Live shapes wait here until you reopen this tool.",
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(info.name).font(theme::bold(13.0)).color(theme::TEXT()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let back = theme::button(ui, 112.0, "Back to Brush", ButtonStyle::default());
+                if tip(back, tips, help).clicked() {
+                    doc.tools.toggle(index, doc.tool);
+                }
+            });
+        });
+    }
 
     let mut pinned = false;
     if tabbed(doc) {
@@ -417,13 +477,9 @@ fn sculpt_head(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &
         doc.opts.tabs.sculpt = showing;
         if showing == tabs::Sculpt::Brush {
             // As tall as it was last time it was drawn here.
-            let id = Id::new("pinned_plate_height");
-            let plate = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(330.0);
+            let plate = ui.data(|d| d.get_temp::<f32>(Id::new(BRUSH_PLATE_HEIGHT))).unwrap_or(400.0);
             if ui.available_height() - plate >= ROOM_FOR_CARDS {
-                let top = ui.cursor().top();
-                brush_plate(ui, &mut doc.sculptor.settings, &mut doc.scene, &doc.opts.keys, &icon, tips);
-                let height = ui.cursor().top() - top;
-                ui.data_mut(|d| d.insert_temp(id, height));
+                brush_plate(ui, doc, &icon, actions);
                 pinned = true;
             }
         }
@@ -438,23 +494,24 @@ fn tools_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState) {
     theme::hint(ui, "A tool takes the panel while it is up; Esc, its key again or picking a brush puts it away.");
 }
 
-/// What every brush has: which way it works, the mirror, its size, strength
-/// and focal shift. Pinned at the top of the Sculpt panel on the Brush tab
-/// when the panel has room for it (`sculpt_head`), else at the top of the
-/// tab. The badges are the keys the Keyboard Shortcuts card has; the mirror
-/// switches are the selected object's own, in `scene`.
+/// The brush picker and common controls. Pinned above the cards on tall
+/// windows; on shorter windows they scroll with the Brush tab.
 fn brush_plate(
     ui: &mut egui::Ui,
-    s: &mut crate::sculpt::Settings,
-    scene: &mut crate::scene::Scene,
-    keys: &crate::keymap::Keymap,
+    doc: &mut Doc,
     icon: &dyn Fn(&str) -> Option<egui::TextureId>,
-    tips: bool,
+    actions: &mut Vec<Action>,
 ) {
+    let (library, s) = (&doc.sculptor.library, &mut doc.sculptor.settings);
+    let keys = &doc.opts.keys;
+    let tips = doc.opts.tooltips;
     let brush = s.brush;
     let mask_key = keys.badge("mask_mode");
     let mask_key = mask_key.as_str();
+    let top = ui.cursor().top();
     theme::plate(ui, |ui| {
+        brushes::quick_pick(ui, (library, s, keys), tips, actions);
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let w = theme::row_width(ui, 3, 4.0);
             let positive = s.current().positive;
@@ -488,7 +545,7 @@ fn brush_plate(
             }
         });
         // The same switches as the Symmetry card's on the Mesh tab.
-        symmetry::mirror_row(ui, scene, keys, tips);
+        symmetry::mirror_row(ui, &mut doc.scene, keys, tips);
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         brush_size::slider(ui, s, tips);
         let strength = if brush == Brush::Move && !s.mask_mode {
@@ -522,6 +579,8 @@ fn brush_plate(
         }
         brush_size::toggle(ui, s, tips);
     });
+    let height = ui.cursor().top() - top;
+    ui.data_mut(|d| d.insert_temp(Id::new(BRUSH_PLATE_HEIGHT), height));
 }
 
 /// The Sculpt panel's Brush tab: the brushes, the settings of the one in
@@ -529,29 +588,27 @@ fn brush_plate(
 fn brush_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mut Vec<Action>) {
     let tips = doc.opts.tooltips;
     let icon = |name: &str| state.assets.icon(name);
+    if !state.plate_pinned && !sculpt_toolkit::floating::hidden(ui) {
+        brush_plate(ui, doc, &icon, actions);
+    }
+
     let (library, s) = (&mut doc.sculptor.library, &mut doc.sculptor.settings);
     let brush = s.brush;
     // The brush in hand is one of the library's, over that kernel.
     let in_hand = library.selected(s);
     let name = library.entries()[in_hand].name.clone();
 
-    // Size, strength and focal shift: pinned at the top of the panel when it
-    // has room (`sculpt_head`), else here at the top of the tab.
-    if !state.plate_pinned {
-        brush_plate(ui, s, &mut doc.scene, &doc.opts.keys, &icon, tips);
-    }
+    brushes::card(ui, (library, s, &doc.opts.keys), &state.recent_brushes, &icon, tips, actions);
 
-    // Lazy Mouse and the pen's curve, right under Size and Strength: they change how every stroke feels.
     let summary = stroke::summary(s);
     let pen = &doc.sculptor.pen_meter;
     theme::category(ui, "Stroke", Color32::from_rgb(168, 133, 255), &summary, false, |ui| stroke::card(ui, s, pen, tips));
 
-    brushes::card(ui, (library, s, &doc.opts.keys), &state.recent_brushes, &icon, tips, actions);
-
     // A name of the user's own can be longer than the header has room for beside its buttons.
     let title = if s.mask_mode { "Mask Settings".to_owned() } else { format!("{} Settings", brushes::shortened(&name, 16)) };
     // One card whatever brush is in hand: it floats under one name.
-    theme::category_as(ui, "Brush Settings", &title, Color32::from_rgb(89, 209, 230), "", true, |ui| {
+    let settings_open = s.mask_mode || matches!(brush, Brush::Paint | Brush::Pose);
+    theme::category_as(ui, "Brush Settings", &title, Color32::from_rgb(89, 209, 230), "", settings_open, |ui| {
         if s.mask_mode {
             tip(
                 theme::slider(ui, "Mask Hardness", &mut s.mask_hardness, 0.0..=1.0, |v| format!("{v:.2}")),
@@ -762,6 +819,8 @@ fn mesh_page(ui: &mut egui::Ui, doc: &mut Doc, state: &mut UiState, actions: &mu
         masking::by_shape(ui, tips, actions);
         paint::masking(ui, doc, tips, actions);
     });
+
+    pattern::card(ui, doc, actions);
 
     // Faces switched off on the selected object (the box and lasso hide tools).
     let hidden = doc.mesh.hidden_triangle_count();

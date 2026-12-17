@@ -794,15 +794,22 @@ impl Tool for Lathe {
         } else if std::mem::take(&mut self.reseat) && self.created().is_some() {
             self.place_beside_scene(cx);
         }
+        if self.job.is_none() && self.shaped() {
+            cx.status("Lathe profile ready to edit.", true);
+        }
         // After the move: the plane faces the camera from where the axis now stands.
         self.plane.face(&cx.view);
         self.built.dirty = true;
         self.refresh_mesh();
     }
 
-    fn leave(&mut self, _cx: &mut Ctx) {
+    fn leave(&mut self, cx: &mut Ctx) {
         self.end_drag();
         self.hover = Hover::default();
+        if self.job.is_none() && self.shaped() {
+            cx.status("Lathe profile paused. Reopen Lathe to continue editing.", true);
+            cx.toast("Lathe profile paused");
+        }
     }
 
     fn input(&mut self, cx: &mut Ctx, event: Event) -> bool {

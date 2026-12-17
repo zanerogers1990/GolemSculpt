@@ -13,6 +13,7 @@ use crate::sculpt::Sculptor;
 use crate::ssphere::SSpheres;
 
 pub struct Options {
+    pub pattern: crate::pattern::Pattern,
     pub matcap_on: bool,
     pub matcap: usize,
     pub flat_shading: bool,
@@ -83,6 +84,10 @@ pub struct Options {
     pub folded: [bool; 2],
     /// Which tab of each panel is showing.
     pub tabs: crate::ui::tabs::Showing,
+    /// Tablet Mode: the interface laid out for fingers and a pen, and the
+    /// state of its buttons (ui/tablet.rs). Whether it is on is kept in the
+    /// settings file.
+    pub tablet: crate::ui::tablet::Tablet,
     /// The interface's colours: a place in `ui::theme::THEMES`.
     pub theme: usize,
     /// Which way the transform gizmo's arrows and rings point.
@@ -123,6 +128,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             matcap_on: true,
+            pattern: Default::default(),
             matcap: 0,
             flat_shading: false,
             show_backfaces: false,
@@ -153,6 +159,7 @@ impl Default for Options {
             clean_view: false,
             folded: [false; 2],
             tabs: Default::default(),
+            tablet: Default::default(),
             project_from: None,
             project_reach: crate::project::DEFAULT_REACH,
             bake: Default::default(),
@@ -484,6 +491,7 @@ pub enum Action {
     /// and merge the doubled ones a seam of two joined halves leaves there.
     SymmetryCleanup { axis: sculpt_symmetry::Axis },
     Mask(MaskOp),
+    SurfacePattern,
     /// Mask the active object's recesses or its peaks, this much of them
     /// (0 to 1): a mask made from the surface's own shape (sculpt/cavity.rs).
     MaskShape(crate::sculpt::cavity::Shape, f32),

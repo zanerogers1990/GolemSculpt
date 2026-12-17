@@ -8,18 +8,21 @@
 //! Groups are numbered from 1 too, in the order they come in the list.
 
 use glam::{EulerRot, Quat, Vec3};
-use sculpt_solid::{Group, Join, Kind, Mode, Piece, RepeatKind};
-use sculpt_solid::model::{MAX_RADIAL, MAX_REPEAT};
+use std::sync::Arc;
+
+use sculpt_solid::{Group, Join, Kind, Mode, Piece, RepeatKind, Stamp};
+use sculpt_solid::model::{ANY_AXIS, Drawing, FULL_ARC, MAX_BEND, MAX_NARROW, MAX_RADIAL, MAX_REPEAT, MAX_TWIST, MIN_ARC};
 use sculpt_toolkit::commands::{Setting, report};
 use sculpt_toolkit::{Args, CommandInfo, Ctx, ObjectId, Placement, Saved};
 
-use crate::shapes::{MAX_DETAIL, MAX_SHAPES, MIN_DETAIL, Shapes, has_round, unit_half};
+use crate::pull::Side;
+use crate::shapes::{MAX_DETAIL, MAX_SHAPES, MIN_DETAIL, Shapes, has_round};
 use crate::tool::{ShapesTool, scene_bounds};
 
-const KIND_WORDS: &str = "Ball, Box, Cylinder, Cone, Capsule, Ring, Wedge, Prism, Tube or Slot. A cylinder, cone, capsule, prism and tube stand along their own Y (a cone points up +Y); a ring lies flat in its own X-Z plane, its Y size how thick it is; a wedge is full along its bottom (-Y) and back (-Z) and slopes down to the front; a prism has `sides` flat sides, one facing -Z; a tube is a pipe open at both ends, `hollow` its wall; a slot is a round-ended bar along the longer of its X and Z, as deep as its Y.";
+const KIND_WORDS: &str = "Ball, Box, Cylinder, Cone, Capsule, Ring, Wedge, Prism, Tube, Slot, Outline, Turned, Pipe or Stamp. A cylinder, cone, capsule, prism and tube stand along their own Y (a cone points up +Y); a ring lies flat in its own X-Z plane, its Y size how thick it is; a wedge is full along its bottom (-Y) and back (-Z) and slopes down to the front; a prism has `sides` flat sides, one facing -Z; a tube is a pipe open at both ends, `hollow` its wall; a slot is a round-ended bar along the longer of its X and Z, as deep as its Y; an outline is a flat shape drawn in `outline`, standing up along its Y; a turned shape is a profile drawn in `outline`, turned round its Y; a pipe is a round bar as thick as its Y size that follows a path drawn in `outline`, lying flat in its X-Z plane: `round` bends its corners, `taper` thins it towards its end and a `hollow` below 1 bores it through. A stamp is words (give `text`, and a `font` if you like) or a picture file (give `picture`) lying flat as an outline does, read from above, as thick as its Y size: set its mode to Raise or Inset to letter or mark a surface.";
 
 /// How many settings `add` and `set` share.
-const SHARED: usize = 20;
+const SHARED: usize = 26;
 
 /// The settings `add` and `set` share: what a shape is, where, and how it joins the rest.
 const SHAPE_SETTINGS: [Setting; SHARED] = [
@@ -35,14 +38,26 @@ const SHAPE_SETTINGS: [Setting; SHARED] = [
         "Add joins the shapes before it; Cut is taken out of them; Overlap keeps only where it and the shapes before it overlap. Raise lifts their surface inside this shape by depth (a raised plate), Inset sinks it by depth (a recessed panel), Groove cuts a groove width wide and depth deep where this shape's surface crosses theirs (a panel line).",
     ),
     Setting::number("blend", "How wide and smooth its join with the shapes before it is; 0 is a crisp edge. 0 to 1 (a share of its thickness), or, when settings' fixed_edges is on, a length in the scene's units."),
-    Setting::choice("join", &["Soft", "Chamfer"], "Soft rounds the join like clay; Chamfer makes it a flat bevel. Only shows with blend above 0."),
-    Setting::number("round", "How far its own edges are rounded off (every kind but ball, capsule and ring): 0 to 1, a share of its thinnest half size (1 rounds a box into a pill), or a length when fixed_edges is on."),
+    Setting::choice(
+        "join",
+        &["Soft", "Fillet", "Chamfer"],
+        "Soft rounds the join like clay; Fillet makes it a true round whose radius is the blend where the two faces meet square (with fixed_edges on, the blend is that radius in the scene's units); Chamfer makes it a flat bevel that leaves each face the blend from the corner. Only shows with blend above 0.",
+    ),
+    Setting::number("round", "How far its own edges are rounded off (every kind but ball, capsule and ring): 0 to 1, a share of its thinnest half size (1 rounds a box into a pill), or a length when fixed_edges is on. For a Pipe: how wide it bends at the corners of its path, a share of the larger of its X and Z half sizes, or the bend's radius when fixed_edges is on; 0 is sharp corners."),
     Setting::number(
         "hollow",
-        "0 is solid. 0.02 to 0.95 makes it a shell, its wall that fraction of its thinnest half size. Closed until another shape cuts into it. For a tube, its wall: 0.02 to 1 of its radius.",
+        "0 is solid. 0.02 to 0.95 makes it a shell, its wall that fraction of its thinnest half size. Closed until another shape cuts into it. For a tube, its wall: 0.02 to 1 of its radius. For a pipe the same: 1 (what it starts as) is a solid bar, less a hole right through it, open at both ends.",
     ),
     Setting::text("shape_name", "A name of its own for it (it gets one like \"Ball 2\" otherwise)."),
     Setting::number("sides", "A prism's number of sides, 3 to 12."),
+    Setting::number(
+        "arc",
+        "For a Cylinder, Cone, Ring, Tube or Turned shape: how much of its turn round its own Y is there, in degrees, centred on its front (+Z). 360 is all of it, 180 the front half; a Tube with an arc is a curved plate. 5 to 360.",
+    ),
+    Setting::number(
+        "taper",
+        "For a Box, Cylinder, Prism or Tube: how much narrower its top (+Y) is than its bottom, 0 to 1. 0 keeps its sides straight, 0.5 makes the top half as wide, 1 brings it to a point. For a Pipe: how much thinner the end of its path is than the start.",
+    ),
     Setting::number("depth", "For Raise, Inset and Groove: how far in or out, in the scene's units."),
     Setting::number("width", "For Groove: how wide the groove is, in the scene's units."),
     Setting::number("repeat", "How many copies of it there are, itself counted, 1 (none) to 64: rivets in a row, bolts round a flange."),
@@ -53,11 +68,21 @@ const SHAPE_SETTINGS: [Setting; SHARED] = [
     Setting::list("repeat_around", "For a circle: a point on the axis it goes round, [x, y, z] in the scene's units (world space). Leave out to keep it; the object's middle to start with."),
     Setting::list(
         "outline",
-        "For an Outline: its outline seen from above, for a Turned shape: its profile (x out from its axis, 0 to 1; y up it). Corners in order, [[x, y], ...] (or x, y, x, y...), each -1 to 1 across the shape's size; 3 to 32 of them.",
+        "For an Outline: its outline seen from above, for a Turned shape: its profile (x out from its axis, 0 to 1; y up it), for a Pipe: the path it follows seen from above, from its start to its end (x is its own X, y its own -Z). Corners in order, [[x, y], ...] (or x, y, x, y...), each -1 to 1 across the shape's size; 3 to 32 of them, or 2 to 32 for a path.",
+    ),
+    Setting::text("text", "For a Stamp: the words it is, one line of up to 60 letters."),
+    Setting::text(
+        "font",
+        "For a Stamp of words: its lettering, one of Bold, Heavy, Tall, Serif, Typewriter, Script or Plain (those this computer has; Plain there always is), or the whole path of a .ttf or .otf file. Leave out for the one it has, Bold to start with.",
     ),
     Setting::text(
+        "picture",
+        "For a Stamp: the whole path of a picture file (PNG, JPEG or BMP) to be the shape of, instead of words. Where the picture is see-through is left out; a picture that is not see-through anywhere is split into dark and light, and the shape is whichever is not round its edge.",
+    ),
+    Setting::flag("swap", "For a Stamp of a picture: true makes what was the background the shape, false puts it back."),
+    Setting::text(
         "outline_preset",
-        "A ready-made outline instead: L Bracket, T Shape, Cross, Arrow, Star or Tapered for an Outline; Knob, Bolt, Vase, Dome, Bell or Spindle for a Turned shape.",
+        "A ready-made outline instead: L Bracket, T Shape, Cross, Arrow, Star or Tapered for an Outline; Knob, Bolt, Vase, Dome, Bell or Spindle for a Turned shape; Elbow, Straight, S Bend, U Bend, Hook or Zigzag for a Pipe.",
     ),
 ];
 
@@ -93,7 +118,7 @@ const SET_SETTINGS: [Setting; SHARED + 4] = {
 };
 
 /// How many settings `group` and `set_group` share.
-const GROUP_SHARED: usize = 13;
+const GROUP_SHARED: usize = 18;
 
 /// What a group is called and how it joins the rest, for `group` and `set_group`.
 const GROUP_SETTINGS: [Setting; GROUP_SHARED] = [
@@ -104,7 +129,11 @@ const GROUP_SETTINGS: [Setting; GROUP_SHARED] = [
         "What the group does, as one shape, to the shapes before it: Add joins them, Cut is taken out of them, Overlap keeps only where both are, Raise, Inset and Groove press into their surface as a shape does. A box that adds and a cylinder that cuts, in a group that cuts, make a pocket with an island left standing in it.",
     ),
     Setting::number("blend", "How wide and smooth the group's join with the shapes before it is; 0 is a crisp edge. 0 to 1 (a share of the thickness of its thickest shape), or, when settings' fixed_edges is on, a length in the scene's units."),
-    Setting::choice("join", &["Soft", "Chamfer"], "Soft rounds the group's join with the rest like clay; Chamfer makes it a flat bevel. Only shows with blend above 0."),
+    Setting::choice(
+        "join",
+        &["Soft", "Fillet", "Chamfer"],
+        "Soft rounds the group's join with the rest like clay; Fillet makes it a true round whose radius is the blend where the two faces meet square; Chamfer makes it a flat bevel. Only shows with blend above 0.",
+    ),
     Setting::number("depth", "For a group that is Raise, Inset or Groove: how far in or out, in the scene's units."),
     Setting::number("width", "For a group that is Groove: how wide the groove is, in the scene's units."),
     Setting::flag("shown", "Whether the group takes part: hidden, none of its shapes makes anything."),
@@ -114,6 +143,14 @@ const GROUP_SETTINGS: [Setting; GROUP_SHARED] = [
     Setting::number("repeat_gap", "For a line: how far apart the copies are, in the scene's units; below zero goes the other way."),
     Setting::number("repeat_spread", "For a circle: how far round the copies go in degrees, 1 to 360."),
     Setting::list("repeat_around", "For a circle: a point on the axis it goes round, [x, y, z] in the scene's units (world space)."),
+    Setting::number(
+        "bend",
+        "Bend the whole group, as one solid, about its first shape: how many degrees that shape curves through along its length, -360 to 360. 90 is a quarter circle, 360 closes it into a ring, below zero curls the other way, 0 is straight. The rest of the group rides on the first shape: rivets, grooves and lettering on a plate curve with the plate, so list the plate first. Its shapes stay as they were made: the position, size and rotation of each are still those it has in the straight group, and the middle of the first shape stays where it is. A group too thick for its length stops short: bend_reached says how far it got.",
+    ),
+    Setting::number("twist", "Twist the whole group about the length of its first shape, through that shape's middle: how many degrees one end of it is turned against the other, -1440 to 1440. A square bar becomes a twisted one; a rod repeated round a circle (repeat_kind Circle) becomes a rope."),
+    Setting::number("taper", "For a group: make the whole of it narrower towards one end of its first shape, 0 to 0.9 as a share of its width (0.5 leaves the far end half as wide); below zero narrows the near end instead. For a shape it is the shape's own taper, 0 to 1."),
+    Setting::choice("bend_along", &["X", "Y", "Z", "Auto"], "Which of the first shape's own axes the bend, twist and taper run along. Auto, to start with: the one that shape is longest along."),
+    Setting::choice("bend_toward", &["X", "Y", "Z", "Auto"], "Which of the first shape's other two axes a bend curls its ends towards. Auto, to start with: the one that shape is thinner along."),
 ];
 
 const NEW_GROUP_SETTINGS: [Setting; GROUP_SHARED + 2] = {
@@ -138,7 +175,7 @@ const SET_GROUP_SETTINGS: [Setting; GROUP_SHARED + 1] = {
 };
 
 /// Everything the tool offers.
-pub(crate) static COMMANDS: [CommandInfo; 18] = [
+pub(crate) static COMMANDS: [CommandInfo; 20] = [
     CommandInfo::new(
         "list",
         "Answer every shape of the object being built (number, name, kind, mode, position, size, rotation, blend, the group it is in...), every group of shapes (number, name, how it joins the rest, which shapes are in it), which is selected, the mirror and detail settings, the saved parts, and which object it is. preview is \"finished\" once the view shows the object exactly as done will make it (a moment after the last change) and \"quick\" while it still shows a quick draft; triangles is how many the object will have (exact when preview is finished, an estimate otherwise).",
@@ -178,7 +215,21 @@ pub(crate) static COMMANDS: [CommandInfo; 18] = [
         "Make a group of shapes, as one undo step, and pick it: the shapes then act on each other first (a cutter among them cuts only them), and what they make joins the shapes before the group as one shape. They are brought together in the list where the first of them is. The group starts out joining the rest the way its first shape did (cutting them, if that was a cutter), and that shape then simply adds inside it; set mode to change it. Groups do not go inside groups. Answers the group.",
         &NEW_GROUP_SETTINGS,
     ),
-    CommandInfo::new("set_group", "Change a group: its name, how it joins the shapes before it, whether it is shown, copies of the whole group. Any setting given is changed, as one undo step. Answers the group.", &SET_GROUP_SETTINGS),
+    CommandInfo::new(
+        "pull",
+        "Move one side of a shape out or in along the shape's own axis and leave the opposite side exactly where it is, as one undo step: what dragging the dot on that side does. Give by or to. Answers the shape as it is now.",
+        &[
+            SHAPE,
+            Setting::text("side", "Which side: +X, -X, +Y, -Y, +Z or -Z, along the shape's own axes (the ones size is given along)."),
+            Setting::number("by", "How far out the side goes, in the scene's units; negative pushes it in."),
+            Setting::number("to", "Instead of by: the shape's whole size along that axis afterwards, in the scene's units (above 0)."),
+        ],
+    ),
+    CommandInfo::new(
+        "set_group",
+        "Change a group: its name, how it joins the shapes before it, whether it is shown, copies of the whole group, and the whole group bent, twisted or tapered as one solid (bend, twist, taper: a flat plate with its rivets and lettering curved into an arc or closed into a ring, a bar twisted, a horn drawn out). Any setting given is changed, as one undo step. Answers the group.",
+        &SET_GROUP_SETTINGS,
+    ),
     CommandInfo::new(
         "ungroup",
         "Take a group apart, as one undo step: its shapes stay where they are in the list and each acts on every shape before it again. The first of them takes over how the group joined the rest.",
@@ -201,6 +252,14 @@ pub(crate) static COMMANDS: [CommandInfo; 18] = [
         "add_sculpt",
         "Make another object of the scene (by its name) a shape of the build, where it stands and the size it is, as one undo step: it adds, cuts and blends like any shape (set its mode after). Very detailed objects are simplified first. The object itself is left as it is: hide it to see the shape. Answers the new shape.",
         &[Setting::text("object", "The object to use, by its name in the object list.")],
+    ),
+    CommandInfo::new(
+        "blend_into",
+        "Make the shapes part of another object of the scene (by its name), where they stand, as one undo step of the scene's, waiting until it is done. Each shape adds to the object, cuts it or presses into it as its mode says, and only the part of the object the shapes change is rebuilt: everywhere else its own triangles stay exactly as they were, so its sculpting is kept. The shapes are then used up: the tool starts a new, empty build (shapes that were an object of their own lose that object in the same step), and the scene's undo gives the object and the shapes back. The object must be a closed mesh that a shape touches. The build's shell is left out. Answers how much was rebuilt.",
+        &[
+            Setting::text("object", "The object to blend into, by its name in the object list."),
+            Setting::number("detail", "100 to 800, as settings' detail: how fine the new surface is asked to be (never coarser than the object is there, at most four times finer); leave out to keep it."),
+        ],
     ),
     CommandInfo::new(
         "set_down",
@@ -267,7 +326,15 @@ fn plural(n: usize) -> &'static str {
 
 /// A shape as an agent reads it.
 fn shape_report(shapes: &Shapes, index: usize, world: Placement, selected: bool, space: &crate::shapes::Space) -> Saved {
+    use crate::stamps::Source;
     let piece = &shapes.build.pieces[index];
+    // What a stamp is of: its words and their font, or its picture.
+    let stamp = sculpt_solid::stamp::find(piece.sculpt).filter(|_| piece.kind == Kind::Stamp).and_then(|stamp| crate::stamps::source(&stamp));
+    let (text, font, picture, swap) = match &stamp {
+        Some(Source::Text { font, words }) => (words.as_str().into(), font.as_str().into(), Saved::Null, Saved::Null),
+        Some(Source::Picture { name, swapped }) => (Saved::Null, Saved::Null, name.as_str().into(), (*swapped).into()),
+        None => (Saved::Null, Saved::Null, Saved::Null, Saved::Null),
+    };
     let length = |v: f32| Saved::from(space.length_to_world(v));
     let edge = |v: f32| if piece.fixed { length(v) } else { Saved::from(v) };
     let repeat = piece.repeat;
@@ -277,6 +344,9 @@ fn shape_report(shapes: &Shapes, index: usize, world: Placement, selected: bool,
         ("kind", piece.kind.name().into()),
         ("mode", piece.mode.name().into()),
         ("position", point(world.position)),
+        // In a bent group: where the bend carries its middle to. Its position, size and rotation
+        // are those it was made with, in the straight group.
+        ("seen_at", crate::bend::warp_of(shapes, index).map_or(Saved::Null, |warp| point(space.to_world(warp.forward(piece.position))))),
         ("size", point(world.scale)),
         ("rotation", point(degrees(world.rotation))),
         ("blend", edge(piece.blend)),
@@ -284,6 +354,8 @@ fn shape_report(shapes: &Shapes, index: usize, world: Placement, selected: bool,
         ("round", edge(piece.round)),
         ("hollow", piece.hollow.into()),
         ("sides", (piece.sides as i32).into()),
+        ("arc", piece.arc.into()),
+        ("taper", piece.taper.into()),
         ("depth", length(piece.depth)),
         ("width", length(piece.width)),
         ("repeat", (repeat.count as i32).into()),
@@ -292,6 +364,10 @@ fn shape_report(shapes: &Shapes, index: usize, world: Placement, selected: bool,
         ("repeat_gap", length(repeat.spacing)),
         ("repeat_spread", repeat.span.into()),
         ("repeat_around", point(space.to_world(repeat.centre))),
+        ("text", text),
+        ("font", font),
+        ("picture", picture),
+        ("swap", swap),
         (
             "outline",
             if piece.kind.is_drawn() {
@@ -311,6 +387,8 @@ fn group_report(shapes: &Shapes, id: u32, number: usize, picked: bool, space: &c
     let Some(group) = shapes.build.group(id) else { return Saved::Null };
     let length = |v: f32| Saved::from(space.length_to_world(v));
     let repeat = group.repeat;
+    let warp = sculpt_solid::Warp::of_group(&shapes.build, id);
+    let axes = crate::bend::axes_of(shapes, id);
     Saved::fields([
         ("number", Saved::from(number as i32)),
         ("group_name", shapes.group_name(id).into()),
@@ -326,6 +404,16 @@ fn group_report(shapes: &Shapes, id: u32, number: usize, picked: bool, space: &c
         ("repeat_gap", length(repeat.spacing)),
         ("repeat_spread", repeat.span.into()),
         ("repeat_around", point(space.to_world(repeat.centre))),
+        ("bend", group.deform.bend.into()),
+        ("twist", group.deform.twist.into()),
+        ("taper", group.deform.taper.into()),
+        // The axes it goes by, as they are now: its own, or the ones that suit it.
+        ("bend_along", axis_name(axes.map_or(group.deform.along, |(along, _)| along as u8)).into()),
+        ("bend_toward", axis_name(axes.map_or(group.deform.toward, |(_, toward)| toward as u8)).into()),
+        // How far it really got: a thick group stops short of a tight bend.
+        ("bend_reached", warp.map_or(0.0, |warp| warp.bend()).into()),
+        ("twist_reached", warp.map_or(0.0, |warp| warp.twist()).into()),
+        ("taper_reached", warp.map_or(0.0, |warp| warp.taper()).into()),
         ("shapes", Saved::List(shapes.members(id).into_iter().map(|i| Saved::from((i + 1) as i32)).collect())),
         ("picked", picked.into()),
     ])
@@ -344,6 +432,8 @@ struct Given {
     hollow: Option<f32>,
     name: Option<String>,
     sides: Option<u8>,
+    arc: Option<f32>,
+    taper: Option<f32>,
     /// Lengths in the world.
     depth: Option<f32>,
     width: Option<f32>,
@@ -353,18 +443,91 @@ struct Given {
     repeat_gap: Option<f32>,
     repeat_spread: Option<f32>,
     repeat_around: Option<Vec3>,
+    /// A group's bend and twist in degrees, how much narrower one end is, and the axes they go by.
+    bend: Option<f32>,
+    twist: Option<f32>,
+    narrow: Option<f32>,
+    bend_along: Option<u8>,
+    bend_toward: Option<u8>,
     outline: Option<Vec<glam::Vec2>>,
     outline_preset: Option<String>,
+    /// A stamp's words, its font, its picture's file, and its inside and outside swapped.
+    text: Option<String>,
+    font: Option<String>,
+    picture: Option<String>,
+    swap: Option<bool>,
 }
 
-/// The ready-made outline (`turned` false) or profile called `name`.
-fn preset_corners(name: &str, turned: bool) -> Option<&'static [[f32; 2]]> {
-    sculpt_solid::model::outline_presets(turned).iter().find(|(n, _)| same_word(name, n)).map(|(_, c)| *c)
+impl Given {
+    /// Whether what was given can go on a shape of `kind`: an outline or a profile has three corners
+    /// at least, where a path can have two.
+    fn fits(&self, kind: Kind) -> Result<(), String> {
+        if kind != Kind::Stamp && self.of_a_stamp() {
+            return Err(format!("Only a Stamp has text, a font or a picture: this is a {}.", kind.name()));
+        }
+        match &self.outline {
+            Some(points) if points.len() < kind.drawing().fewest() => Err(format!("A {} has 3 corners or more in its outline; only a Pipe's path can have 2.", kind.name())),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Given {
+    /// Whether anything of a stamp was given: words, a font, a picture or a swap.
+    fn of_a_stamp(&self) -> bool {
+        self.text.is_some() || self.font.is_some() || self.picture.is_some() || self.swap.is_some()
+    }
+
+    /// The stamp that was asked for: other words, another font, another picture, or the same one
+    /// swapped. None when nothing of a stamp was given, or what was given is what `now` (the stamp
+    /// the shape has) already is.
+    fn stamp(&self, now: Option<&Stamp>) -> Result<Option<Arc<Stamp>>, String> {
+        use crate::stamps::{Source, fonts, picture_stamp, source, swapped, text_stamp};
+        if !self.of_a_stamp() {
+            return Ok(None);
+        }
+        let was = now.and_then(source);
+        let made = if let Some(path) = &self.picture {
+            if self.text.is_some() || self.font.is_some() {
+                return Err("Give a Stamp text or a picture, not both.".into());
+            }
+            let stamp = picture_stamp(std::path::Path::new(path))?;
+            if self.swap == Some(true) { swapped(&stamp)? } else { stamp }
+        } else if self.text.is_some() || self.font.is_some() {
+            if self.swap.is_some() {
+                return Err("swap is for a Stamp of a picture.".into());
+            }
+            let (font_was, words_was) = match was {
+                Some(Source::Text { font, words }) => (Some(font), Some(words)),
+                _ => (None, None),
+            };
+            let words = self.text.clone().or(words_was).ok_or("Give the Stamp its text: the words it is.")?;
+            let font = self.font.clone().or(font_was).unwrap_or_else(|| fonts()[0].to_owned());
+            text_stamp(&words, &font)?
+        } else {
+            match (now, was) {
+                (Some(stamp), Some(Source::Picture { swapped: is, .. })) if Some(is) != self.swap => swapped(stamp)?,
+                (Some(_), Some(Source::Picture { .. })) => return Ok(None),
+                _ => return Err("swap is for a Stamp of a picture.".into()),
+            }
+        };
+        Ok(Some(made).filter(|made| now.is_none_or(|now| now.key() != made.key())))
+    }
+}
+
+/// The ready-made drawing of this sort called `name`.
+fn preset_corners(name: &str, drawing: Drawing) -> Option<&'static [[f32; 2]]> {
+    sculpt_solid::model::outline_presets(drawing).iter().find(|(n, _)| same_word(name, n)).map(|(_, c)| *c)
+}
+
+/// The ready-made drawing called `name`: one of `first`'s sort if there is one, or of any sort.
+fn any_preset(name: &str, first: Drawing) -> Option<&'static [[f32; 2]]> {
+    [first, Drawing::Outline, Drawing::Profile, Drawing::Path].into_iter().find_map(|drawing| preset_corners(name, drawing))
 }
 
 /// Corners as the agent gives them: [[x, y], ...] or x, y, x, y...
 fn corners(saved: &Saved) -> Result<Vec<glam::Vec2>, String> {
-    let wrong = || "outline is a list of corners, [[x, y], ...], each -1 to 1; 3 to 32 of them.".to_owned();
+    let wrong = || "outline is a list of corners, [[x, y], ...], each -1 to 1; 3 to 32 of them (2 to 32 for a Pipe's path).".to_owned();
     let Saved::List(items) = saved else { return Err(wrong()) };
     let mut flat = Vec::new();
     for item in items {
@@ -375,10 +538,15 @@ fn corners(saved: &Saved) -> Result<Vec<glam::Vec2>, String> {
     }
     let flat: Option<Vec<f32>> = flat.into_iter().map(|n| n.filter(|n| n.is_finite()).map(|n| n as f32)).collect();
     let flat = flat.ok_or_else(wrong)?;
-    if flat.len() % 2 != 0 || !(6..=2 * sculpt_solid::model::MAX_POINTS).contains(&flat.len()) {
+    if flat.len() % 2 != 0 || !(4..=2 * sculpt_solid::model::MAX_POINTS).contains(&flat.len()) {
         return Err(wrong());
     }
     Ok(flat.chunks_exact(2).map(|c| glam::Vec2::new(c[0], c[1])).collect())
+}
+
+/// An axis of a group's bend as the agent reads it.
+fn axis_name(axis: u8) -> &'static str {
+    ["X", "Y", "Z", "Auto"][axis.min(ANY_AXIS) as usize]
 }
 
 /// An axis as the agent names it: X, Y or Z (or 0, 1, 2).
@@ -418,7 +586,7 @@ fn read_given(args: Args) -> Result<Given, String> {
     };
     let join = match args.text("join") {
         None => None,
-        Some(word) => Some(Join::ALL.into_iter().find(|j| same_word(word, j.name())).ok_or("join is Soft or Chamfer.")?),
+        Some(word) => Some(Join::ALL.into_iter().find(|j| same_word(word, j.name())).ok_or("join is Soft, Fillet or Chamfer.")?),
     };
     let hollow = match args.get("hollow") {
         None => None,
@@ -451,7 +619,29 @@ fn read_given(args: Args) -> Result<Given, String> {
         None => None,
         Some(_) => Some(args.number("repeat_spread").filter(|v| v.is_finite()).ok_or("repeat_spread is degrees, 1 to 360.")?.clamp(1.0, 360.0)),
     };
+    let within = |name: &str, most: f32, what: &str| -> Result<Option<f32>, String> {
+        match args.get(name) {
+            None => Ok(None),
+            Some(_) => args.number(name).filter(|v| v.is_finite()).map(|v| Some(v.clamp(-most, most))).ok_or_else(|| format!("{name} is {what}, {} to {most}.", -most)),
+        }
+    };
+    let axis_or_any = |name: &str| -> Result<Option<u8>, String> {
+        match args.text(name) {
+            Some(word) if same_word(word, "Auto") => Ok(Some(ANY_AXIS)),
+            _ => axis_word(args, name).map_err(|_| format!("{name} is X, Y, Z or Auto.")),
+        }
+    };
     Ok(Given {
+        bend: within("bend", MAX_BEND, "in degrees")?,
+        twist: within("twist", MAX_TWIST, "in degrees")?,
+        // A shape's own taper goes by the same word, and has its own range.
+        narrow: args.number("taper").filter(|v| v.is_finite()).map(|v| v.clamp(-MAX_NARROW, MAX_NARROW)),
+        bend_along: axis_or_any("bend_along")?,
+        bend_toward: axis_or_any("bend_toward")?,
+        text: args.text("text").map(str::to_owned),
+        font: args.text("font").map(str::to_owned),
+        picture: args.text("picture").map(str::to_owned),
+        swap: args.flag("swap"),
         position,
         size,
         rotation,
@@ -462,6 +652,11 @@ fn read_given(args: Args) -> Result<Given, String> {
         hollow,
         name: args.text("shape_name").map(str::to_owned),
         sides: count("sides", 12)?.map(|n| n.max(3)),
+        arc: match args.get("arc") {
+            None => None,
+            Some(_) => Some(args.number("arc").filter(|v| (MIN_ARC..=FULL_ARC).contains(v)).ok_or("arc is in degrees, 5 to 360: 360 is the whole shape, 180 its front half.")?),
+        },
+        taper: unit("taper").map(|v| v.min(1.0)),
         depth: positive("depth")?,
         width: positive("width")?,
         repeat: count("repeat", MAX_REPEAT)?,
@@ -474,10 +669,9 @@ fn read_given(args: Args) -> Result<Given, String> {
         outline_preset: match args.text("outline_preset") {
             None => None,
             Some(name) => Some(
-                preset_corners(name, false)
-                    .or_else(|| preset_corners(name, true))
+                any_preset(name, Drawing::Outline)
                     .map(|_| name.to_owned())
-                    .ok_or("outline_preset is one of L Bracket, T Shape, Cross, Arrow, Star, Tapered, Knob, Bolt, Vase, Dome, Bell or Spindle.")?,
+                    .ok_or("outline_preset is one of L Bracket, T Shape, Cross, Arrow, Star, Tapered, Knob, Bolt, Vase, Dome, Bell, Spindle, Elbow, Straight, S Bend, U Bend, Hook or Zigzag.")?,
             ),
         },
     })
@@ -516,6 +710,7 @@ impl ShapesTool {
                 Ok(format!("{text} {}", self.list_report(cx)))
             })(),
             "copy" => self.command_copy(cx, args),
+            "pull" => self.command_pull(cx, args),
             "select" => self.command_select(args),
             "add_sculpt" => (|| {
                 let wanted = args.text("object").ok_or("object is needed: which object to use, by name.")?.trim().to_owned();
@@ -528,6 +723,20 @@ impl ShapesTool {
                 let index = self.add_sculpt_now(cx, object)?;
                 let world = self.space.piece_to_world(&self.session.shapes.build.pieces[index]);
                 Ok(format!("Made {wanted} shape {}. {}", index + 1, report(&[("shape", shape_report(&self.session.shapes, index, world, true, &self.space))])))
+            })(),
+            "blend_into" => (|| {
+                let wanted = args.text("object").ok_or("object is needed: which object to blend into, by name.")?.trim().to_owned();
+                let scene = cx.scene();
+                let object = scene
+                    .objects()
+                    .into_iter()
+                    .find(|&id| scene.info(id).is_some_and(|info| info.name.eq_ignore_ascii_case(&wanted)))
+                    .ok_or_else(|| format!("There is no object called \"{wanted}\"."))?;
+                if let Some(detail) = args.number("detail").filter(|v| v.is_finite()) {
+                    let detail = detail.round().clamp(MIN_DETAIL, MAX_DETAIL);
+                    self.panel_or_command_edit(cx, |shapes, _| shapes.detail = detail);
+                }
+                self.blend_now(cx, object)
             })(),
             "save_part" => {
                 let name = args.text("part_name").unwrap_or_default().to_owned();
@@ -689,6 +898,21 @@ impl ShapesTool {
         if let Some(around) = given.repeat_around {
             out.repeat.centre = space.to_build(around);
         }
+        if let Some(bend) = given.bend {
+            out.deform.bend = bend;
+        }
+        if let Some(twist) = given.twist {
+            out.deform.twist = twist;
+        }
+        if let Some(narrow) = given.narrow {
+            out.deform.taper = narrow;
+        }
+        if let Some(along) = given.bend_along {
+            out.deform.along = along;
+        }
+        if let Some(toward) = given.bend_toward {
+            out.deform.toward = toward;
+        }
         out.sane()
     }
 
@@ -809,6 +1033,7 @@ impl ShapesTool {
             ("shell", self.space.length_to_world(shapes.build.shell).into()),
             ("parts", Saved::List(self.parts.iter().map(|p| Saved::from(p.as_str())).collect())),
             ("sculpted_since", self.session.sculpted.into()),
+            ("can_blend_into", Saved::List(self.blend_choices(cx).iter().map(|(_, name)| Saved::from(name.as_str())).collect())),
         ])
     }
 
@@ -831,13 +1056,18 @@ impl ShapesTool {
 
     fn command_add(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
         let kind = match args.text("kind") {
-            Some(word) => Kind::ALL.into_iter().find(|k| same_word(word, k.name())).ok_or_else(|| format!("kind is {KIND_WORDS}"))?,
+            Some(word) => Kind::ALL.into_iter().chain([Kind::Stamp]).find(|k| same_word(word, k.name())).ok_or_else(|| format!("kind is {KIND_WORDS}"))?,
             None => return Err(format!("Give the kind of shape: {KIND_WORDS}")),
         };
         if self.session.shapes.len() >= MAX_SHAPES {
             return Err(format!("This object has {MAX_SHAPES} shapes, the most one may have."));
         }
         let given = read_given(args)?;
+        given.fits(kind)?;
+        let stamp = match kind {
+            Kind::Stamp => Some(given.stamp(None)?.ok_or("Give a Stamp its text (the words it is) or its picture (a picture file's whole path).")?),
+            _ => None,
+        };
         let into = self.which_group(args)?;
         let radius = self.default_radius(cx);
         let radius_world = self.space.length_to_world(radius);
@@ -846,8 +1076,13 @@ impl ShapesTool {
             None => self.agent_spot(cx, radius_world),
         };
         let mut piece = self.make_piece(kind, centre, radius);
+        if let Some(stamp) = &stamp {
+            crate::stamps::put_on(&mut piece, stamp, radius);
+            crate::stamps::keep(&mut self.session.shapes.build, stamp);
+        }
         piece = self.apply(piece, &given);
-        let index = self.add_piece(cx, piece, given.name.clone(), into);
+        let name = given.name.clone().or_else(|| stamp.as_deref().and_then(crate::stamps::stamp_name));
+        let index = self.add_piece(cx, piece, name, into);
         let name = self.session.shapes.names[index].clone();
         let world = self.space.piece_to_world(&self.session.shapes.build.pieces[index]);
         Ok(format!(
@@ -868,7 +1103,7 @@ impl ShapesTool {
         }
         match given.size {
             Some(Ok(size)) => world.scale = size,
-            Some(Err(largest)) => world.scale = unit_half(piece.kind) * largest,
+            Some(Err(largest)) => world.scale = crate::shapes::unit_half_of(piece.kind, piece.sculpt) * largest,
             None => {}
         }
         let mut out = self.space.piece_from_world(&piece, world);
@@ -888,12 +1123,18 @@ impl ShapesTool {
         }
         if let Some(hollow) = given.hollow {
             out.hollow = if hollow > 0.0 { hollow.max(0.02) } else { 0.0 };
-            if out.kind != Kind::Tube {
+            if !out.kind.has_bore() {
                 out.hollow = out.hollow.min(0.95);
             }
         }
         if let Some(sides) = given.sides {
             out.sides = sides;
+        }
+        if let Some(arc) = given.arc.filter(|_| out.kind.has_arc()) {
+            out.arc = arc;
+        }
+        if let Some(taper) = given.taper.filter(|_| out.kind.has_taper()) {
+            out.taper = taper;
         }
         if let Some(depth) = given.depth {
             out.depth = space.length_to_build(depth);
@@ -920,8 +1161,7 @@ impl ShapesTool {
             out.repeat.centre = space.to_build(around);
         }
         if let Some(name) = &given.outline_preset {
-            let turned = out.kind == Kind::Turned;
-            if let Some(corners) = preset_corners(name, turned).or_else(|| preset_corners(name, !turned)) {
+            if let Some(corners) = any_preset(name, out.kind.drawing()) {
                 out.outline = sculpt_solid::Outline::from_corners(corners);
             }
         }
@@ -934,6 +1174,7 @@ impl ShapesTool {
     fn command_set(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
         let index = self.which(args)?;
         let given = read_given(args)?;
+        given.fits(self.session.shapes.build.pieces[index].kind)?;
         let shown = args.flag("shown");
         let order = match args.get("order") {
             None => None,
@@ -948,11 +1189,23 @@ impl ShapesTool {
             Some(Saved::Number(n)) if *n < 0.5 => Some(None),
             _ => self.which_group(args)?.map(Some),
         };
-        let piece = self.apply(self.session.shapes.build.pieces[index], &given);
+        // Other words or another picture: as wide for its height as the new one is where the old was.
+        let mut piece = self.session.shapes.build.pieces[index];
+        let stamp_now = sculpt_solid::stamp::find(piece.sculpt).filter(|_| piece.kind == Kind::Stamp);
+        let stamp = given.stamp(stamp_now.as_deref())?;
+        if let Some(stamp) = &stamp {
+            let was = stamp_now.as_ref().map_or(piece.half.x / piece.half.z.max(1e-6), |old| old.aspect());
+            piece.half.x = (piece.half.x * stamp.aspect() / was.max(1e-6)).max(1e-4);
+            piece.sculpt = stamp.key();
+        }
+        let piece = self.apply(piece, &given);
         let name = given.name.as_deref().map(crate::shapes::clean_name).filter(|n| !n.is_empty());
         let mut at = index;
         self.panel_or_command_edit(cx, |shapes, selected| {
             shapes.build.pieces[index] = piece;
+            if let Some(stamp) = &stamp {
+                crate::stamps::keep(&mut shapes.build, stamp);
+            }
             if let Some(shown) = shown {
                 shapes.build.pieces[index].shown = shown;
             }
@@ -971,6 +1224,33 @@ impl ShapesTool {
         });
         let world = self.space.piece_to_world(&self.session.shapes.build.pieces[at]);
         Ok(format!("Shape {} set. {}", at + 1, report(&[("shape", shape_report(&self.session.shapes, at, world, true, &self.space))])))
+    }
+
+    fn command_pull(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {
+        const SIDES: &str = "side is +X, -X, +Y, -Y, +Z or -Z: a side of the shape, along its own axes.";
+        let index = self.which(args)?;
+        let side = Side::parse(args.text("side").ok_or(SIDES)?).ok_or(SIDES)?;
+        let size = self.space.piece_to_world(&self.session.shapes.build.pieces[index]).scale[side.axis];
+        let by = match (args.get("by"), args.get("to")) {
+            (Some(_), Some(_)) => return Err("Give by or to, not both.".into()),
+            (Some(_), None) => args.number("by").filter(|v| v.is_finite()).ok_or("by is a number: how far out the side goes, negative to push it in.")?,
+            (None, Some(_)) => args.number("to").filter(|v| v.is_finite() && *v > 0.0).ok_or("to is a number above 0: the shape's whole size along that axis afterwards.")? - size,
+            (None, None) => return Err("by is needed (how far out the side goes, negative to push it in), or to (the shape's whole size along that axis afterwards).".into()),
+        };
+        self.session.pick_one(Some(index));
+        self.pull_side(cx, index, side, by);
+        let world = self.space.piece_to_world(&self.session.shapes.build.pieces[index]);
+        let axis = ["X", "Y", "Z"][side.axis];
+        Ok(format!(
+            "Pulled the {} side of shape {} {} by {:.4}: it is {:.4} along its {axis} now, and its {} side is where it was. {}",
+            side.name(),
+            index + 1,
+            if by < 0.0 { "in" } else { "out" },
+            by.abs(),
+            world.scale[side.axis],
+            side.opposite().name(),
+            report(&[("shape", shape_report(&self.session.shapes, index, world, true, &self.space))])
+        ))
     }
 
     fn command_copy(&mut self, cx: &mut Ctx, args: Args) -> Result<String, String> {

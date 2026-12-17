@@ -20,6 +20,7 @@ use crate::sculpt::{Brush, Settings};
 const COLUMNS: usize = 2;
 const GAP: f32 = 4.0;
 const ROW: f32 = 24.0;
+const LIBRARY_CARD: &str = "Brushes";
 /// The sizes a row's name is tried at, largest first (see `row`). No
 /// smaller: at an interface size of 75% the second is eight pixels tall.
 const NAME_SIZES: [f32; 2] = [12.0, 11.0];
@@ -204,6 +205,44 @@ fn found(library: &Library, find: &str) -> Vec<usize> {
     (0..entries.len()).filter(|&i| entries[i].name.to_lowercase().contains(&find)).collect()
 }
 
+/// The brush in hand and a few common picks, above the stroke controls.
+pub(super) fn quick_pick(
+    ui: &mut Ui,
+    (library, s, keys): (&Library, &Settings, &Keymap),
+    tips: bool,
+    actions: &mut Vec<Action>,
+) {
+    let in_hand = (!s.mask_mode).then(|| library.selected(s));
+    let name = in_hand.map_or("Mask Painting", |i| &library.entries()[i].name);
+    ui.horizontal(|ui| {
+        let more_width = 95.0;
+        let label_width = ui.available_width() - more_width - ui.spacing().item_spacing.x;
+        let label = egui::Label::new(egui::RichText::new(name).font(theme::bold(14.0)).color(theme::TEXT())).truncate();
+        theme::tip(ui.add_sized([label_width, 28.0], label), tips, name);
+        let more = theme::button(ui, more_width, "All Brushes", ButtonStyle::default());
+        if theme::tip(more, tips, "Open the searchable brush library.").clicked() {
+            theme::open_category(ui, LIBRARY_CARD);
+            ui.data_mut(|d| d.insert_temp(Id::new("reveal_brush_library"), true));
+        }
+    });
+    let clay = library
+        .named(library::shipped::IN_HAND)
+        .filter(|&i| library.entries()[i].origin == Origin::Shipped)
+        .unwrap_or_else(|| Library::base(Brush::Clay));
+    ui.horizontal(|ui| {
+        let width = theme::row_width(ui, 3, ui.spacing().item_spacing.x);
+        for i in [clay, Library::base(Brush::Move), Library::base(Brush::Smooth)] {
+            let entry = &library.entries()[i];
+            let style = ButtonStyle { active: (in_hand == Some(i)).then_some(ACCENT()), ..Default::default() };
+            let key = keys.badge(&keymap::brush_id(&entry.name));
+            let pick = theme::button(ui, width, &entry.name, style);
+            if theme::tip(pick, tips, &tip_of(library, i, &key)).clicked() {
+                actions.push(Action::Brush(Ask::Select(i)));
+            }
+        }
+    });
+}
+
 /// The top of the card: a box to find a brush by name, and the \u{2026} button
 /// with the brush in hand's menu. Gives back what is typed in the box.
 fn find_row(ui: &mut Ui, library: &Library, in_hand: usize, tips: bool, actions: &mut Vec<Action>) -> String {
@@ -214,6 +253,9 @@ fn find_row(ui: &mut Ui, library: &Library, in_hand: usize, tips: bool, actions:
         let width = (ui.available_width() - menu - GAP).max(40.0);
         let field = egui::TextEdit::singleline(&mut text).hint_text("Find a brush").font(theme::font(12.0)).desired_width(width);
         let field = ui.add(field);
+        if ui.data_mut(|d| d.remove_temp::<bool>(Id::new("reveal_brush_library"))).unwrap_or(false) {
+            field.scroll_to_me(None);
+        }
         // Esc in the box empties it.
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             text.clear();
@@ -393,7 +435,7 @@ pub fn card(
     let mut yours: Vec<usize> = (0..entries.len()).filter(|&i| entries[i].origin == Origin::User).collect();
     yours.sort_by_key(|&i| entries[i].name.to_lowercase());
     let summary = if s.mask_mode { "Mask" } else { entries[in_hand].name.as_str() };
-    theme::category(ui, "Brushes", theme::lit(ACCENT()), summary, true, |ui| {
+    theme::category(ui, LIBRARY_CARD, theme::lit(ACCENT()), summary, false, |ui| {
         ui.spacing_mut().item_spacing = vec2(GAP, GAP);
         let find = find_row(ui, library, in_hand, tips, actions);
         if !find.trim().is_empty() {

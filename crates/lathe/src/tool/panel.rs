@@ -49,43 +49,44 @@ pub(super) fn grouped(n: usize) -> String {
 impl Lathe {
     pub(super) fn show_panel(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
         let summary = if self.built.has_mesh { format!("{} tris", theme::count(self.built.triangles)) } else { String::new() };
-        theme::category(ui, "Lathe", ACCENT_LATHE, &summary, true, |ui| {
+        theme::category_as(ui, "Lathe", "Lathe Controls", ACCENT_LATHE, &summary, true, |ui| {
             self.top_row(ui, cx);
             match &self.job {
                 Some(job) => theme::line(ui, &format!("Making: {}", job.progress()), theme::OK),
-                None => theme::line(ui, "Shaping - drag the handles on the outline in the viewport.", theme::HINT()),
-            }
-            self.presets(ui, cx);
-            self.history_row(ui, cx);
-            self.options(ui, cx);
-            self.sliders(ui, cx);
-            self.point_row(ui, cx);
-            let r = theme::button(ui, ui.available_width(), "Move Axis to View Centre", ButtonStyle::default());
-            let help = "Moves the lathe's axis to the middle of the view, keeping the shape - to build it where it will be used.";
-            if theme::tip(r, cx.tips, help).clicked() {
-                self.move_axis_to_view_centre(cx);
+                None => theme::line(ui, "Drag the handles to reshape the outline.", theme::HINT()),
             }
             self.stats(ui);
+            self.presets(ui, cx);
+            self.history_row(ui, cx);
+            if theme::fold(ui, "Lathe Settings", false, false) {
+                self.options(ui, cx);
+                self.sliders(ui, cx);
+                self.point_row(ui, cx);
+                let r = theme::button(ui, ui.available_width(), "Move Axis to View Centre", ButtonStyle::default());
+                let help = "Moves the lathe's axis to the middle of the view while keeping the shape.";
+                if theme::tip(r, cx.tips, help).clicked() {
+                    self.move_axis_to_view_centre(cx);
+                }
+            }
         });
         theme::category(ui, "Lathe Shortcuts", theme::KEY, "", false, |ui| theme::shortcuts(ui, SHORTCUTS));
     }
 
     fn top_row(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
-        ui.horizontal(|ui| {
-            let w = theme::row_width(ui, 2, 6.0);
-            ui.add_enabled_ui(self.job.is_none() && self.built.has_mesh, |ui| {
-                let style = ButtonStyle { icon: cx.icon("check"), active: Some(ACCENT()), ..Default::default() };
-                let r = theme::button(ui, w, "Create Mesh", style);
-                let help = "Turns the shape into a real sculptable object (Enter). The profile is kept, so you can make variations.";
-                if theme::tip(r, cx.tips, help).clicked() {
-                    self.create(cx);
-                }
-            });
-            let r = theme::button(ui, w, "Done", ButtonStyle { badge: "Esc", ..Default::default() });
-            if theme::tip(r, cx.tips, "Puts the lathe away and goes back to sculpting. The profile is kept for next time.").clicked() {
-                cx.finish();
+        ui.add_enabled_ui(self.job.is_none() && self.built.has_mesh, |ui| {
+            let style = ButtonStyle { icon: cx.icon("check"), active: Some(ACCENT()), badge: "Enter", ..Default::default() };
+            let r = theme::button(ui, ui.available_width(), "Create Mesh", style);
+            let help = "Turns the profile into a new sculptable object and opens the Brush tab. The profile is kept for another shape.";
+            if theme::tip(r, cx.tips, help).clicked() {
+                self.create(cx);
             }
         });
+        if sculpt_toolkit::floating::is_floating(ui.ctx(), "Lathe") {
+            let r = theme::button(ui, ui.available_width(), "Back to Brush", ButtonStyle::default());
+            if theme::tip(r, cx.tips, "Return to the Brush tab. The profile is kept for next time.").clicked() {
+                cx.finish();
+            }
+        }
     }
 
     fn presets(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {

@@ -25,6 +25,10 @@ pub const MAX_RADIAL: u8 = 24;
 pub const MAX_POINTS: usize = 32;
 /// Largest length a depth, a width or a fixed edge size may be.
 const MAX_LENGTH: f32 = 1.0e4;
+/// A whole turn, in degrees: a turned shape that is all there ([`Piece::arc`]).
+pub const FULL_ARC: f32 = 360.0;
+/// The least of its turn an arc may leave of a shape, in degrees.
+pub const MIN_ARC: f32 = 5.0;
 
 /// The simple shapes. Each fills the box of its piece's half sizes, so sizing a piece along one of
 /// its own axes always does the obvious thing.
@@ -54,16 +58,28 @@ pub enum Kind {
     /// A flat outline of the piece's own drawing ([`Piece::outline`], seen from above, its X the
     /// piece's X and its Y the piece's -Z), standing up as tall as the piece along its own Y.
     Outline,
+    /// An outline traced in the viewport, extruded along the drawing view.
+    Lasso,
     /// A profile of the piece's own drawing ([`Piece::outline`]: its X out from the piece's Y axis,
     /// its Y up it) turned round that axis, as on a lathe.
     Turned,
+    /// A round bar that follows a path of the piece's own drawing ([`Piece::outline`], read as a
+    /// line from its first point to its last, not closed; seen from above as an Outline's is). The
+    /// bar is as thick as the piece's Y size (or its box's width, if that is less) and the path
+    /// fills the rest of its box; its corners are bent to the piece's round, its far end is thinner
+    /// by the piece's taper, and a hollow below 1 bores it through from end to end.
+    Pipe,
     /// A sculpted object's own shape ([`Piece::sculpt`]), filling the piece's box. Not a tile: it
     /// comes from an object of the scene.
     Sculpt,
+    /// A flat picture ([`Piece::sculpt`] names its [`Stamp`](crate::Stamp)): lettering, a logo, any
+    /// black-and-white image, seen from above as an Outline's drawing is and standing up as tall as
+    /// the piece along its own Y. Not in [`Kind::ALL`]: it is nothing until it has its picture.
+    Stamp,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [
+    pub const ALL: [Kind; 13] = [
         Kind::Ball,
         Kind::Box,
         Kind::Cylinder,
@@ -76,7 +92,26 @@ impl Kind {
         Kind::Slot,
         Kind::Outline,
         Kind::Turned,
+        Kind::Pipe,
     ];
+
+    /// Whether a shape of this kind can be only a part of its turn round its own Y
+    /// ([`Piece::arc`]): the kinds that are round about that axis and worth cutting to a sector.
+    pub fn has_arc(self) -> bool {
+        matches!(self, Kind::Cylinder | Kind::Cone | Kind::Ring | Kind::Tube | Kind::Turned)
+    }
+
+    /// Whether a shape of this kind can narrow towards its top ([`Piece::taper`]); a pipe narrows
+    /// towards the end of its path.
+    pub fn has_taper(self) -> bool {
+        matches!(self, Kind::Box | Kind::Cylinder | Kind::Prism | Kind::Tube | Kind::Pipe)
+    }
+
+    /// Whether the shape is a wall round a hole that goes right through it, the wall as thick as
+    /// [`Piece::hollow`] says (1 is no hole at all): a tube, and a pipe.
+    pub fn has_bore(self) -> bool {
+        matches!(self, Kind::Tube | Kind::Pipe)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -91,31 +126,61 @@ impl Kind {
             Kind::Tube => "Tube",
             Kind::Slot => "Slot",
             Kind::Outline => "Outline",
+            Kind::Lasso => "Lasso Form",
             Kind::Turned => "Turned",
+            Kind::Pipe => "Pipe",
             Kind::Sculpt => "Sculpt",
+            Kind::Stamp => "Stamp",
         }
     }
 
     /// The kind with this name, whatever its capitals.
     pub fn from_name(name: &str) -> Option<Kind> {
-        Kind::ALL.into_iter().chain([Kind::Sculpt]).find(|kind| kind.name().eq_ignore_ascii_case(name.trim()))
+        Kind::ALL.into_iter().chain([Kind::Sculpt, Kind::Stamp, Kind::Lasso]).find(|kind| kind.name().eq_ignore_ascii_case(name.trim()))
     }
 
-    /// Whether its own edges can be rounded off. A ball, a capsule and a ring are round already.
+    /// Whether its own edges can be rounded off. A ball, a capsule and a ring are round already. A
+    /// pipe's round is how wide it bends at the corners of its path.
     pub fn has_round(self) -> bool {
         !matches!(self, Kind::Ball | Kind::Capsule | Kind::Ring | Kind::Turned | Kind::Sculpt)
     }
 
-    /// Whether its shape is drawn: an outline or a profile, kept in [`Piece::outline`].
+    /// Whether its shape is drawn: an outline, a profile or a path, kept in [`Piece::outline`].
     pub fn is_drawn(self) -> bool {
-        matches!(self, Kind::Outline | Kind::Turned)
+        matches!(self, Kind::Outline | Kind::Lasso | Kind::Turned | Kind::Pipe)
+    }
+
+    /// What its drawing is; an outline for a kind that has none.
+    pub fn drawing(self) -> Drawing {
+        match self {
+            Kind::Turned => Drawing::Profile,
+            Kind::Pipe => Drawing::Path,
+            _ => Drawing::Outline,
+        }
     }
 }
 
-/// The ready-made outlines (`turned` false) or profiles (true): a name, and corners in order in the
-/// square from -1 to 1 each way. A profile's corners are all at or right of 0, the axis it turns
-/// round.
-pub fn outline_presets(turned: bool) -> &'static [(&'static str, &'static [[f32; 2]])] {
+/// What the points of a drawn piece ([`Piece::outline`]) are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Drawing {
+    /// A closed outline seen from above: an Outline's.
+    Outline,
+    /// A closed profile, all of it at or right of the axis it turns round: a Turned piece's.
+    Profile,
+    /// A line from the first point to the last, not closed: the path a Pipe follows.
+    Path,
+}
+
+impl Drawing {
+    /// The fewest points it can have.
+    pub fn fewest(self) -> usize {
+        if self == Drawing::Path { 2 } else { 3 }
+    }
+}
+
+/// The ready-made drawings of one sort: a name, and points in order in the square from -1 to 1 each
+/// way. A profile's corners are all at or right of 0, the axis it turns round.
+pub fn outline_presets(drawing: Drawing) -> &'static [(&'static str, &'static [[f32; 2]])] {
     const OUTLINES: &[(&str, &[[f32; 2]])] = &[
         ("L Bracket", &[[-1.0, -1.0], [1.0, -1.0], [1.0, -0.4], [-0.4, -0.4], [-0.4, 1.0], [-1.0, 1.0]]),
         ("T Shape", &[[-1.0, 1.0], [-1.0, 0.4], [-0.3, 0.4], [-0.3, -1.0], [0.3, -1.0], [0.3, 0.4], [1.0, 0.4], [1.0, 1.0]]),
@@ -152,7 +217,19 @@ pub fn outline_presets(turned: bool) -> &'static [(&'static str, &'static [[f32;
             &[[0.0, -1.0], [0.3, -1.0], [0.3, -0.8], [0.8, -0.6], [0.8, -0.4], [0.3, -0.2], [0.3, 0.2], [0.8, 0.4], [0.8, 0.6], [0.3, 0.8], [0.3, 1.0], [0.0, 1.0]],
         ),
     ];
-    if turned { PROFILES } else { OUTLINES }
+    const PATHS: &[(&str, &[[f32; 2]])] = &[
+        ("Elbow", &[[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]),
+        ("Straight", &[[-1.0, 0.0], [1.0, 0.0]]),
+        ("S Bend", &[[-1.0, -1.0], [0.0, -1.0], [0.0, 1.0], [1.0, 1.0]]),
+        ("U Bend", &[[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 1.0]]),
+        ("Hook", &[[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0], [1.0, 0.0]]),
+        ("Zigzag", &[[-1.0, -1.0], [-0.33, 1.0], [0.33, -1.0], [1.0, 1.0]]),
+    ];
+    match drawing {
+        Drawing::Outline => OUTLINES,
+        Drawing::Profile => PROFILES,
+        Drawing::Path => PATHS,
+    }
 }
 
 /// A drawn outline or profile: up to [`MAX_POINTS`] corners in order, each in the square from -1 to
@@ -166,7 +243,7 @@ pub struct Outline {
 
 impl Default for Outline {
     fn default() -> Outline {
-        Outline::from_corners(outline_presets(false)[0].1)
+        Outline::from_corners(outline_presets(Drawing::Outline)[0].1)
     }
 }
 
@@ -190,9 +267,10 @@ impl Outline {
         &self.points[..self.count as usize]
     }
 
-    /// Every corner a number in the square (a profile's right of its axis), or the first ready-made
-    /// one when fewer than three corners are left.
-    pub fn sane(&self, turned: bool) -> Outline {
+    /// Every point a number in the square (a profile's right of its axis), or the first ready-made
+    /// one when fewer are left than the drawing can have.
+    pub fn sane(&self, drawing: Drawing) -> Outline {
+        let turned = drawing == Drawing::Profile;
         let points: Vec<Vec2> = self
             .points()
             .iter()
@@ -202,7 +280,7 @@ impl Outline {
                 if turned { Vec2::new(p.x.max(0.0), p.y) } else { p }
             })
             .collect();
-        if points.len() < 3 { Outline::from_corners(outline_presets(turned)[0].1) } else { Outline::new(&points) }
+        if points.len() < drawing.fewest() { Outline::from_corners(outline_presets(drawing)[0].1) } else { Outline::new(&points) }
     }
 }
 
@@ -252,18 +330,22 @@ impl Mode {
 /// The edge where a piece meets the rest, when its blend is above zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Join {
-    /// A rounded fillet: clay pressed together.
+    /// Rounded: clay pressed together.
     Soft,
+    /// A round of one radius, the blend's width, where the two faces meet square: a machined
+    /// fillet.
+    Fillet,
     /// A flat bevel: a machined edge.
     Chamfer,
 }
 
 impl Join {
-    pub const ALL: [Join; 2] = [Join::Soft, Join::Chamfer];
+    pub const ALL: [Join; 3] = [Join::Soft, Join::Fillet, Join::Chamfer];
 
     pub fn name(self) -> &'static str {
         match self {
             Join::Soft => "Soft",
+            Join::Fillet => "Fillet",
             Join::Chamfer => "Chamfer",
         }
     }
@@ -387,10 +469,18 @@ pub struct Piece {
     /// The piece is the mirror image of its shape across its own planes named here: what a mirror
     /// twin is (see [`Piece::mirrored`]). Not kept in files: a piece a person made has none.
     pub flip: [bool; 3],
-    /// A Sculpt piece's sculpt ([`crate::Sculpted::key`]); 0 for none.
+    /// A Sculpt piece's sculpt ([`crate::Sculpted::key`]) or a Stamp piece's stamp
+    /// ([`crate::Stamp::key`]); 0 for none.
     pub sculpt: u64,
     /// The group it belongs to ([`Group::id`]); 0 for none, when it acts on the whole build.
     pub group: u32,
+    /// How much of its turn round its own Y is there, in degrees, centred on its front (+Z):
+    /// [`FULL_ARC`] is all of it, 180 the front half, 90 a quarter. For the kinds that
+    /// [`Kind::has_arc`]: a part-turned tube is a curved plate.
+    pub arc: f32,
+    /// How much narrower its top (+Y) is than its bottom: 0 keeps its sides straight, 0.5 makes the
+    /// top half as wide, 1 brings it to a point. For the kinds that [`Kind::has_taper`].
+    pub taper: f32,
 }
 
 impl Piece {
@@ -400,8 +490,10 @@ impl Piece {
             Kind::Ring => Vec3::new(0.5, 0.12, 0.5),
             Kind::Capsule => Vec3::new(0.3, 0.5, 0.3),
             Kind::Slot => Vec3::new(0.5, 0.2, 0.15),
-            Kind::Outline => Vec3::new(0.5, 0.15, 0.5),
+            Kind::Outline | Kind::Lasso => Vec3::new(0.5, 0.15, 0.5),
             Kind::Turned => Vec3::new(0.35, 0.5, 0.35),
+            Kind::Pipe => Vec3::new(0.5, 0.08, 0.5),
+            Kind::Stamp => Vec3::new(0.5, 0.06, 0.2),
             _ => Vec3::splat(0.5),
         };
         Piece {
@@ -412,18 +504,29 @@ impl Piece {
             mode: Mode::Add,
             blend: 0.25,
             join: Join::Soft,
-            round: if kind == Kind::Box { 0.1 } else { 0.0 },
-            hollow: if kind == Kind::Tube { 0.25 } else { 0.0 },
+            round: match kind {
+                Kind::Box => 0.1,
+                Kind::Pipe => 0.3,
+                _ => 0.0,
+            },
+            hollow: match kind {
+                Kind::Tube => 0.25,
+                // A solid bar until a wall is asked for.
+                Kind::Pipe => 1.0,
+                _ => 0.0,
+            },
             shown: true,
             sides: 6,
             depth: 0.06,
             width: 0.03,
             fixed: false,
             repeat: Repeat::default(),
-            outline: Outline::from_corners(outline_presets(kind == Kind::Turned)[0].1),
+            outline: Outline::from_corners(outline_presets(kind.drawing())[0].1),
             flip: [false; 3],
             sculpt: 0,
             group: 0,
+            arc: FULL_ARC,
+            taper: 0.0,
         }
     }
 
@@ -461,7 +564,11 @@ impl Piece {
         let edge = |v: f32| if self.fixed { length(v) } else { unit(v) };
         let half = Vec3::new(number(self.half.x, 0.5), number(self.half.y, 0.5), number(self.half.z, 0.5)).abs().max(Vec3::splat(MIN_HALF));
         let rotation = if self.rotation.is_finite() && self.rotation.length_squared() > 1e-12 { self.rotation.normalize() } else { Quat::IDENTITY };
-        let hollow = if self.kind == Kind::Tube { number(self.hollow, 0.25).clamp(0.02, 1.0) } else { unit(self.hollow) };
+        let hollow = match self.kind {
+            Kind::Tube => number(self.hollow, 0.25).clamp(0.02, 1.0),
+            Kind::Pipe => number(self.hollow, 1.0).clamp(0.02, 1.0),
+            _ => unit(self.hollow),
+        };
         Piece {
             position: if self.position.is_finite() { self.position } else { Vec3::ZERO },
             rotation,
@@ -473,27 +580,52 @@ impl Piece {
             depth: length(self.depth).max(MIN_HALF),
             width: length(self.width).max(MIN_HALF),
             repeat: self.repeat.sane(),
-            outline: self.outline.sane(self.kind == Kind::Turned),
+            outline: self.outline.sane(self.kind.drawing()),
+            arc: number(self.arc, FULL_ARC).clamp(MIN_ARC, FULL_ARC),
+            taper: unit(self.taper),
             ..*self
         }
+    }
+
+    /// Half the angle (radians) of the part of its turn the piece keeps, either side of its front.
+    /// `None` when all of it is there, as it always is for a kind with no arc.
+    pub fn arc_half_angle(&self) -> Option<f32> {
+        let arc = if self.arc.is_finite() { self.arc.clamp(MIN_ARC, FULL_ARC) } else { FULL_ARC };
+        (self.kind.has_arc() && arc < FULL_ARC - 0.01).then(|| (arc * 0.5).to_radians())
+    }
+
+    /// How much narrower the top is, 0 to 1; 0 for a kind that does not taper.
+    pub fn taper_amount(&self) -> f32 {
+        if self.kind.has_taper() && self.taper.is_finite() { self.taper.clamp(0.0, 1.0) } else { 0.0 }
     }
 
     /// The piece's thickness: the sum of its two smaller half sizes.
     pub fn thickness(&self) -> f32 {
         let h = self.half.abs();
-        h.x + h.y + h.z - h.max_element()
+        let two_smaller = h.x + h.y + h.z - h.max_element();
+        // A pipe is as thick as its bar, however far its path goes.
+        if self.kind == Kind::Pipe { two_smaller.min(2.0 * h.y) } else { two_smaller }
     }
 
     /// How wide the join with the rest is, as a length: for a piece that is not fixed, the blend
     /// against the piece's thickness, so a long thin piece joins in proportion to how thick it is,
-    /// not how long. A soft join fills a crease to a quarter of this at most.
+    /// not how long. A soft join fills a crease to a quarter of this at most; a fillet's radius
+    /// and a chamfer's two legs are this, between faces that meet square.
     pub fn blend_length(&self) -> f32 {
         if self.fixed { self.blend.max(0.0) } else { self.blend.clamp(0.0, 1.0) * self.thickness() }
     }
 
-    /// How far the piece's own edges are rounded, as a length.
+    /// The most the piece's own edges can be rounded, as a length: its smallest half size. For a
+    /// pipe, the widest its path can bend: the larger half size of the box the path lies in.
+    pub fn round_most(&self) -> f32 {
+        let h = self.half.abs();
+        if self.kind == Kind::Pipe { h.x.max(h.z) } else { h.min_element() }
+    }
+
+    /// How far the piece's own edges are rounded, as a length. For a pipe, the radius its path
+    /// bends at.
     pub fn round_length(&self) -> f32 {
-        let most = self.half.abs().min_element();
+        let most = self.round_most();
         if self.fixed { self.round.clamp(0.0, most) } else { self.round.clamp(0.0, 1.0) * most }
     }
 
@@ -510,17 +642,17 @@ impl Piece {
             piece.round = self.round_length();
         } else {
             let thickness = self.thickness().max(MIN_HALF);
-            let most = self.half.abs().min_element().max(MIN_HALF);
+            let most = self.round_most().max(MIN_HALF);
             piece.blend = (self.blend / thickness).clamp(0.0, 1.0);
             piece.round = (self.round / most).clamp(0.0, 1.0);
         }
         piece
     }
 
-    /// The thickness of a hollow piece's wall, or `None` for a solid one (and a tube, whose wall is
-    /// its shape).
+    /// The thickness of a hollow piece's wall, or `None` for a solid one (and a tube or a pipe,
+    /// whose wall is its shape).
     pub fn wall(&self) -> Option<f32> {
-        (self.kind != Kind::Tube && self.hollow > 0.0 && self.hollow < 1.0).then(|| self.hollow.max(0.02) * self.half.abs().min_element())
+        (!self.kind.has_bore() && self.hollow > 0.0 && self.hollow < 1.0).then(|| self.hollow.max(0.02) * self.half.abs().min_element())
     }
 
     /// The piece reflected across the coordinate planes of the build named in `axes` (x = 0 for
@@ -598,6 +730,104 @@ impl Radial {
     }
 }
 
+/// The most a group bends, in degrees either way: all the way round into a ring.
+pub const MAX_BEND: f32 = 360.0;
+/// The most one end of a group is twisted against the other, in degrees either way.
+pub const MAX_TWIST: f32 = 1440.0;
+/// The most a group tapers either way: its narrow end a tenth of the width of its wide one.
+pub const MAX_NARROW: f32 = 0.9;
+/// In place of an axis of a [`Deform`]: whichever suits the group as it stands.
+pub const ANY_AXIS: u8 = 3;
+
+/// A whole group bent, twisted or made narrower towards one end, as if it were one solid: a plate
+/// with its rivets and grooves curved into an arc, three rods twisted into a rope, a bar drawn out
+/// to a point.
+///
+/// It is done about the group's first piece: along one axis of that piece, through its middle
+/// (the middle of the box round it and its own copies, when it is repeated). The rest of the group
+/// rides on it. So the group still moves, turns and mirrors as its pieces do, nothing more is kept
+/// in step, and a piece added to the group or moved in it leaves the rest where it was. Over the
+/// length of the first piece the group is first made narrower, then twisted, then bent, and past
+/// its ends the bend and the twist carry on as they were going; it is its pieces as they are
+/// listed that are kept, and what is seen is worked out from them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Deform {
+    /// Which axis of the group's frame it runs along: 0 X, 1 Y, 2 Z, or [`ANY_AXIS`] for the one
+    /// the group's first piece is longest along.
+    pub along: u8,
+    /// Which of the other two a bend curls its ends towards, or [`ANY_AXIS`] for the one the group
+    /// first piece is thinner along.
+    pub toward: u8,
+    /// How far the whole length is bent round, in degrees: 360 closes it into a ring. Below zero
+    /// it curls the other way.
+    pub bend: f32,
+    /// How far one end is turned against the other about the axis, in degrees.
+    pub twist: f32,
+    /// How much narrower the far end (the axis's plus end) is, 0 to [`MAX_NARROW`]; below zero it
+    /// is the near end that narrows.
+    pub taper: f32,
+}
+
+impl Default for Deform {
+    fn default() -> Deform {
+        Deform { along: ANY_AXIS, toward: ANY_AXIS, bend: 0.0, twist: 0.0, taper: 0.0 }
+    }
+}
+
+impl Deform {
+    /// Whether it changes anything.
+    pub fn is_on(&self) -> bool {
+        self.bend != 0.0 || self.twist != 0.0 || self.taper != 0.0
+    }
+
+    /// Every number put in range. An axis that is not one is left to suit the group.
+    pub fn sane(&self) -> Deform {
+        let number = |v: f32, most: f32| if v.is_finite() { v.clamp(-most, most) } else { 0.0 };
+        Deform { along: self.along.min(ANY_AXIS), toward: self.toward.min(ANY_AXIS), bend: number(self.bend, MAX_BEND), twist: number(self.twist, MAX_TWIST), taper: number(self.taper, MAX_NARROW) }
+    }
+
+    /// The axis it runs along and the one a bend curls towards, for a group whose box (in its own
+    /// frame) is `half` each way: those asked for, or the group's longest and the thinner of the
+    /// other two. A side that is the axis itself is the next one round instead.
+    pub fn axes(&self, half: Vec3) -> (usize, usize) {
+        let along = match self.along {
+            axis @ 0..=2 => axis as usize,
+            _ => (0..3).max_by(|&a, &b| half[a].total_cmp(&half[b])).unwrap_or(0),
+        };
+        let others = [(along + 1) % 3, (along + 2) % 3];
+        let toward = match self.toward as usize {
+            axis if axis <= 2 && axis != along => axis,
+            axis if axis <= 2 => others[0],
+            _ => if half[others[1]] < half[others[0]] { others[1] } else { others[0] },
+        };
+        (along, toward)
+    }
+}
+
+/// Where one whole copy of a group stands: which of its repeat's copies it is, turned how far
+/// round the build's radial axis, and across which mirror planes ([`Build::group_placings`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placing {
+    repeat: Option<(Quat, Vec3, Vec3)>,
+    radial: Option<Quat>,
+    mirror: [bool; 3],
+}
+
+impl Placing {
+    /// A piece of the group, or anything that stands as one does, taken to this copy.
+    pub fn place(&self, piece: Piece) -> Piece {
+        let piece = match self.repeat {
+            Some((turn, pivot, shift)) => piece.moved(turn, pivot, shift),
+            None => piece,
+        };
+        let piece = match self.radial {
+            Some(turn) => piece.moved(turn, Vec3::ZERO, Vec3::ZERO),
+            None => piece,
+        };
+        piece.mirrored(self.mirror)
+    }
+}
+
 /// Pieces that act on each other first and then join the rest of the build as one: a bolt whose
 /// slot cuts only the bolt, a pocket with an island left standing in it. Its pieces are the ones
 /// that carry its [`Group::id`] in [`Piece::group`], next to each other in the list; the group acts
@@ -626,12 +856,14 @@ pub struct Group {
     pub shown: bool,
     /// Copies of the whole group, each doing what it does.
     pub repeat: Repeat,
+    /// The whole group bent, twisted or tapered.
+    pub deform: Deform,
 }
 
 impl Group {
     /// A group that adds, joining softly.
     pub fn new(id: u32) -> Group {
-        Group { id, mode: Mode::Add, blend: 0.25, join: Join::Soft, depth: 0.06, width: 0.03, fixed: false, shown: true, repeat: Repeat::default() }
+        Group { id, mode: Mode::Add, blend: 0.25, join: Join::Soft, depth: 0.06, width: 0.03, fixed: false, shown: true, repeat: Repeat::default(), deform: Deform::default() }
     }
 
     /// The group with every number put in range.
@@ -643,6 +875,7 @@ impl Group {
             depth: length(self.depth).max(MIN_HALF),
             width: length(self.width).max(MIN_HALF),
             repeat: self.repeat.sane(),
+            deform: self.deform.sane(),
             ..*self
         }
     }
@@ -691,6 +924,8 @@ pub struct Build {
     /// The sculpts the build's Sculpt pieces use, kept alive by it. One may be here that no piece
     /// uses any more (a piece deleted that Ctrl+Z can bring back); a file keeps only those in use.
     pub sculpts: Vec<std::sync::Arc<crate::sculpted::Sculpted>>,
+    /// The stamps the build's Stamp pieces use, kept alive by it as the sculpts are.
+    pub stamps: Vec<std::sync::Arc<crate::stamp::Stamp>>,
 }
 
 impl Build {
@@ -833,26 +1068,26 @@ impl Build {
             .filter(|&index| self.pieces.get(index).is_some_and(|piece| piece.shown))
             .flat_map(|index| self.pieces[index].sane().copies().into_iter().map(move |copy| (index, copy)))
             .collect();
-        let mut out = Vec::new();
         if own.is_empty() {
-            return out;
+            return Vec::new();
         }
+        self.group_placings(group).iter().map(|placing| own.iter().map(|&(index, piece)| (index, placing.place(piece))).collect()).collect()
+    }
+
+    /// Where each whole copy of a group stands, in the order [`Build::group_instances`] gives the
+    /// copies: the group itself first.
+    pub fn group_placings(&self, group: &Group) -> Vec<Placing> {
+        let mut out = Vec::new();
         let radial = self.radial.sane();
         let repeat = group.repeat.sane();
         for c in 0..repeat.count {
-            let (turn, pivot, shift) = repeat.copy(c);
             for r in 0..radial.count {
                 for mask in 0..8u8 {
-                    let axes = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
-                    if (0..3).any(|axis| axes[axis] && !self.mirror[axis]) {
+                    let mirror = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+                    if (0..3).any(|axis| mirror[axis] && !self.mirror[axis]) {
                         continue;
                     }
-                    let copy = own.iter().map(|&(index, piece)| {
-                        let piece = if c == 0 { piece } else { piece.moved(turn, pivot, shift) };
-                        let piece = if r == 0 { piece } else { piece.moved(radial.turn(r), Vec3::ZERO, Vec3::ZERO) };
-                        (index, piece.mirrored(axes))
-                    });
-                    out.push(copy.collect());
+                    out.push(Placing { repeat: (c > 0).then(|| repeat.copy(c)), radial: (r > 0).then(|| radial.turn(r)), mirror });
                 }
             }
         }

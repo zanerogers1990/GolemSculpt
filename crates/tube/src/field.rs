@@ -364,6 +364,11 @@ impl TubeField {
 
     /// Adds one tube copy. Its stations are taken as they are.
     pub fn add_tube(&mut self, samples: &[Sample], caps: CapStyle) {
+        self.add_tube_with_caps(samples, [caps; 2]);
+    }
+
+    /// Adds a tube with independently closed ends, such as a round shoulder and flat wrist.
+    pub fn add_tube_with_caps(&mut self, samples: &[Sample], [start, end]: [CapStyle; 2]) {
         let n = samples.len();
         if n < 2 {
             return;
@@ -379,8 +384,10 @@ impl TubeField {
             self.max_radius = self.max_radius.max(cone.ra).max(cone.rb);
             self.cones.push(cone);
         }
-        if caps == CapStyle::Flat {
+        if start == CapStyle::Flat {
             self.add_cut(samples, 0, -samples[0].tangent_out, true);
+        }
+        if end == CapStyle::Flat {
             self.add_cut(samples, n - 1, samples[n - 1].tangent_in, false);
         }
     }

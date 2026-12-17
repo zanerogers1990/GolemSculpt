@@ -69,7 +69,9 @@ fn metal_weathering_survives_saving_and_old_metals_stay_unchanged() {
     look::apply_spec(&mut opts, "finish=metal:worn_steel,burnish=1.5,grime=0.7,oxidation=0.4,heattint=0.6", 2.0);
     let look = &opts.look;
     let params = look.pack_metal(2.0);
-    assert_eq!(params.v[10], [1.0, 0.7, 0.4, 0.6]);
+    let preset = &look::METALS[look.metal.preset];
+    assert_eq!(params.v[10], [preset.smudges, preset.pitting, preset.runs, preset.chipping]);
+    assert_eq!(params.v[11], [1.0, 0.7, 0.4, 0.6]);
     let saved = builtin::from_look(look, opts.base_color, opts.smoothness);
     assert_eq!(saved.pack(2.0, &Shaders::default()).params, params);
     let mut data = serde_json::to_value(&look.metal).unwrap();
@@ -81,8 +83,8 @@ fn metal_weathering_survives_saving_and_old_metals_stay_unchanged() {
     }
     back.metal = serde_json::from_value(data).unwrap();
     let old = back.pack_metal(2.0);
-    assert_eq!(old.v[10], [0.0; 4]);
-    assert_eq!(old.v[..10], params.v[..10]);
+    assert_eq!(old.v[11], [0.0; 4]);
+    assert_eq!(old.v[..11], params.v[..11]);
 }
 
 #[test]

@@ -9,6 +9,7 @@ use sculpt_toolkit::{Command, Ctx, Env, ObjectId};
 
 use crate::tool::TubeTool;
 use crate::types::{CapStyle, Kind, Tip, TubeSettings};
+use crate::{FUSE_LABEL, separate_label};
 
 const ACCENT_TUBE: Color32 = Color32::from_rgb(255, 163, 56);
 const ACCENT_MUSCLE: Color32 = Color32::from_rgb(226, 104, 92);
@@ -17,10 +18,6 @@ const ACCENT_STRAP: Color32 = Color32::from_rgb(176, 132, 88);
 /// The radius slider works on a log scale: tubes run from threads to trunks.
 const MIN_LOG_RADIUS: f32 = -7.0;
 const MAX_LOG_RADIUS: f32 = 1.1;
-
-fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
-}
 
 /// What the selected object's symmetry is, as the Symmetry card says it ("X + Z + Radial 8", with "(World)"
 /// after it when it is fixed in the world); `None` while it is off.
@@ -105,21 +102,33 @@ impl TubeTool {
             Kind::Strap => ACCENT_STRAP,
             Kind::Tube => ACCENT_TUBE,
         };
-        theme::category(ui, title, accent, &summary, true, |ui| {
-            self.finish_rows(ui, cx);
-            self.mirror_row(ui, cx);
+        theme::category_as(ui, title, &format!("{title} Controls"), accent, &summary, true, |ui| {
             match kind {
-                Kind::Muscle => self.muscle_controls(ui, cx),
-                Kind::Strap => self.strap_controls(ui, cx),
-                Kind::Tube => self.shape_controls(ui, cx),
+                Kind::Muscle => self.muscle_placement(ui, cx),
+                Kind::Strap => self.strap_placement(ui, cx),
+                Kind::Tube => {}
             }
-            self.point_controls(ui, cx);
-            self.edit_rows(ui, cx);
-            let style = ButtonStyle { badge: key, ..Default::default() };
-            let r = theme::button(ui, ui.available_width(), "Back to Sculpt", style);
-            let help = format!("Put the {one} tool away ({key}). Live {} are still there next time.", kind.many());
-            if theme::tip(r, cx.tips, &help).clicked() {
-                cx.finish();
+            self.finish_rows(ui, cx);
+            if muscle || strap {
+                self.width_row(ui, cx);
+            }
+            if theme::fold(ui, &format!("{title} Settings"), false, false) {
+                self.mirror_row(ui, cx);
+                match kind {
+                    Kind::Muscle => self.muscle_controls(ui, cx),
+                    Kind::Strap => self.strap_controls(ui, cx),
+                    Kind::Tube => self.shape_controls(ui, cx),
+                }
+                self.point_controls(ui, cx);
+                self.edit_rows(ui, cx);
+            }
+            if sculpt_toolkit::floating::is_floating(ui.ctx(), title) {
+                let style = ButtonStyle { badge: key, ..Default::default() };
+                let r = theme::button(ui, ui.available_width(), "Back to Brush", style);
+                let help = format!("Put the {one} tool away ({key}). Live {} are still there next time.", kind.many());
+                if theme::tip(r, cx.tips, &help).clicked() {
+                    cx.finish();
+                }
             }
         });
         theme::category(ui, &format!("{title} Shortcuts"), Color32::from_rgb(230, 204, 102), "", false, |ui| {
@@ -165,7 +174,7 @@ impl TubeTool {
                 ("Wheel over a point", "Thicker / thinner"),
                 ("S + move sideways", size.as_str()),
                 ("Delete", delete.as_str()),
-                ("Enter", "Merge"),
+                ("Enter", FUSE_LABEL),
                 ("Ctrl + Z / Ctrl + Shift + Z", history.as_str()),
                 ("Esc", "Cancel, deselect, leave"),
                 ("Drag on background", "Orbit"),
@@ -175,54 +184,53 @@ impl TubeTool {
         self.flush(cx);
     }
 
-    /// Merge and Keep Separate, then what they and everything else last
-    /// said.
+    /// The current drawing or commit controls and the tool's feedback.
     fn finish_rows(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
-        let kind = self.kind();
-        let (one, many) = (kind.one(), kind.many());
+        let many = self.kind().many();
         let (count, mergeable) = (self.tube_count(), self.mergeable_count());
         let merging = self.is_merging();
-        ui.horizontal(|ui| {
-            let w = theme::row_width(ui, 2, 6.0);
-            ui.add_enabled_ui(mergeable > 0 && !merging, |ui| {
-                let style = ButtonStyle { active: Some(ACCENT()), badge: "Enter", ..Default::default() };
-                let help = format!(
-                    "Fuses every live {one} into the object it was drawn on: one solid surface with a smooth join. The \
-                     object is rebuilt at its current density. Undo (Ctrl+Z) gives the {many} back."
-                );
-                if theme::tip(theme::button(ui, w, "Merge", style), cx.tips, &help).clicked() {
-                    self.merge_all(cx);
-                }
-            });
-            ui.add_enabled_ui(count > 0 && !merging, |ui| {
-                let help = format!(
-                    "Makes each live {one} its own sculptable object, placed with the object it was drawn on. Undo (Ctrl+Z) \
-                     gives the {many} back."
-                );
-                if theme::tip(theme::button(ui, w, "Keep Separate", ButtonStyle::default()), cx.tips, &help).clicked() {
-                    self.keep_separate(cx);
-                }
-            });
-        });
+        if count == 0 && !merging {
+            theme::line(ui, self.invitation(), theme::TEXT());
+        } else if !merging {
+            self.finish_buttons(ui, cx, count, mergeable);
+        }
         if let Some(progress) = self.finish.progress() {
             theme::line(ui, &format!("Merging: {progress}"), theme::OK);
             let r = theme::button(ui, ui.available_width(), "Cancel Merge", ButtonStyle { badge: "Esc", ..Default::default() });
             if theme::tip(r, cx.tips, &format!("Stops the merge. The {many} stay live.")).clicked() {
                 self.cancel_merge();
             }
-        } else if !self.status.is_empty() {
+        } else if !self.status.is_empty() && self.status != self.invitation() {
             theme::line(ui, &self.status, theme::OK);
-        } else {
-            theme::hint(ui, self.invitation());
         }
-        let line = match count {
-            0 => format!("No live {many}."),
-            _ if mergeable < count => {
-                format!("{count} live {one}{}, {} in empty space (Keep Separate only).", plural(count), count - mergeable)
+        if mergeable < count {
+            theme::line(ui, &format!("In empty space, {many} can only become separate objects."), theme::HINT());
+        }
+    }
+
+    fn finish_buttons(&mut self, ui: &mut egui::Ui, cx: &mut Ctx, count: usize, mergeable: usize) {
+        let kind = self.kind();
+        let (one, many) = (kind.one(), kind.many());
+        let w = ui.available_width();
+        ui.vertical(|ui| {
+            ui.add_enabled_ui(mergeable > 0, |ui| {
+                let style = ButtonStyle { active: Some(ACCENT()), badge: "Enter", ..Default::default() };
+                let help = format!(
+                    "Fuses every live {one} into the object it was drawn on: one solid surface with a smooth join. The \
+                     object is rebuilt at its current density. Undo (Ctrl+Z) gives the {many} back."
+                );
+                if theme::tip(theme::button(ui, w, FUSE_LABEL, style), cx.tips, &help).clicked() {
+                    self.merge_all(cx);
+                }
+            });
+            let help = format!(
+                "Makes each live {one} its own sculptable object, placed with the object it was drawn on. Undo (Ctrl+Z) \
+                 gives the {many} back."
+            );
+            if theme::tip(theme::button(ui, w, separate_label(count), ButtonStyle::default()), cx.tips, &help).clicked() {
+                self.keep_separate(cx);
             }
-            _ => format!("{count} live {one}{}.", plural(count)),
-        };
-        theme::line(ui, &line, theme::HINT());
+        });
     }
 
     /// The object whose mirror axes the Mirror buttons switch: the one the
@@ -365,12 +373,7 @@ impl TubeTool {
         theme::tip(r, cx.tips, help);
     }
 
-    /// A muscle's placement and shape. They edit the selected muscle, and always the next one drawn.
-    fn muscle_controls(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
-        let settings = self.settings();
-        let percent = |v: f32| format!("{:.0}%", v * 100.0);
-
-        theme::heading(ui, "Placement");
+    fn muscle_placement(&mut self, ui: &mut egui::Ui, cx: &Ctx) {
         let tips = [
             "The muscle lies on the model along its whole length, sunk in by Depth. A stroke that starts just off the \
              model is pulled onto it. Dragged points slide over the surface.",
@@ -379,21 +382,16 @@ impl TubeTool {
         ];
         if let Some(i) = pair(ui, cx, self.on_surface(), ["On Surface", "Free"], tips) {
             self.set_on_surface(i == 0);
+            if self.tube_count() == 0 {
+                self.say(self.invitation());
+            }
         }
+    }
 
-        theme::heading(ui, "Shape");
-        let unit = cx.unit;
-        let label = if self.active_tube().is_some() { "Width" } else { "Width (next muscle)" };
-        let mut log_radius = settings.radius.max(TubeSettings::MIN_RADIUS).ln();
-        let r = theme::slider(ui, label, &mut log_radius, MIN_LOG_RADIUS..=MAX_LOG_RADIUS, |v| {
-            units::format(2.0 * v.exp(), unit, true)
-        });
-        if r.changed() {
-            self.set_radius(log_radius.exp());
-        }
-        let help = "How wide the selected muscle is at its belly (and the next one you draw). Hold S and move sideways in \
-                    the viewport for the same.";
-        theme::tip(r, cx.tips, help);
+    /// These controls edit the selected muscle and set the defaults for the next one.
+    fn muscle_controls(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
+        let settings = self.settings();
+        let percent = |v: f32| format!("{:.0}%", v * 100.0);
 
         let mut swell = settings.swell;
         let r = theme::slider(ui, "Swell", &mut swell, 0.0..=1.0, percent);
@@ -456,14 +454,7 @@ impl TubeTool {
         theme::tip(r, cx.tips, help);
     }
 
-    /// A strap's way of being laid and its shape. They edit the selected strap, and always the next
-    /// one.
-    fn strap_controls(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
-        let settings = self.settings();
-        let percent = |v: f32| format!("{:.0}%", v * 100.0);
-        let unit = cx.unit;
-
-        theme::heading(ui, "Lay");
+    fn strap_placement(&mut self, ui: &mut egui::Ui, cx: &Ctx) {
         let tips = [
             "Draw the strap along the model: it lies on the surface between its points. End the stroke where it began \
              to close it into a loop.",
@@ -473,20 +464,28 @@ impl TubeTool {
         if let Some(i) = pair(ui, cx, !self.wrap_mode(), ["Draw", "Wrap"], tips) {
             self.set_wrap_mode(i == 1);
         }
+    }
 
-        theme::heading(ui, "Shape");
-        let label = if self.active_tube().is_some() { "Width" } else { "Width (next strap)" };
-        let mut log_radius = settings.radius.max(TubeSettings::MIN_RADIUS).ln();
-        let r = theme::slider(ui, label, &mut log_radius, MIN_LOG_RADIUS..=MAX_LOG_RADIUS, |v| {
-            units::format(2.0 * v.exp(), unit, true)
+    fn width_row(&mut self, ui: &mut egui::Ui, cx: &Ctx) {
+        let one = self.kind().one();
+        let label = if self.active_tube().is_some() { "Width".to_owned() } else { format!("Width (next {one})") };
+        let mut log_radius = self.settings().radius.max(TubeSettings::MIN_RADIUS).ln();
+        let width = theme::slider(ui, &label, &mut log_radius, MIN_LOG_RADIUS..=MAX_LOG_RADIUS, |v| {
+            units::format(2.0 * v.exp(), cx.unit, true)
         });
-        if r.changed() {
+        let help = format!(
+            "Changes the width of the selected {one} and the next one you draw. Hold S and move sideways to adjust it in the viewport."
+        );
+        if theme::tip(width, cx.tips, &help).changed() {
             self.set_radius(log_radius.exp());
         }
-        let help = "How wide the selected strap is (and the next one you draw). Hold S and move sideways in the viewport \
-                    for the same.";
-        theme::tip(r, cx.tips, help);
+    }
 
+    /// These controls edit the selected strap and set the defaults for the next one.
+    fn strap_controls(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
+        let settings = self.settings();
+        let percent = |v: f32| format!("{:.0}%", v * 100.0);
+        let unit = cx.unit;
         let mut log_thickness = settings.strap_thickness().max(1e-6).ln();
         let r = theme::slider(ui, "Thickness", &mut log_thickness, MIN_LOG_RADIUS..=MAX_LOG_RADIUS, |v| {
             units::format(v.exp(), unit, true)

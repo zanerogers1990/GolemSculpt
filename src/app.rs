@@ -68,6 +68,7 @@ mod paint_play;
 mod masked;
 mod mirror_copies;
 mod pair_move;
+mod tablet;
 mod new_scene;
 mod older;
 mod apply_scale;
@@ -318,9 +319,13 @@ struct Input {
     /// The time to give the pointer sample being made, if not now: a pen
     /// point's, from `pen_clock`.
     sample_time: Option<f64>,
+    /// Presses Tablet Mode takes before the interface sees them (app/tablet.rs).
+    tablet: tablet::Presses,
     /// The tip's pressure as of the latest WinTab packet, or `None` with the
     /// tip up: what a stroke begun by a mouse press draws at.
     wintab_tip: Option<f32>,
+    /// When the latest WinTab packet came (`Running::time`).
+    wintab_at: f64,
     last_click: Option<(Instant, Vec2)>,
     /// Where the press under way began, if that was on an interface
     /// control, and the last tap on one: a press on the view straight after
@@ -700,7 +705,9 @@ impl Running {
                 fingers: Default::default(),
                 pen_clock: Default::default(),
                 sample_time: None,
+                tablet: Default::default(),
                 wintab_tip: None,
+                wintab_at: 0.0,
                 last_click: None,
                 on_control: None,
                 ui_tap: None,
@@ -935,6 +942,11 @@ impl Running {
     }
 
     fn on_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        // Tablet Mode's held buttons and keyboard keys are the app's, not egui's (app/tablet.rs).
+        if self.tablet_takes(&event) {
+            self.redraw = true;
+            return;
+        }
         // With the testing aid on, the interface is not told the pointer left
         // either, so scripted input reaches the panels too.
         if !(self.args.keep_pointer && matches!(event, WindowEvent::CursorLeft { .. })) {
@@ -946,6 +958,14 @@ impl Running {
         match event {
             WindowEvent::CloseRequested => self.close_requested(event_loop),
             WindowEvent::Resized(size) => {
+                // Wider or taller than the card can draw (a tablet shown
+                // through SuperDisplay gave one 10055 pixels): asked back
+                // down, and drawn at the most it takes meanwhile.
+                let (w, h) = self.gpu.drawable(size.width, size.height);
+                if (w, h) != (size.width, size.height) {
+                    log::warn!("window {}x{} is beyond the card's {}, asked down", size.width, size.height, w.max(h));
+                    let _ = self.window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                }
                 self.gpu.resize(size.width, size.height);
                 self.redraw = true;
             }
@@ -1081,7 +1101,8 @@ impl Running {
             self.input.drag = Drag::Ui;
             return;
         }
-        let mods = self.input.mods;
+        // With Tablet Mode's Smooth or Sub lit, as if Shift or Ctrl were held (app/tablet.rs).
+        let mods = self.stroke_mods();
         let pos = self.input.pointer;
         let masked_before = self.mask_tap_masked_before(button);
         self.input.drag = match button {
@@ -1570,6 +1591,16 @@ impl Running {
             Action::DecimatePreview => self.decimate_preview_start(),
             Action::DecimateApply => self.decimate_apply(),
             Action::DecimateCancel => self.decimate_cancel(),
+            Action::SurfacePattern => {
+                match self.doc.opts.pattern.project(&mut self.doc.mesh, true) {
+                    Ok((message, Some(delta))) => {
+                        self.doc.history.push_stroke(delta);
+                        self.status(message, true);
+                    }
+                    Ok(_) => self.status("No vertices moved", false),
+                    Err(error) => self.status(error, false),
+                }
+            }
             Action::Mask(op) => {
                 let delta = match op {
                     MaskOp::Invert => self.doc.mesh.remap_mask(|_, _, m| 1.0 - m),
@@ -1839,8 +1870,8 @@ impl Running {
     fn cursor(&mut self) -> Cursor {
         let ppp = self.egui_ctx.pixels_per_point();
         let to_points = |p: Vec2| egui::pos2(p.x / ppp, p.y / ppp);
+        let mods = self.stroke_mods();
         let s = &self.doc.sculptor.settings;
-        let mods = self.input.mods;
         let brush = self.doc.sculptor.effective_brush(mods.shift_key());
         // With Shift held the ring is the brush Shift smooths with, which
         // need not be the Smooth brush last in hand.
@@ -2110,7 +2141,9 @@ impl Running {
         if cursor.visible || self.recording_hides_pointer() {
             self.egui_ctx.set_cursor_icon(egui::CursorIcon::None);
         }
-        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut raw_input = self.egui_state.take_egui_input(&self.window);
+        // What Tablet Mode's keyboard typed (app/tablet.rs).
+        self.tablet_typed(&mut raw_input);
         let time = self.time();
         let mut actions = Vec::new();
         // A screenshot leaves the dots of My Lights out unless it asked for
@@ -2186,7 +2219,7 @@ impl Running {
         }
 
         let screenshot = self.args.screenshot.clone().filter(|_| self.frames >= 12);
-        let size = (size.width, size.height);
+        let size = self.gpu.drawable(size.width, size.height);
         let capture = self.capture.take();
         let offscreen = (screenshot.is_some() || capture.is_some()).then(|| {
             self.gpu.device.create_texture(&wgpu::TextureDescriptor {

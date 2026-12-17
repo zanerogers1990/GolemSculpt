@@ -87,6 +87,8 @@ pub(super) enum Gesture {
     Pinch { pan: Vec2, zoom: f32 },
     Undo,
     Redo,
+    /// One finger tapped here (twice running frames the model: app/tablet.rs).
+    Tap(Vec2),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,7 +200,7 @@ impl Gestures {
 
     fn lift(&mut self, id: u64, now: f64, ended: bool) -> Vec<Gesture> {
         let Some(index) = self.down.iter().position(|f| f.0 == id) else { return Vec::new() };
-        self.down.remove(index);
+        let (_, _, at) = self.down.remove(index);
         if self.phase == Phase::Pinching && !self.down.is_empty() && self.down.len() < 2 {
             self.phase = Phase::Finished;
         }
@@ -209,6 +211,7 @@ impl Gestures {
         let most = self.most;
         self.clear();
         match most {
+            1 if tap => vec![Gesture::Tap(at)],
             2 if tap => vec![Gesture::Undo],
             3 if tap => vec![Gesture::Redo],
             _ => Vec::new(),
@@ -280,6 +283,11 @@ pub(super) struct Fingers {
 }
 
 impl Fingers {
+    /// Whether any finger is down.
+    pub(super) fn busy(&self) -> bool {
+        self.gestures.active()
+    }
+
     /// Forgets every finger: the window lost focus.
     pub(super) fn clear(&mut self) {
         self.gestures.clear();
@@ -380,6 +388,7 @@ impl Running {
             }
             Gesture::Undo => self.act(Action::Undo),
             Gesture::Redo => self.act(Action::Redo),
+            Gesture::Tap(at) => self.finger_tapped(at),
         }
     }
 
@@ -501,14 +510,14 @@ mod tests {
     }
 
     #[test]
-    fn slow_or_cancelled_or_single_taps_do_nothing() {
+    fn slow_or_cancelled_taps_do_nothing_and_a_single_tap_is_a_tap() {
         let mut g = Gestures::default();
         let slow = [(1, Started, (100.0, 100.0), 0.0), (2, Started, (200.0, 100.0), 0.0), (1, Ended, (100.0, 100.0), 0.5), (2, Ended, (200.0, 100.0), 0.5)];
         assert!(run(&mut g, &slow).is_empty());
         let cancelled = [(1, Started, (100.0, 100.0), 1.0), (2, Started, (200.0, 100.0), 1.0), (1, Cancelled, (100.0, 100.0), 1.1), (2, Cancelled, (200.0, 100.0), 1.1)];
         assert!(run(&mut g, &cancelled).is_empty());
         let single = [(1, Started, (100.0, 100.0), 2.0), (1, Ended, (100.0, 100.0), 2.05)];
-        assert!(run(&mut g, &single).is_empty());
+        assert_eq!(run(&mut g, &single), [Gesture::Tap(Vec2::new(100.0, 100.0))]);
     }
 
     #[test]

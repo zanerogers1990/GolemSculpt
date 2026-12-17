@@ -40,7 +40,7 @@ fn print_of(path: &Path) -> u64 {
     recovery::fingerprint(&saved.meshes.iter().collect::<Vec<&Mesh>>(), &saved.objects)
 }
 
-const TUBE: &str = "1 unmerged tube (Merge or Keep Separate first)";
+const TUBE: &str = "1 unmerged tube (Fuse to Model or Create Separate Object first)";
 
 impl Running {
     /// Whether the scene is the one the app starts with: one ball at the

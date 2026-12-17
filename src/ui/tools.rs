@@ -18,9 +18,9 @@ const PER_ROW: usize = 3;
 /// each under a heading that folds it away. A tool in none of them (one
 /// added later, say) goes under the last.
 const GROUPS: [(&str, &[&str]); 3] = [
-    ("Make", &["shapes", "tube", "muscle", "strap", "lathe", "hands", "array", "extract"]),
+    ("Make", &["body", "shapes", "tube", "muscle", "strap", "lathe", "hands", "array", "extract"]),
     ("Mask, Hide & Cut", &["mask", "hide", "trim", "split"]),
-    ("Print & Measure", &["measure", "keys"]),
+    ("Print & Measure", &["measure", "keys", "mold"]),
 ];
 
 /// Which of `GROUPS` the tool `id` is under.

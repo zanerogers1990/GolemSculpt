@@ -65,6 +65,11 @@ impl Session {
         Session::with(Target::New(token), shapes, None, false)
     }
 
+    /// A build of these shapes that will make a new object.
+    pub fn new_build_of(token: u64, shapes: Shapes) -> Session {
+        Session::with(Target::New(token), shapes, None, false)
+    }
+
     /// The shapes of an object, as the tool remembers them.
     pub fn of_object(object: ObjectId, shapes: Shapes, base: Option<Shapes>, sculpted: bool) -> Session {
         Session::with(Target::Object(object), shapes, base, sculpted)

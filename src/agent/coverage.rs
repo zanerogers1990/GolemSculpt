@@ -138,6 +138,7 @@ pub fn coverage(action: &Action) -> Reach {
         Action::Mask(_) => {
             Command(&["mask_invert", "mask_clear", "mask_blur", "mask_sharpen", "mask_grow", "mask_shrink"])
         }
+        Action::SurfacePattern => Command(&["surface_pattern"]),
         Action::MaskShape(..) => Command(&["mask_recesses", "mask_peaks"]),
         Action::HideFaces { .. } => Command(&["hide.draw"]),
         Action::ShowAllFaces => Command(&["show_all_faces"]),

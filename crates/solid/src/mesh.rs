@@ -74,9 +74,18 @@ pub fn surface_of(field: &Field, cell: f32) -> Result<Surface, String> {
 
 /// [`surface_of`], stopping early with an `Err` once `cancel` returns true.
 pub fn surface_of_with(field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Surface, String> {
+    if field.bounds().is_empty() {
+        return Err("There is nothing to build yet: add a shape.".into());
+    }
+    part_surface(field, cell, cancel)?.ok_or_else(|| "Nothing is left: what is cut away takes all of what is added.".into())
+}
+
+/// [`surface_of_with`] for a field that may well have nothing in it (the part of a sculpt a blend
+/// rebuilds, when the shapes only take away): `None` then.
+pub(crate) fn part_surface(field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<Surface>, String> {
     let bounds = field.bounds();
     if bounds.is_empty() {
-        return Err("There is nothing to build yet: add a shape.".into());
+        return Ok(None);
     }
     if !(cell.is_finite() && cell > 0.0) {
         return Err("The detail is not a size that can be built.".into());
@@ -90,7 +99,7 @@ pub fn surface_of_with(field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sy
     let grid = grid_for(&cover, cell)?;
     let sampled = lattice::sample(field, &grid, cancel)?;
     if !sampled.has_inside() {
-        return Err("Nothing is left: what is cut away takes all of what is added.".into());
+        return Ok(None);
     }
     let mut surface = extract(&sampled, &grid, &ExtractOptions { mirror, damping: DAMPING, ..ExtractOptions::default() })?;
     if cancel() {
@@ -100,7 +109,7 @@ pub fn surface_of_with(field: &Field, cell: f32, cancel: &(dyn Fn() -> bool + Sy
     if cancel() {
         return Err(lattice::STOPPED.into());
     }
-    Ok(surface)
+    Ok(Some(surface))
 }
 
 /// The lattice of spacing `cell` over `bounds`, or a coarser one if that would be more than
@@ -334,6 +343,47 @@ mod tests {
                     .fold(f32::MAX, f32::min);
                 assert!(near < cell * 0.05, "{mode:?}: the bevel's edge at {end} is {} cells from a vertex", near / cell);
             }
+        }
+    }
+
+    /// A fillet between two boxes: the vertices across the join lie on the cylinder whose radius is
+    /// the join's width, and nothing along it is taken for an edge to sharpen.
+    #[test]
+    fn a_fillet_meshes_as_a_round_of_its_radius() {
+        let base = crisp(Kind::Box);
+        let mut step = crisp(Kind::Box).at(Vec3::new(0.5, 0.5, 0.0)).sized(Vec3::new(0.5, 0.5, 0.7));
+        step.join = Join::Fillet;
+        step.blend = 0.2;
+        let k = step.blend_length();
+        for mode in [Mode::Add, Mode::Cut, Mode::Overlap] {
+            let build = Build::new().with(base).with(step.mode(mode));
+            let cell = build.cell_for(60.0);
+            let surface = build.surface(cell).unwrap();
+            closed(&surface);
+            let (most, _) = off_surface(&build, &surface, cell);
+            assert!(most < 0.05, "{mode:?}: vertices off by {most} cells");
+            // The circle's centre, and the angle its quarter turn starts from (see the field test
+            // of the same name).
+            let (centre, from) = match mode {
+                Mode::Add => (Vec3::new(-k, 0.5 + k, 0.0), -90.0f32),
+                Mode::Cut => (Vec3::new(-k, 0.5 - k, 0.0), 0.0),
+                _ => (Vec3::new(k, 0.5 - k, 0.0), 90.0),
+            };
+            let off_round: Vec<f32> = surface
+                .positions
+                .iter()
+                .filter(|p| p.z.abs() < 0.3)
+                .map(|p| Vec3::new(p.x, p.y, 0.0) - centre)
+                .filter(|q| (0.5 * k..1.5 * k).contains(&q.length()))
+                .filter(|q| {
+                    let turn = (q.y.atan2(q.x).to_degrees() - from).rem_euclid(360.0);
+                    (5.0..85.0).contains(&turn)
+                })
+                .map(|q| (q.length() - k).abs() / cell)
+                .collect();
+            assert!(off_round.len() > 50, "{mode:?}: only {} vertices on the fillet", off_round.len());
+            let worst = off_round.iter().copied().fold(0.0, f32::max);
+            assert!(worst < 0.05, "{mode:?}: a vertex is {worst} cells off the fillet's round");
         }
     }
 

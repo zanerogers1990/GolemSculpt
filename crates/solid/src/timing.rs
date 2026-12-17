@@ -33,8 +33,18 @@ pub(crate) fn crowd(count: usize) -> Build {
             _ if n % 13 == 8 => Mode::Groove,
             _ => Mode::Add,
         };
+        // Some of the kinds that can: part of their turn only, or narrower at the top.
+        if n % 3 == 1 {
+            piece.arc = 40.0 + next() * 300.0;
+        }
+        if n % 5 == 2 {
+            piece.taper = 0.2 + next() * 0.8;
+        }
         if n % 7 == 5 {
             piece.join = Join::Chamfer;
+        }
+        if n % 7 == 2 {
+            piece.join = Join::Fillet;
         }
         if n % 11 == 4 {
             piece.hollow = 0.3;
@@ -57,6 +67,9 @@ pub(crate) fn crowd_in_groups(count: usize) -> Build {
         group.blend = [0.3, 0.0, 0.5, 0.15][n % 4];
         if n % 3 == 1 {
             group.join = Join::Chamfer;
+        }
+        if n % 4 == 2 {
+            group.join = Join::Fillet;
         }
         if n % 3 == 2 {
             group.repeat = Repeat { count: 3, spacing: 0.22, axis: (n % 3) as u8, ..Repeat::default() };
@@ -93,6 +106,38 @@ fn times_builds_at_preview_and_final_detail() {
     for detail in [128.0, 400.0, 800.0] {
         for count in [1, 10, 50, 200] {
             time(&format!("{count} pieces, {detail} across"), &crowd(count), detail);
+        }
+    }
+}
+
+/// The same pieces with every join soft, a fillet and a chamfer, turn about: a fillet should cost
+/// what a soft join does, and both less than a chamfer, which the field has to tread more
+/// carefully round.
+#[test]
+#[ignore]
+fn times_the_joins_against_each_other() {
+    for count in [50, 200] {
+        let all = |join: Join| {
+            let mut build = crowd(count);
+            build.pieces.iter_mut().for_each(|piece| piece.join = join);
+            build
+        };
+        let builds = [("soft", all(Join::Soft)), ("fillet", all(Join::Fillet)), ("chamfer", all(Join::Chamfer))];
+        let mut best = [f64::MAX; 3];
+        let mut triangles = [0; 3];
+        for round in 0..6 {
+            for (n, (_, build)) in builds.iter().enumerate() {
+                let start = Instant::now();
+                let surface = build.surface(build.cell_for(200.0)).unwrap();
+                // The first round warms the thread pool and the caches.
+                if round > 0 {
+                    best[n] = best[n].min(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                triangles[n] = surface.indices.len() / 3;
+            }
+        }
+        for (n, (label, build)) in builds.iter().enumerate() {
+            println!("{count:>4} pieces, every join {label:>7}: {:8.2} ms, {:>8} triangles, the field changes {:.2} times as fast as distance", best[n], triangles[n], build.field().lipschitz());
         }
     }
 }
@@ -150,5 +195,41 @@ fn times_the_stages_of_a_build() {
             }
             println!("{:>24}  {:8.2} {:8.2} {:8.2} {:8.2}  {triangles:>9}", format!("{count} pieces, {detail} across"), best[0], best[1], best[2], best[3]);
         }
+    }
+}
+
+/// `count` bars scattered as a crowd's pieces are, all of one kind: capsules, or pipes that follow
+/// `path` (bent, and bored through and tapered if `worked`).
+#[cfg(test)]
+fn bars(count: usize, path: Option<&[[f32; 2]]>, worked: bool) -> Build {
+    let mut build = crowd(count);
+    for piece in &mut build.pieces {
+        let (position, rotation, half, mode, blend) = (piece.position, piece.rotation, piece.half, piece.mode, piece.blend);
+        *piece = Piece::new(if path.is_some() { Kind::Pipe } else { Kind::Capsule });
+        (piece.position, piece.rotation, piece.mode, piece.blend) = (position, rotation, mode, blend);
+        piece.half = match path {
+            Some(_) => glam::Vec3::new(half.max_element(), half.min_element() * 0.4, half.max_element()),
+            None => half,
+        };
+        if let Some(path) = path {
+            piece.outline = crate::Outline::from_corners(path);
+            piece.round = 0.5;
+            if worked {
+                (piece.hollow, piece.taper) = (0.4, 0.5);
+            }
+        }
+    }
+    build
+}
+
+#[test]
+#[ignore]
+fn times_pipes_against_plain_bars() {
+    let long: Vec<[f32; 2]> = (0..12).map(|i| [-1.0 + i as f32 * 2.0 / 11.0, if i % 2 == 0 { -0.8 } else { 0.8 }]).collect();
+    for count in [20, 80] {
+        time(&format!("{count} capsules"), &bars(count, None, false), 200.0);
+        time(&format!("{count} elbows"), &bars(count, Some(&[[-1.0, 1.0], [-1.0, -1.0], [1.0, -1.0]]), false), 200.0);
+        time(&format!("{count} s bends, bored"), &bars(count, Some(&[[-1.0, -1.0], [0.0, -1.0], [0.0, 1.0], [1.0, 1.0]]), true), 200.0);
+        time(&format!("{count} twelve-point paths"), &bars(count, Some(&long), false), 200.0);
     }
 }

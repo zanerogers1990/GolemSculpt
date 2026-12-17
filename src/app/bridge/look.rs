@@ -125,12 +125,14 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
         ("metal", "patternsize") => (&mut look.metal.pattern_size, 0.25, 3.0),
         ("metal", "gloss") => (&mut look.metal.gloss, 0.0, 2.0),
         ("metal", "seed") => (&mut look.metal.seed, 0.0, 1.0),
+        ("metal", "weathering") => (&mut look.metal.weathering, 0.0, 2.0),
         ("clay", "gloss") => (&mut look.clay.gloss, 0.0, 2.0),
         ("clay", "wetness") => (&mut look.clay.wetness, 0.0, 2.0),
         ("clay", "subsurface") => (&mut look.clay.subsurface, 0.0, 2.0),
         ("clay", "recess") => (&mut look.clay.recess, 0.0, 2.0),
         ("clay", "detail") => (&mut look.clay.detail, 0.25, 3.0),
         ("clay", "grain") => (&mut look.clay.grain, 0.0, 3.0),
+        ("clay", "toolmarks") => (&mut look.clay.tool_marks, 0.0, 2.0),
         ("wood", "grain") => (&mut look.wood.grain, 0.0, 2.0),
         ("wood", "grainscale") => (&mut look.wood.grain_scale, 0.25, 3.0),
         ("wood", "edgewear") => (&mut look.wood.edge_wear, 0.0, 2.0),
@@ -139,6 +141,7 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
         ("wood", "sheen") => (&mut look.wood.sheen, 0.0, 2.0),
         ("wood", "cracks") => (&mut look.wood.cracks, 0.0, 2.0),
         ("wood", "seed") => (&mut look.wood.seed, 0.0, 1.0),
+        ("wood", "weathering") => (&mut look.wood.weathering, 0.0, 2.0),
         ("resin", "clarity") => (&mut look.resin.clarity, 0.1, 4.0),
         ("resin", "haze") => (&mut look.resin.haze, 0.0, 3.0),
         ("resin", "frost") => (&mut look.resin.frost, 0.0, 2.0),
@@ -160,9 +163,9 @@ fn slider<'a>(look: &'a mut Look, finish: &str, name: &str) -> Option<(&'a mut f
 fn slider_names(finish: &str) -> &'static str {
     match finish {
         "lure" => "flake_size, flake_amount, sparkle, translucency, gloss",
-        "metal" => "exposure, edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed",
-        "clay" => "gloss, wetness, subsurface, recess, detail, grain",
-        "wood" => "grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed",
+        "metal" => "exposure, edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed, weathering",
+        "clay" => "gloss, wetness, subsurface, recess, detail, grain, tool_marks",
+        "wood" => "grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed, weathering",
         "resin" => "clarity, haze, frost, gloss",
         _ => "intensity, coverage, rim, pattern_size, speed, pulse, dim, hue_shift, cast_light",
     }
@@ -1231,6 +1234,6 @@ fn metal_controls_are_addressable_by_their_bridge_names() {
         let (slot, low, high) = slider(&mut look, "metal", name).unwrap();
         assert_eq!((low, high), (0.0, 1.0));
         *slot = 0.5;
-        assert_eq!(look.pack_metal(1.0).v[10][i], 0.5);
+        assert_eq!(look.pack_metal(1.0).v[11][i], 0.5);
     }
 }

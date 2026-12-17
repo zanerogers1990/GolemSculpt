@@ -518,6 +518,47 @@ there the frames took 70 ms, the brush trailed the pen by up to four fifths
 of the ring, and after a second of scribbling it caught up about a second
 after the pen stopped (a lift at that moment held the app for a second).
 
+### Surface Pattern
+
+In **Sculpt → Mesh → Surface Pattern**, choose Fish, Reptile or Dragon.
+The shaded sample shows four tiles across. Each scale overlaps the next
+row. Edge softness rounds the lip while keeping the surface covered.
+Tune the tip, ridge and row spacing, then set Repeats to fit the object.
+Negative Height engraves.
+For a custom motif, import a grayscale PNG or JPEG and select it under
+Alpha. White raises the surface. Use a black background and a small Gap
+for separate motifs, or zero Gap and zero Stagger for a tileable texture.
+
+Paint a mask over eyes, fins and other areas to protect. Mask feather
+measures the transition along mesh edges in tile widths. Hidden faces
+and their boundary vertices also stay in place.
+
+- **Wrap** closes whole columns around the local length axis. Pick the
+  head-to-tail axis for a fish. Reverse direction swaps head and tail.
+- **Sphere** spaces rows by latitude.
+- **Auto tips** is on by default for Wrap and Sphere. Sculpt fits fewer
+  repeats into each narrowing row and finishes with one central scale.
+  The calculation runs locally when you apply the pattern. Masks still
+  protect the areas you choose. Tip radius sets how far the adjustment
+  reaches, Tip tile size controls spacing and Tip rotation turns the
+  shorter rows. Clear the checkbox to fade the wrap at the axis instead.
+  MCP exposes `auto_tips`, `tip_radius`, `tip_scale` and `tip_angle`.
+- **Planar** projects through the object along the chosen axis. Mask
+  the back if you only want the front.
+- **Blend** mixes three projections by surface normal for irregular forms.
+  Motifs can soften where projections meet.
+
+**Apply Surface Pattern** moves existing vertices along their normals in
+one undo step. Subdivide first if the mesh is too coarse for the detail.
+Clearance checks reduce height in narrow gaps and at folds. Inspect tight
+areas after applying, especially on thin parts and intersecting shells.
+
+Through MCP use `run` with `{"name":"surface_pattern","settings":{"mode":"configure","style":"dragon","mapping":"wrap","axis":"x","count":32}}`.
+Then use the same command with just `mode` set to `preview` for a vertex
+count or `apply` to sculpt. Preview uses any overrides for that call only.
+`inspect` lists current settings and available alpha names. Use
+`import_alpha` to add an image. Supplying a style reloads its shape defaults.
+
 ### Alphas
 
 An alpha is a greyscale picture the brush prints with instead of its plain
@@ -1689,7 +1730,7 @@ Press **Y** (or the Array button) to repeat the selected object along a line,
 round a circle or along a curve you draw. The copies are live: each is the
 object's own mesh drawn again, so every brush stroke shows on all of them, and
 moving, turning or resizing the object carries the whole array. They stay on
-screen when you go back to sculpting, and they count as the object, as in the
+screen when you choose **Back to Brush**, and they count as the object, as in the
 Unity app: a stroke begun on any copy sculpts the object through that copy, a
 click on one picks the object, and Mask, Hide, Trim and Split act through them
 (see below).
@@ -1713,6 +1754,7 @@ click on one picks the object, and Mask, Hide, Trim and Split act through them
    remesh then fuses them); **Separate Objects** makes each copy an object of
    its own. Either is one undo step, and Ctrl + Z gives the live array back. Large
    meshes are built on a background job, with the array on screen until it lands.
+   Applying either option returns to the Brush tab.
    A mirrored array stays mirrored: the object keeps its mirror, and each
    separate object gets the same live mirror.
 
@@ -1814,10 +1856,9 @@ app with its objects and without them.
 Press the **Lathe** button to turn a solid like clay on a wheel. A starting
 vase stands beside the model with its outline drawn over it: a curve through
 round handles on both sides of a dashed axis. Drag a handle and the solid
-follows live. **Create Mesh** (Enter) makes it a new object to sculpt, selected
-and ready, in one undo step; Ctrl + Z right after takes it away again and brings the
-lathe back with its profile. The profile is kept, so the next Create can be a
-variation.
+follows live. **Create Mesh** (Enter) makes a new object, selects it, and opens
+the Brush tab. Ctrl + Z takes the object away again and restores the profile
+for editing. **Back to Brush** keeps the profile available when you reopen Lathe.
 
 | Input (Lathe up) | Action |
 | --- | --- |
@@ -1831,7 +1872,7 @@ variation.
 | Enter | Create the mesh |
 | Esc | Cancel the drag, then deselect, then put the tool away |
 
-The panel starts from a preset (vase, bowl, cup, bottle, egg, ring) and holds
+The panel starts from a preset (vase, bowl, cup, bottle, egg, ring). **Lathe Settings** holds
 closed loop, cap open ends, even triangles, **Radial Symmetry on Create**, and
 the Density, Radius, Height and Scale sliders; the preview is drawn at up to
 256 around and Create always uses the full Density. Dragging on the
@@ -1882,8 +1923,8 @@ its own.
    the stroke narrows instead); **Smoothness**, how loosely it flows between
    its points; and **Round** or **Flat** ends. These change the selected tube,
    and the next one you draw.
-3. **Merge** (Enter) fuses every live tube into the object it was drawn on, as
-   one surface with a soft join; **Blend** sets how soft (0 is a crisp seam).
+3. **Fuse to Model** (Enter) joins each tube drawn on a model to that model
+   as one surface. **Blend** adjusts the join (0 gives a crisp seam).
    The object is rebuilt at its current density, as a remesh does (and as it
    was in the Unity app), so it starts with a clear mask and everything
    showing; undo brings the old mask and hidden parts back with the old model.
@@ -1891,8 +1932,8 @@ its own.
    plane the result is exactly symmetric, and round the radial axis it is the
    same all the way round to within a fraction of one cell of the rebuilt
    model. The work runs in the background, with its progress and a Cancel
-   button (or Esc) while it does. **Keep Separate** makes each tube (all its
-   copies together) an object of its own to sculpt, placed with the object it
+   button (or Esc) while it does. **Create Separate Object** makes each tube
+   (all its copies together) an object of its own to sculpt, placed with the object it
    was drawn on and starting with that object's symmetry settings, and leaves
    that object, its mask and its hidden parts as they were. Either is one undo
    step.
@@ -1910,7 +1951,7 @@ its own.
 | Drag the square beside the selected point | Thicker / thinner there (a muscle's point has a square on each edge, which moves that edge alone: see Muscle) |
 | Scroll over a point | The same |
 | S + move sideways | Thickness of the point under the pointer, else of the tube |
-| Enter | Merge |
+| Enter | Fuse to Model |
 | Ctrl + Z, Ctrl + Shift + Z | Undo, redo the tubes' own edits |
 | Esc | Cancel the drag, then deselect, then put the tool away |
 
@@ -1918,13 +1959,14 @@ Dragging on the background orbits, as everywhere else (the Unity app drew a
 tube there; here that is Ctrl + drag). Live tubes are a scaffold: not saved in
 `.sclp` files, and drawn only while the tool is up. Put it away and they wait,
 out of sight, until it is brought back (the Unity app hid them too: to see a
-tube among the rest of the model while you sculpt, merge it or keep it
-separate). The app asks before it closes over live tubes, saved scene or not,
-and before a sculpt is opened in place of the scene: a tube stands on the
+tube among the rest of the model while you sculpt, fuse it or make it a
+separate object). **Back to Brush** opens the Brush tab and pauses any live
+tubes. Open Tube again to continue editing them. The app asks before it closes
+over live tubes or opens a sculpt in place of the scene. A tube stands on the
 object it was drawn on, and goes when that object does (adding a sculpt's
 objects to the scene keeps them). While the tool is up Ctrl + Z steps the
 tubes' own edits first (a point moved, a slider changed), then the scene's.
-Merge and Keep Separate are steps of the scene's history: Ctrl + Z right after one
+Fuse to Model and Create Separate Object are steps of the scene's history. Ctrl + Z right after one
 gives the tubes back live, with the tool brought up if it was put away, and
 Ctrl + Shift + Z fuses them again. A tube thinner than the model's own detail comes
 out thicker than drawn: undo, remesh the model finer, and merge again.
@@ -1934,11 +1976,11 @@ out thicker than drawn: undo, remesh the model finer, and merge again.
 Press **B** (or the Muscle button) to block out a body: draw a line on the
 model and a muscle lies along it, thin at both ends, full at its belly, wider
 than it is deep, and sunk into the form. It is the Tube tool with another shape
-in hand: a muscle stays live the same way, is shaped by the same points with
-the same gestures, has the same undo, and is finished by the same Merge and
-Keep Separate. The two tools keep their own shapes: a tube is the Tube tool's,
-a muscle the Muscle tool's. This tool is this app's own; the Unity app has no
-muscles.
+in hand. A muscle stays live and uses the same point gestures and undo.
+**On Surface**, **Free**, and **Width** are near the drawing hint. **Fuse to
+Model** joins a live muscle to the model, and **Create Separate Object** makes
+it its own object. **Back to Brush** pauses any live muscles until you reopen
+Muscle.
 
 What is different from a tube:
 
@@ -2009,12 +2051,12 @@ and floats. A floating muscle is as flat as **Thickness** says, turned to face
 the view it was drawn from; a point lifted off the surface keeps the way it
 was turned. **Depth** only acts where a muscle lies on the surface.
 
-**Merge** is sized for muscles. A tube's soft join is measured against its
+**Fuse to Model** is sized for muscles. A tube's soft join is measured against its
 radius; a muscle is wide and low, and a join that size swallowed it, so a
 muscle's **Blend** is measured against how far it stands off the model, and
 starts low (0.2). On a finely detailed model keep it low or at 0: a soft join
 there draws the detail up the sides of the muscle, and is most of the time a
-merge takes. For blocking a figure, **Keep Separate** costs nothing and leaves
+merge takes. For blocking a figure, **Create Separate Object** leaves
 the model untouched: each muscle becomes an object named Muscle.
 
 **Nothing is left open under a muscle.** Where it bridges a groove or a dip,
@@ -2029,6 +2071,41 @@ The keys and gestures are the Tube tool's (see the table above), with B in
 place of T. Live muscles, like live tubes, are a scaffold: not saved in
 `.sclp` files, drawn only while the tool is up, and the app asks before it
 closes over them.
+
+## Body Builder
+
+Open **Tools → Make → Body Builder** and choose **Full Body**, **Torso**,
+**Legs**, or **Head**. Adjust the proportions in the live preview. **Lean**,
+**Neutral**, and **Heavy** change the big masses of the body. Both Full Body
+and Head include an adjustable neck. The face and torso are smooth, and the
+limbs end at the wrists and ankles for attaching a hand or foot later.
+
+Open **Pose** to spread the arms and legs, swing them forward or back, and
+bend the elbows and knees. **Mirror Pose** moves both sides together. Turn
+it off and choose **Left** or **Right** to pose the limbs independently.
+Set **Ankle Turn** to **45°** for an outward angle on both sides of a mirrored
+pose. **Ankle Guides** show the direction to line up a separate foot.
+
+Use **Add Ears** or **Add Nose** in Head or Full Body to add optional face
+shapes. Adjust ear height, width, thickness, tip, and tilt. The nose has
+length, width, projection, and bridge width controls. To add one to an
+existing sculpt, choose **Ear** or **Nose**, use **Frame Target** to find the
+selected object, and click its surface to position the preview. **Create Mesh**
+adds the feature as a separate sculpt object.
+
+Choose **Horn** for a standalone horn. For a pair on the character, turn on
+**Add Horns** beneath **Create Mesh**. The Horn Profile shows the cross-section
+looking down the horn. Choose Round, Square, Diamond, or Grooved, then drag
+the dots in or out. Use Length, Base Width, Bend, Tip Width, and Twist to
+control how that profile changes along the horn.
+
+**Create Mesh** adds the blockout beside the existing scene and opens Brush.
+The body is one sculptable surface. Brush starts with X symmetry when the
+body is symmetric. The optional horns, ears, nose, and waist strap are
+separate objects, created in the same undo step. Use **Frame Preview** after
+large proportion changes. **Back to Brush** keeps the sliders available to
+reopen during this session. The created meshes save in a sculpt file like
+ordinary objects, and can be built on with Muscle, Tube, Strap, and Hand & Foot.
 
 ## Mask, Hide, Trim, Split and Extract
 
@@ -2291,8 +2368,8 @@ pair; after that they can be moved apart and the joints stay on them.
   hold them, so saving does not keep them. Closing the app with any of them
   in hand asks first, even when the scene itself is saved, and says what
   would go and what keeps it: "These are not kept in a file and will be lost:
-  an SSphere rig of 12 spheres (Make Skin first) and 3 unmerged tubes (Merge
-  or Keep Separate first)." If the scene has unsaved changes as well, the one
+  an SSphere rig of 12 spheres (Make Skin first) and 3 unmerged tubes (Fuse
+  to Model or Create Separate Objects first)." If the scene has unsaved changes as well, the one
   question says both, and that saving will not keep the scaffolds. In these
   questions Enter is Cancel, as Esc is, so nothing is given up by a key
   pressed in passing. Open and New Scene ask the same way about what
@@ -3105,8 +3182,8 @@ card's used to) a model that sits on
     follows its object's centre; none of them is in a file, and each would
     be left behind. So the centre is not moved while there are any (tubes
     and keys on any object, a rig attached to this one or an instance of
-    it), and the status line says which and what finishes it: Merge or Keep
-    Separate, Build Keys, Detach. It also waits for a background job (a
+    it), and the status line gives the action to finish it, such as Fuse to
+    Model, Create Separate Objects, Build Keys, or Detach. It also waits for a background job (a
     merge, a cut) to finish. One thing is not guarded: tubes drawn, keys
     planned or a rig attached after the centre was moved are left behind in
     the same way if Undo is then taken back past the move while they still

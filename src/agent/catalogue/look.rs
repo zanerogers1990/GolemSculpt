@@ -110,8 +110,9 @@ pub static COMMANDS: &[Command] = &[
         area: "look",
         about: "Adjust the sliders of a finish (or the Glow) on top of its preset, as {\"gloss\": 0.5, ...}. The names \
                 are the card's: lure: flake_size, flake_amount, sparkle, translucency, gloss; metal: exposure, \
-                edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed; clay: gloss, wetness, subsurface, recess, \
-                detail, grain; wood: grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed; resin: \
+                edge_wear, burnish, wash, grime, oxidation, heat_tint, detail, pattern_size, gloss, seed, weathering; clay: gloss, wetness, subsurface, recess, \
+                detail, grain, tool_marks; wood: grain, grain_scale, edge_wear, patina, detail, sheen, cracks, seed, \
+                weathering; resin: \
                 clarity, haze, frost, gloss; glow: intensity, coverage, rim, pattern_size, speed, pulse, dim, \
                 hue_shift, cast_light. A value outside the card's range is brought into it.",
         settings: &[

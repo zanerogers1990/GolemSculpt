@@ -127,7 +127,15 @@ fn the_muscle_tool_speaks_of_muscles_and_keeps_its_own() {
     stroke(&mut bench, &mut tool, &[on_sphere(-0.3, 0.0), on_sphere(0.3, 0.1)]);
     assert!(status(&bench).starts_with("Muscle drawn on Body: 2 points."), "{}", status(&bench));
     assert_eq!(tool.next_undo_label(), Some("Draw Muscle"));
-    assert_eq!(tool.scaffold_at_risk(Loss::Closing).as_deref(), Some("1 unmerged muscle (Merge or Keep Separate first)"));
+    assert_eq!(
+        tool.scaffold_at_risk(Loss::Closing).as_deref(),
+        Some("1 unmerged muscle (Fuse to Model or Create Separate Object first)")
+    );
+    bench.leave(&mut tool);
+    assert_eq!(status(&bench), "1 live muscle paused. Reopen Muscle to continue editing.");
+    bench.enter(&mut tool);
+    assert_eq!(status(&bench), "1 live muscle ready to edit.");
+    assert_eq!(tool.tube_count(), 1);
     // The Tube tool beside it is still the Tube tool.
     let tube = crate::tool();
     assert_eq!((tube.info().id, tube.info().hotkey), ("tube", Some(Key::T)));

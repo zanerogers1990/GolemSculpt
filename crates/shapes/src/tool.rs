@@ -15,6 +15,7 @@
 //! | Click a shape | Pick it: the gizmo moves, turns and sizes it. A shape of a group picks its whole group; a second click picks the shape itself |
 //! | Shift+click a shape | Pick it along with the ones picked |
 //! | Drag a shape | Move it (or its whole group), on the plane facing you |
+//! | Drag a dot on a side of the picked shape | Pull that side out or in along the shape's own axis; the opposite side stays where it is (`pull.rs`) |
 //! | Click empty space | Let go of the picked shape |
 //! | G | Make a group of the picked shapes: they act on each other first, then join the rest as one |
 //! | Shift+G | Take the picked group apart |
@@ -63,6 +64,11 @@ pub struct ShapesTool {
     /// Where the build being edited stands in the world, this frame.
     pub(crate) space: Space,
     pub(crate) gizmo_target: Option<GizmoTarget>,
+    /// The pull handle (a dot on a side of the picked shape) the pointer is on.
+    pub(crate) pull_hover: Option<crate::pull::Side>,
+    /// A press the tool passed on (the app turns the camera with it) has not been seen to end: the
+    /// pointer is not free, and not because it is on the gizmo.
+    pub(crate) passed_press: bool,
     /// The scene's selected object as last seen, to notice the user picking another.
     pub(crate) last_active: Option<ObjectId>,
     pub(crate) fields: Fields,
@@ -83,6 +89,18 @@ pub struct ShapesTool {
     pub(crate) deleting_part: Option<String>,
     /// An object on its way to being a shape (Use a Sculpt).
     pub(crate) readying: Option<crate::sculpts::Readying>,
+    /// The shapes on their way into another object (Blend into a Sculpt).
+    pub(crate) blending: Option<crate::blend::Blending>,
+    /// The last blend, which the scene's undo gives the shapes back from.
+    pub(crate) blended: Option<crate::blend::Blended>,
+    /// The stamp the Text or the Picture tile has armed (`armed` is then [`Kind::Stamp`]).
+    pub(crate) armed_stamp: Option<std::sync::Arc<sculpt_solid::Stamp>>,
+    /// The font words were last set in: new words start in it.
+    pub(crate) text_font: String,
+    /// The stamp the Text box holds the words of, and what it holds.
+    pub(crate) typing: (u64, String),
+    /// The Text box takes the keyboard when it is next drawn: words were just placed.
+    pub(crate) focus_words: bool,
     /// The hint the status line was last given, so it is told again only when it changes: it keeps
     /// up with the build whoever changed it, a hand or an agent.
     told: String,
@@ -137,6 +155,8 @@ impl ShapesTool {
             look: Look::default(),
             space: Space::IDENTITY,
             gizmo_target: None,
+            pull_hover: None,
+            passed_press: false,
             last_active: None,
             fields: Fields::default(),
             note: None,
@@ -147,6 +167,12 @@ impl ShapesTool {
             part_name: String::new(),
             deleting_part: None,
             readying: None,
+            blending: None,
+            blended: None,
+            armed_stamp: None,
+            text_font: String::new(),
+            typing: (0, String::new()),
+            focus_words: false,
             told: String::new(),
         }
     }
@@ -422,8 +448,12 @@ impl ShapesTool {
         }
         if !cx.clean_view {
             self.look.draw_ghosts(draw, &self.session.shapes.build, &self.session.group(), matrix);
-            if let (Some(kind), Some((centre, radius, turn))) = (self.armed, self.placing_at) {
-                self.look.draw_placing(draw, kind, centre, radius, turn, matrix);
+            self.draw_pull(cx, draw);
+            if let Gesture::Drawing(trace) = &self.gesture {
+                self.draw_lasso(cx, draw, trace);
+            } else if let (Some(kind), Some((centre, radius, turn))) = (self.armed, self.placing_at) {
+                let stamp = self.armed_stamp.as_ref().filter(|_| kind == Kind::Stamp).map_or(0, |stamp| stamp.key());
+                self.look.draw_placing(draw, kind, stamp, centre, radius, turn, matrix);
             }
         }
         // A preview on its way is taken in on a later frame.
@@ -447,10 +477,24 @@ impl ShapesTool {
         }
     }
 
-    /// The gizmo's target: the selected shape, where it stands in the world.
+    /// The gizmo's target: the selected shape, where it stands in the world. None while the pointer is
+    /// on one of the shape's pull handles, which lie on the gizmo's own lines: the gizmo steps aside so
+    /// that the dot is what a press takes.
     fn refresh_gizmo(&mut self) {
-        self.gizmo_target = self.session.selected_piece().map(|piece| {
-            let placement = self.space.piece_to_world(piece);
+        if self.pull_has_pointer() {
+            self.gizmo_target = None;
+            return;
+        }
+        let whole = self.session.picked_group().is_some();
+        self.gizmo_target = self.session.selected.zip(self.session.selected_piece()).map(|(index, piece)| {
+            // A shape of a bent group has the gizmo where it is seen: turned with it when it is
+            // picked on its own, and as the group is made when the whole group is, which the gizmo
+            // then moves, turns and sizes as one thing.
+            let seen = match crate::bend::warp_of(&self.session.shapes, index) {
+                Some(warp) => crate::bend::seen(piece, &warp, !whole),
+                None => *piece,
+            };
+            let placement = self.space.piece_to_world(&seen);
             GizmoTarget::body(placement, placement.scale.min_element() * 0.3)
         });
     }
@@ -481,12 +525,21 @@ impl Tool for ShapesTool {
         // The preview's mesh is let go of: it can be as large as the object.
         self.look.invalidate();
         self.gizmo_target = None;
+        self.pull_hover = None;
         self.placing_at = None;
     }
 
     fn input(&mut self, cx: &mut Ctx, event: Event) -> bool {
         match event {
-            Event::Press(Button::Left) => self.press(cx),
+            Event::Press(Button::Left) => {
+                let took = self.press(cx);
+                self.passed_press = !took;
+                took
+            }
+            Event::Press(_) => {
+                self.passed_press = true;
+                false
+            }
             Event::Drag => {
                 self.drag(cx);
                 true
@@ -495,7 +548,10 @@ impl Tool for ShapesTool {
                 self.release(cx);
                 true
             }
-            Event::Click(Button::Left) => self.click(cx),
+            Event::Click(Button::Left) => {
+                self.passed_press = false;
+                self.click(cx)
+            }
             Event::Gizmo(placement, phase) => {
                 self.gizmo_event(cx, placement, phase);
                 true
@@ -516,6 +572,9 @@ impl Tool for ShapesTool {
                 true
             }
             Event::KeyDown(Key::Escape) if self.armed.is_some() || self.armed_part.is_some() => {
+                if matches!(self.gesture, Gesture::Drawing(_)) {
+                    self.gesture = Gesture::None;
+                }
                 self.armed = None;
                 self.armed_part = None;
                 true
@@ -529,6 +588,8 @@ impl Tool for ShapesTool {
     fn frame(&mut self, cx: &mut Ctx, draw: &mut Draw) {
         // A build started here lands even if the tool was put away meanwhile.
         self.land_jobs(cx);
+        self.land_blend(cx);
+        self.follow_blend(cx);
         self.sign_moved(cx);
         self.follow_meshes(cx);
         self.start_rebuilds(cx);
@@ -540,6 +601,7 @@ impl Tool for ShapesTool {
         self.refresh_space(cx);
         self.land_sculpt(cx);
         self.refresh_placing(cx);
+        self.refresh_pull_hover(cx);
         self.draw_session(cx, draw);
         self.refresh_gizmo();
         if self.note.as_ref().is_some_and(|(_, _, until)| cx.time > *until) {
@@ -563,7 +625,7 @@ impl Tool for ShapesTool {
     }
 
     fn gizmo(&self) -> Option<GizmoTarget> {
-        self.gizmo_target
+        self.gizmo_target.filter(|_| self.armed != Some(Kind::Lasso))
     }
 
     fn scaffold_at_risk(&self, _loss: Loss) -> Option<String> {

@@ -13,12 +13,14 @@
 //!             "radial": { "count": 1, "axis": 1 }, "fixed_edges": false, "shell": 0,
 //!             "groups": [ { "id": 1, "name": "Group 1", "mode": "Add", "blend": 0.25, "join": "Soft",
 //!                           "depth": 0.06, "width": 0.03, "fixed": false, "shown": true,
-//!                           "repeat": { ... } } ] }
+//!                           "repeat": { ... },
+//!                           "deform": { "along": 3, "toward": 3, "bend": 0, "twist": 0, "taper": 0 } } ] }
 //! ```
 //!
 //! Version 1 had no sides, depth, width, fixed, repeat, radial, fixed_edges or shell: read as a new piece
 //! has them. Version 3 added groups: a piece's `"group"` is the `"id"` of the group it is in, 0 or
-//! missing for none.
+//! missing for none. A group's `"deform"` (the whole group bent, twisted or tapered; an axis of 3 is
+//! left to suit the group) came later still: missing, the group is straight.
 //!
 //! Reading is lenient, as for any stranger's file: a piece of a kind this version does not know, or
 //! whose place is not three numbers, is skipped; a setting that is missing or damaged takes the value
@@ -28,7 +30,7 @@
 use glam::{Quat, Vec3};
 use std::sync::Arc;
 
-use sculpt_solid::{Group, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind, Sculpted};
+use sculpt_solid::{Group, Join, Kind, Mode, Outline, Piece, Radial, Repeat, RepeatKind, Sculpted, Stamp};
 use sculpt_toolkit::Saved;
 
 use crate::memory::Signature;
@@ -70,6 +72,7 @@ pub fn to_saved(kept: &Kept) -> Saved {
         ("fixed_edges", shapes.fixed_edges.into()),
         ("shell", shapes.build.shell.into()),
         ("sculpts", sculpts_to_saved(&shapes.build.pieces, &shapes.build.sculpts)),
+        ("stamps", stamps_to_saved(&shapes.build.pieces, &shapes.build.stamps)),
         ("groups", groups_to_saved(&shapes.build.groups, &shapes.group_names)),
     ])
 }
@@ -88,6 +91,16 @@ pub(crate) fn groups_to_saved(groups: &[Group], names: &[String]) -> Saved {
             ("fixed", group.fixed.into()),
             ("shown", group.shown.into()),
             ("repeat", repeat_to_saved(&group.repeat)),
+            (
+                "deform",
+                Saved::fields([
+                    ("along", (group.deform.along as i32).into()),
+                    ("toward", (group.deform.toward as i32).into()),
+                    ("bend", group.deform.bend.into()),
+                    ("twist", group.deform.twist.into()),
+                    ("taper", group.deform.taper.into()),
+                ]),
+            ),
         ])
     };
     Saved::List(groups.iter().enumerate().map(one).collect())
@@ -112,6 +125,16 @@ pub(crate) fn groups_from_saved(saved: Option<&Saved>) -> (Vec<Group>, Vec<Strin
         if let Some(repeat) = item.get("repeat") {
             group.repeat = repeat_from_saved(repeat);
         }
+        if let Some(deform) = item.get("deform") {
+            let number = |name: &str| deform.get(name).and_then(Saved::number).map_or(0.0, |n| n as f32);
+            group.deform = sculpt_solid::Deform {
+                along: small(deform, "along").unwrap_or(sculpt_solid::model::ANY_AXIS),
+                toward: small(deform, "toward").unwrap_or(sculpt_solid::model::ANY_AXIS),
+                bend: number("bend"),
+                twist: number("twist"),
+                taper: number("taper"),
+            };
+        }
         groups.push(group.sane());
         names.push(word("name").unwrap_or_default().to_owned());
     }
@@ -122,6 +145,28 @@ pub(crate) fn groups_from_saved(saved: Option<&Saved>) -> (Vec<Group>, Vec<Strin
 pub(crate) fn sculpts_to_saved(pieces: &[Piece], sculpts: &[Arc<Sculpted>]) -> Saved {
     let used = sculpts.iter().filter(|s| pieces.iter().any(|p| p.kind == Kind::Sculpt && p.sculpt == s.key()));
     Saved::List(used.map(|s| Saved::fields([("key", key_text(s.key()).as_str().into()), ("mesh", base64(&s.bytes()).as_str().into())])).collect())
+}
+
+/// The stamps `pieces` use, each its key and its picture ([`Stamp::bytes`] as base 64).
+pub(crate) fn stamps_to_saved(pieces: &[Piece], stamps: &[Arc<Stamp>]) -> Saved {
+    let used = stamps.iter().filter(|s| pieces.iter().any(|p| p.kind == Kind::Stamp && p.sculpt == s.key()));
+    Saved::List(used.map(|s| Saved::fields([("key", key_text(s.key()).as_str().into()), ("picture", base64(&s.bytes()).as_str().into())])).collect())
+}
+
+/// The stamps a file kept, with `pieces` pointed at them as they are now. A Stamp piece whose stamp
+/// is missing or damaged shapes nothing.
+pub(crate) fn stamps_from_saved(saved: Option<&Saved>, pieces: &mut [Piece]) -> Vec<Arc<Stamp>> {
+    let mut stamps = Vec::new();
+    for item in saved.and_then(Saved::list).unwrap_or(&[]) {
+        let Some(old) = item.get("key").and_then(Saved::text).and_then(key_from_text) else { continue };
+        let Some(bytes) = item.get("picture").and_then(Saved::text).and_then(unbase64) else { continue };
+        let Ok(stamp) = Stamp::from_bytes(&bytes) else { continue };
+        for piece in pieces.iter_mut().filter(|p| p.kind == Kind::Stamp && p.sculpt == old) {
+            piece.sculpt = stamp.key();
+        }
+        stamps.push(stamp);
+    }
+    stamps
 }
 
 /// The sculpts a file kept, with `pieces` pointed at them as they are now (a key is worked out
@@ -203,13 +248,15 @@ pub(crate) fn piece_to_saved(piece: &Piece, name: &str) -> Saved {
         ("hollow", piece.hollow.into()),
         ("shown", piece.shown.into()),
         ("sides", (piece.sides as i32).into()),
+        ("arc", piece.arc.into()),
+        ("taper", piece.taper.into()),
         ("depth", piece.depth.into()),
         ("width", piece.width.into()),
         ("fixed", piece.fixed.into()),
         ("repeat", repeat_to_saved(&piece.repeat)),
         ("group", (piece.group as f64).into()),
         ("outline", outline_to_saved(&piece.outline)),
-        ("sculpt", if piece.kind == Kind::Sculpt { key_text(piece.sculpt).as_str().into() } else { Saved::Null }),
+        ("sculpt", if matches!(piece.kind, Kind::Sculpt | Kind::Stamp) { key_text(piece.sculpt).as_str().into() } else { Saved::Null }),
     ])
 }
 
@@ -224,7 +271,8 @@ pub(crate) fn outline_from_saved(saved: &Saved) -> Option<Outline> {
     let Saved::List(items) = saved else { return None };
     let numbers: Vec<f32> = items.iter().filter_map(Saved::number).map(|n| n as f32).collect();
     let points: Vec<glam::Vec2> = numbers.chunks_exact(2).map(|c| glam::Vec2::new(c[0], c[1])).collect();
-    (points.len() >= 3).then(|| Outline::new(&points))
+    // A pipe's path can be two points; an outline of two is put right when the piece is read.
+    (points.len() >= 2).then(|| Outline::new(&points))
 }
 
 fn repeat_to_saved(repeat: &Repeat) -> Saved {
@@ -288,6 +336,7 @@ pub fn from_saved(saved: &Saved) -> Option<Kept> {
     shapes.fixed_edges = saved.get("fixed_edges").and_then(Saved::bool).unwrap_or(false);
     shapes.build.shell = saved.get("shell").and_then(Saved::number).filter(|v| v.is_finite() && *v > 0.0).map_or(0.0, |v| v as f32);
     shapes.build.sculpts = sculpts_from_saved(saved.get("sculpts"), &mut shapes.build.pieces);
+    shapes.build.stamps = stamps_from_saved(saved.get("stamps"), &mut shapes.build.pieces);
     // A piece that names a group the file does not keep is on its own (`Shapes::sanitized`).
     (shapes.build.groups, shapes.group_names) = groups_from_saved(saved.get("groups"));
     let signature = saved.get("signature").and_then(signature_from_saved);
@@ -323,6 +372,9 @@ pub(crate) fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)>
     piece.hollow = number("hollow").unwrap_or(piece.hollow);
     piece.shown = saved.get("shown").and_then(Saved::bool).unwrap_or(true);
     piece.sides = small(saved, "sides").unwrap_or(piece.sides);
+    // A file from before there were arcs and tapers has neither: the whole shape, its sides straight.
+    piece.arc = number("arc").unwrap_or(piece.arc);
+    piece.taper = number("taper").unwrap_or(piece.taper);
     piece.depth = number("depth").unwrap_or(piece.depth);
     piece.width = number("width").unwrap_or(piece.width);
     piece.fixed = saved.get("fixed").and_then(Saved::bool).unwrap_or(false);
@@ -333,7 +385,7 @@ pub(crate) fn piece_from_saved(saved: &Saved) -> Option<(Piece, Option<String>)>
     if let Some(outline) = saved.get("outline").and_then(outline_from_saved) {
         piece.outline = outline;
     }
-    if kind == Kind::Sculpt {
+    if matches!(kind, Kind::Sculpt | Kind::Stamp) {
         piece.sculpt = word("sculpt").and_then(key_from_text).unwrap_or(0);
     }
     Some((piece.sane(), word("name").map(str::to_owned)))
@@ -352,10 +404,12 @@ pub(crate) mod tests {
         cutter.shown = false;
         shapes.push(cutter, Some("Handle".to_owned()));
         let mut nut = Piece::new(Kind::Prism).mode(Mode::Groove).with_fixed(true);
-        (nut.sides, nut.depth, nut.width) = (8, 0.07, 0.015);
+        (nut.sides, nut.depth, nut.width, nut.taper) = (8, 0.07, 0.015, 0.35);
         nut.repeat = Repeat { count: 5, kind: RepeatKind::Circle, axis: 2, spacing: -0.3, span: 120.0, centre: Vec3::new(0.1, 0.2, 0.3) };
         shapes.push(nut, None);
         let mut lathe = Piece::new(Kind::Turned);
+        lathe.join = Join::Fillet;
+        lathe.arc = 200.0;
         lathe.outline = Outline::from_corners(&[[0.0, -1.0], [0.5, -0.9], [0.7, 0.2], [0.0, 1.0]]);
         shapes.push(lathe, None);
         // The nut and the lathe as a group that cuts, copied round a circle.

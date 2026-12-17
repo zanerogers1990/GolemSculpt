@@ -49,7 +49,9 @@ impl Running {
     pub(super) fn mask_box_pressed(&mut self, button: MouseButton) -> Drag {
         self.sync_view();
         let at = self.input.pointer - self.view.origin;
-        self.input.mask_box = Some(sculpt_region::QuickBox::begin(at, button == MouseButton::Right));
+        // Tablet Mode's Erase lit, as Ctrl: the box unmasks, as with the right button.
+        let erase = button == MouseButton::Right || self.stroke_mods().control_key();
+        self.input.mask_box = Some(sculpt_region::QuickBox::begin(at, erase));
         Drag::Ui
     }
 

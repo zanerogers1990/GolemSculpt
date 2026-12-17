@@ -80,6 +80,7 @@ impl Running {
         self.input.fingers.clear();
         let stroke = self.input.drag == Drag::Sculpt;
         let keys = let_go(&mut self.input, &mut self.doc, &self.local);
+        self.tablet_let_go();
         if stroke {
             self.stroke_ended = Some(std::time::Instant::now());
             // As `finish_stroke` does: a stroke is held to leaving the

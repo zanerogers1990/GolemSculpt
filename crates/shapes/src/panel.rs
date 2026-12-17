@@ -7,7 +7,7 @@
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use glam::Vec3;
 use sculpt_geom::units::{self, LengthUnit};
-use sculpt_solid::model::{MAX_RADIAL, MAX_REPEAT, MAX_SIDES, MIN_SIDES};
+use sculpt_solid::model::{Drawing, FULL_ARC, MAX_RADIAL, MAX_REPEAT, MAX_SIDES, MIN_ARC, MIN_HALF, MIN_SIDES};
 use sculpt_solid::{Join, Kind, Mode, Piece, Repeat, RepeatKind};
 use sculpt_toolkit::theme::{self, ACCENT, ButtonStyle};
 use sculpt_toolkit::{Ctx, Placement, SnapSteps};
@@ -25,6 +25,15 @@ const RAISE_INK: Color32 = Color32::from_rgb(120, 204, 132);
 const DEFAULT_WALL: f32 = 0.2;
 /// Tiles across a row.
 const TILES_ACROSS: usize = 4;
+/// What the Text and the Picture tiles say of themselves.
+const TEXT_TIP: &str = "Words as a shape: a name, a number, a label. Click where they go, then type your own in the panel. Set them to Raise or Inset to letter a surface.";
+const PICTURE_TIP: &str = "A picture as a shape: a logo, a symbol, a silhouette. Choose a black-and-white picture file (or one with a see-through background), then click where it goes. Set it to Raise or Inset to mark a surface.";
+/// The joins a shape or a group can have, as the panel offers them, and what each says when pointed at.
+const JOINS: [(Join, &str, &str); 3] = [
+    (Join::Soft, "Soft", "The join is rounded, like clay pressed together."),
+    (Join::Fillet, "Fillet", "The join is a true round, like a machined fillet: where the two faces meet square, Blend is its radius."),
+    (Join::Chamfer, "Chamfer", "The join is a flat bevel, like a machined edge."),
+];
 /// A finished preview on its way for longer than this is said to be, in place of the triangle count.
 const SAY_FINISHING_SECONDS: f64 = 0.6;
 
@@ -37,6 +46,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift+G", "Take the group apart"),
     ("Drag a shape", "Move it"),
     ("Gizmo", "Move, turn, size"),
+    ("Drag a dot on a side", "Pull that side; the other stays"),
     ("S", "Set the picked shape down on the surface"),
     ("Delete", "Delete the picked shape"),
     ("C", "Copy the picked shape"),
@@ -65,8 +75,11 @@ pub fn icon_name(kind: Kind) -> &'static str {
         Kind::Tube => "shape_tube",
         Kind::Slot => "shape_slot",
         Kind::Outline => "shape_outline",
+        Kind::Lasso => "region_lasso_trim",
         Kind::Turned => "shape_turned",
+        Kind::Pipe => "shape_pipe",
         Kind::Sculpt => "tool_sculpt",
+        Kind::Stamp => "shape_text",
     }
 }
 
@@ -80,11 +93,14 @@ fn tile_tip(kind: Kind) -> &'static str {
         Kind::Ring => "A ring. Click this, then click in the view where it goes; drag to size it.",
         Kind::Wedge => "A wedge: a ramp, for armour edges, blades and braces. Click this, then click in the view where it goes; drag to size it.",
         Kind::Prism => "A prism with flat sides (six to start with; choose how many): nuts, bolt heads, gems. Click this, then click in the view where it goes.",
-        Kind::Tube => "A pipe, open at both ends: barrels, sleeves, rings with flat sides. Click this, then click in the view where it goes.",
+        Kind::Tube => "A straight tube, open at both ends: barrels, sleeves, rings with flat sides. Click this, then click in the view where it goes.",
         Kind::Slot => "A long slot with round ends: set it to Cut for vents and rails. Click this, then click in the view where it goes.",
         Kind::Outline => "A flat shape you draw, standing up as tall as you size it: brackets, plates, emblems. Click this, then click in the view where it goes; draw its outline in Selected Shape.",
+        Kind::Lasso => "Trace a silhouette in the viewport. Release to make a solid form, then adjust its Depth.",
         Kind::Turned => "A shape turned round its middle, as on a lathe, from a side profile you draw: knobs, bolts, vases, domes. Click this, then click in the view where it goes; draw its profile in Selected Shape.",
+        Kind::Pipe => "A round bar that follows a path you draw: pipes, cables, handles, rails, horns. Click this, then click in the view where it goes; draw its path in Selected Shape.",
         Kind::Sculpt => "A sculpted object's own shape, from Use a Sculpt.",
+        Kind::Stamp => TEXT_TIP,
     }
 }
 
@@ -298,7 +314,7 @@ fn list_row(ui: &mut egui::Ui, cx: &Ctx, look: ListRow) -> RowClicks {
 }
 
 /// A caption to the left of a row of equal buttons, one lit; the index of the one clicked.
-fn choice_row(ui: &mut egui::Ui, cx: &Ctx, caption: &str, labels: &[&str], lit: Option<usize>, tips: &[&str]) -> Option<usize> {
+pub(crate) fn choice_row(ui: &mut egui::Ui, cx: &Ctx, caption: &str, labels: &[&str], lit: Option<usize>, tips: &[&str]) -> Option<usize> {
     let gap = 6.0;
     let mut clicked = None;
     ui.horizontal(|ui| {
@@ -355,6 +371,7 @@ impl ShapesTool {
             self.warning_card(ui, cx);
         }
         self.main_card(ui, cx);
+        self.blend_card(ui, cx);
         if let Some(id) = self.session.picked_group() {
             self.group_card(ui, cx, id);
         } else if self.session.selected_piece().is_some() {
@@ -412,20 +429,49 @@ impl ShapesTool {
             };
             theme::line(ui, &what, theme::HINT());
 
-            // The tiles: tap one to arm it, tap again to let go.
+            // The tiles: tap one to arm it, tap again to let go. Words and a picture come last.
+            #[derive(Clone, Copy)]
+            enum Tile {
+                Shape(Kind),
+                Text,
+                Picture,
+            }
+            let mut tiles: Vec<Tile> = Kind::ALL.into_iter().map(Tile::Shape).collect();
+            tiles.push(Tile::Text);
+            if crate::stamps::HAS_PICTURES {
+                tiles.push(Tile::Picture);
+            }
+            let stamp_armed = self.armed_text();
             let gap = 6.0;
             let width = theme::row_width(ui, TILES_ACROSS, gap);
-            for row in Kind::ALL.chunks(TILES_ACROSS) {
+            for row in tiles.chunks(TILES_ACROSS) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    for &kind in row {
-                        let active = (self.armed == Some(kind)).then_some(ACCENT_SHAPES);
-                        let r = theme::tile(ui, vec2(width, 50.0), cx.icon(icon_name(kind)), kind.name(), "", active);
-                        if theme::tip(r, cx.tips, tile_tip(kind)).clicked() {
-                            self.armed = if self.armed == Some(kind) { None } else { Some(kind) };
+                    for &tile in row {
+                        let (lit, icon, name, tip) = match tile {
+                            Tile::Shape(kind) => (self.armed == Some(kind), icon_name(kind), kind.name(), tile_tip(kind)),
+                            Tile::Text => (stamp_armed == Some(true), "shape_text", "Text", TEXT_TIP),
+                            Tile::Picture => (stamp_armed == Some(false), "shape_picture", "Picture", PICTURE_TIP),
+                        };
+                        let r = theme::tile(ui, vec2(width, 50.0), cx.icon(icon), name, "", lit.then_some(ACCENT_SHAPES));
+                        if theme::tip(r, cx.tips, tip).clicked() {
+                            match tile {
+                                Tile::Shape(kind) => self.armed = if lit { None } else { Some(kind) },
+                                Tile::Text => self.tap_text(cx),
+                                Tile::Picture => self.tap_picture(cx),
+                            }
                         }
                     }
                 });
+            }
+            let lasso = Kind::Lasso;
+            let lit = self.armed == Some(lasso);
+            let style = ButtonStyle { icon: cx.icon(icon_name(lasso)), active: lit.then_some(ACCENT_SHAPES), ..Default::default() };
+            if theme::tip(theme::button(ui, ui.available_width(), lasso.name(), style), cx.tips, tile_tip(lasso)).clicked() {
+                self.armed = (!lit).then_some(lasso);
+                self.armed_part = None;
+                self.armed_stamp = None;
+                self.note = None;
             }
             match &self.note {
                 Some((text, ok, _)) => theme::line(ui, text, if *ok { theme::OK } else { theme::ERROR }),
@@ -452,6 +498,20 @@ impl ShapesTool {
                     }
                 }
             });
+
+            if self.session.picked_group().is_none()
+                && let Some(index) = self.session.selected
+                && let Some(piece) = self.session.selected_piece().filter(|piece| piece.kind == lasso).copied()
+            {
+                let size = self.space.piece_to_world(&piece).scale;
+                let world_per_half = size.y / piece.half.y;
+                let mut depth = size.y;
+                let range = MIN_HALF * world_per_half..=(3.0 * size.x.max(size.z)).max(depth);
+                let r = theme::slider(ui, "Depth", &mut depth, range, |v| units::format(v, cx.unit, true));
+                if theme::tip(r, cx.tips, "Sets the form's thickness equally on both sides of its outline.").changed() {
+                    self.panel_edit(cx, false, |shapes, _| shapes.build.pieces[index].half.y = depth / world_per_half);
+                }
+            }
 
             // Radial copies: a wheel's spokes, a turbine's blades.
             let radial = self.session.shapes.build.radial;
@@ -563,7 +623,47 @@ impl ShapesTool {
         });
     }
 
-    /// Saved parts: the build saved under a name, and the parts saved before, to put in with a click.
+    /// Blend into a Sculpt: the shapes made part of another object, which keeps its sculpting.
+    fn blend_card(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
+        /// The most objects offered at once: the selected one is always the first.
+        const SHOWN: usize = 5;
+        let choices = self.blend_choices(cx);
+        let any_shape = self.session.shapes.build.pieces.iter().any(|piece| piece.shown);
+        let mut chosen = None;
+        theme::category(ui, "Blend into a Sculpt", ACCENT_SHAPES, "", true, |ui| {
+            if let Some(name) = self.blending_into() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    theme::line(ui, &format!("Blending into {name}..."), theme::TEXT());
+                });
+                return;
+            }
+            theme::hint(ui, "Make the shapes part of an object you have sculpted. They add to it, cut it or press into it where they stand, and the rest of it keeps its sculpting exactly as it is.");
+            if choices.is_empty() {
+                theme::line(ui, "There is no other object in the scene to blend into.", theme::HINT());
+            } else if !any_shape {
+                theme::line(ui, "Place a shape on the object first.", theme::HINT());
+            }
+            for (at, (id, name)) in choices.iter().take(SHOWN).enumerate() {
+                let style = ButtonStyle { icon: cx.icon("tool_sculpt"), active: (at == 0 && any_shape).then_some(ACCENT_SHAPES), ..Default::default() };
+                let r = theme::button(ui, ui.available_width(), &format!("Blend into {name}"), style);
+                let help = "Make the shapes part of this object. Only where they touch it is rebuilt; everywhere else it stays exactly as you sculpted it. Each shape does what its mode says: Add joins on, Cut carves out, Raise, Inset and Groove press into the surface. Ctrl+Z undoes it and gives the shapes back.";
+                if theme::tip(r, cx.tips, help).clicked() {
+                    chosen = Some((*id, name.clone()));
+                }
+            }
+            if choices.len() > SHOWN {
+                theme::line(ui, &format!("And {} more: select the one you want in the object list and it comes first.", choices.len() - SHOWN), theme::HINT());
+            }
+        });
+        if let Some((id, name)) = chosen {
+            match self.start_blend(cx, id) {
+                Ok(()) => self.say(cx, format!("Blending the shapes into {name}..."), true),
+                Err(e) => self.say(cx, e, false),
+            }
+        }
+    }
+
     /// Use a Sculpt: another object of the scene as a shape.
     fn sculpt_card(&mut self, ui: &mut egui::Ui, cx: &mut Ctx) {
         let choices = self.sculpt_choices(cx);
@@ -689,6 +789,7 @@ impl ShapesTool {
         let mut delete = false;
         let mut sit = false;
         let mut take_out = false;
+        let mut bend = false;
         let unit = cx.unit;
         let length = self.show_length(unit);
         let longest = self.longest(&piece);
@@ -766,9 +867,8 @@ impl ShapesTool {
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                let width = theme::row_width(ui, 2, gap);
-                let joins = [(Join::Soft, "Soft", "The join is rounded, like clay pressed together."), (Join::Chamfer, "Chamfer", "The join is a flat bevel, like a machined edge.")];
-                for (join, label, help) in joins {
+                let width = theme::row_width(ui, JOINS.len(), gap);
+                for (join, label, help) in JOINS {
                     let style = ButtonStyle { active: (piece.join == join).then_some(ACCENT_SHAPES), ..Default::default() };
                     let r = theme::button(ui, width, label, style);
                     if theme::tip(r, cx.tips, help).clicked() && piece.join != join {
@@ -778,11 +878,22 @@ impl ShapesTool {
             });
 
             if piece.kind.is_drawn() {
-                let turned = piece.kind == Kind::Turned;
-                theme::heading(ui, if turned { "Profile" } else { "Outline" });
-                if let Some(drawn) = crate::outline::board(ui, cx, &piece.outline, turned) {
+                let drawing = piece.kind.drawing();
+                theme::heading(
+                    ui,
+                    match drawing {
+                        Drawing::Outline => "Outline",
+                        Drawing::Profile => "Profile",
+                        Drawing::Path => "Path",
+                    },
+                );
+                if let Some(drawn) = crate::outline::board(ui, cx, &piece.outline, drawing) {
                     self.panel_edit(cx, drawn.fresh, |shapes, _| shapes.build.pieces[index].outline = drawn.outline);
                 }
+            }
+
+            if piece.kind == Kind::Stamp {
+                self.stamp_rows(ui, cx, index, &piece);
             }
 
             if piece.kind == Kind::Prism {
@@ -794,24 +905,61 @@ impl ShapesTool {
                 }
             }
 
+            if piece.kind.has_arc() {
+                let mut arc = piece.arc;
+                let r = theme::slider(ui, "Arc", &mut arc, MIN_ARC..=FULL_ARC, |v| if v >= FULL_ARC - 0.5 { "Whole".to_owned() } else { format!("{:.0}\u{b0}", v.round()) });
+                let help = "How much of the shape's turn is there, centred on its front. All the way up is the whole shape; half way is the front half. A Tube cut down to an arc is a curved plate.";
+                if theme::tip(r, cx.tips, help).changed() {
+                    let arc = arc.round().clamp(MIN_ARC, FULL_ARC);
+                    self.panel_edit(cx, false, |shapes, _| group.iter().for_each(|&i| if shapes.build.pieces[i].kind.has_arc() { shapes.build.pieces[i].arc = arc }));
+                }
+            }
+
+            if piece.kind.has_taper() {
+                let mut taper = piece.taper;
+                let r = theme::slider(ui, "Taper", &mut taper, 0.0..=1.0, percent);
+                let help = if piece.kind == Kind::Pipe {
+                    "Makes the pipe thinner towards the end of its path. All the way up brings it to a point: a horn, a tail."
+                } else {
+                    "Makes the top narrower than the bottom. All the way up brings it to a point."
+                };
+                if theme::tip(r, cx.tips, help).changed() {
+                    self.panel_edit(cx, false, |shapes, _| group.iter().for_each(|&i| if shapes.build.pieces[i].kind.has_taper() { shapes.build.pieces[i].taper = taper }));
+                }
+            }
+
             if has_round(piece.kind) {
                 let mut round = piece.round;
+                // A pipe's round is how wide it bends at the corners of its path.
+                let bends = piece.kind == Kind::Pipe;
+                let label = if bends { "Bends" } else { "Round" };
                 let r = if piece.fixed {
-                    theme::slider(ui, "Round", &mut round, 0.0..=piece.half.min_element(), &length)
+                    theme::slider(ui, label, &mut round, 0.0..=piece.round_most(), &length)
                 } else {
-                    theme::slider(ui, "Round", &mut round, 0.0..=1.0, percent)
+                    theme::slider(ui, label, &mut round, 0.0..=1.0, percent)
                 };
-                if theme::tip(r, cx.tips, "Rounds off the shape's own edges. All the way rounds a box into a pill.").changed() {
+                let help = if bends {
+                    "How wide the pipe bends at the corners of its path. All the way down is a sharp corner."
+                } else {
+                    "Rounds off the shape's own edges. All the way rounds a box into a pill."
+                };
+                if theme::tip(r, cx.tips, help).changed() {
                     self.panel_edit(cx, false, |shapes, _| group.iter().for_each(|&i| shapes.build.pieces[i].round = round));
                 }
             }
 
-            if piece.kind == Kind::Tube {
+            if piece.kind.has_bore() {
                 let mut wall = piece.hollow;
-                let radius = piece.half.x.min(piece.half.z);
+                let pipe = piece.kind == Kind::Pipe;
+                let radius = if pipe { piece.half.min_element() } else { piece.half.x.min(piece.half.z) };
                 let length = self.show_length(unit);
-                let r = theme::slider(ui, "Wall", &mut wall, 0.02..=1.0, move |v| length(v * radius));
-                if theme::tip(r, cx.tips, "How thick the pipe's wall is. All the way is a solid rod.").changed() {
+                let r = theme::slider(ui, "Wall", &mut wall, 0.02..=1.0, move |v| if pipe && v >= 0.995 { "Solid".to_owned() } else { length(v * radius) });
+                let help = if pipe {
+                    "All the way up the pipe is a solid bar. Lower, it is hollow, open at both ends, with a wall this thick."
+                } else {
+                    "How thick the tube's wall is. All the way is a solid rod."
+                };
+                if theme::tip(r, cx.tips, help).changed() {
                     self.panel_edit(cx, false, |shapes, _| shapes.build.pieces[index].hollow = wall);
                 }
             } else {
@@ -835,6 +983,17 @@ impl ShapesTool {
             self.size_and_position(ui, cx, index, &piece);
             self.repeat_rows(ui, cx, Repeated::Piece(index), piece.repeat, longest);
 
+            // Bending is done to a whole group, even a group of one shape.
+            let grouped = piece.group != 0 && group.len() == 1;
+            let label = if grouped { "Bend or Twist Its Group" } else { "Bend, Twist or Taper" };
+            let help = if grouped {
+                "Picks the whole group this shape is in. Its card has Bend, Twist and Taper, which curve, turn and draw out the group as one solid piece."
+            } else {
+                "Curve it, twist it or draw it out to a point. This puts it in a group of its own (with any other shapes picked) and picks that group, whose card has Bend, Twist and Taper. Lettering can be curved round a ring, a square bar twisted, a plate with its rivets bent."
+            };
+            let r = theme::button(ui, ui.available_width(), label, ButtonStyle::default());
+            bend = theme::tip(r, cx.tips, help).clicked();
+
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 let width = theme::row_width(ui, 3, gap);
@@ -855,6 +1014,12 @@ impl ShapesTool {
         if delete {
             self.delete_selected(cx);
         }
+        if bend {
+            match self.bend_selected(cx) {
+                Ok(text) => self.say(cx, text, true),
+                Err(e) => self.say(cx, e, false),
+            }
+        }
         if take_out {
             match self.take_out_selected(cx) {
                 Ok(text) => self.say(cx, text, true),
@@ -864,7 +1029,7 @@ impl ShapesTool {
     }
 
     /// Changes the group `id` through the panel.
-    fn edit_group(&mut self, cx: &Ctx, fresh: bool, id: u32, change: impl FnOnce(&mut sculpt_solid::Group)) {
+    pub(crate) fn edit_group(&mut self, cx: &Ctx, fresh: bool, id: u32, change: impl FnOnce(&mut sculpt_solid::Group)) {
         self.panel_edit(cx, fresh, |shapes, _| {
             if let Some(group) = shapes.build.group_mut(id) {
                 change(group);
@@ -933,9 +1098,8 @@ impl ShapesTool {
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                let width = theme::row_width(ui, 2, gap);
-                let joins = [(Join::Soft, "Soft", "The join is rounded, like clay pressed together."), (Join::Chamfer, "Chamfer", "The join is a flat bevel, like a machined edge.")];
-                for (join, label, help) in joins {
+                let width = theme::row_width(ui, JOINS.len(), gap);
+                for (join, label, help) in JOINS {
                     let style = ButtonStyle { active: (group.join == join).then_some(ACCENT_SHAPES), ..Default::default() };
                     let r = theme::button(ui, width, label, style);
                     if theme::tip(r, cx.tips, help).clicked() && group.join != join {
@@ -944,7 +1108,9 @@ impl ShapesTool {
                 }
             });
             self.repeat_rows(ui, cx, Repeated::Group(id), group.repeat, longest);
+            self.bend_rows(ui, cx, id, &group);
 
+            ui.add_space(4.0);
             let r = theme::button(ui, ui.available_width(), "Ungroup", ButtonStyle::default());
             let help = "Take the group apart. Its shapes stay where they are and each acts on every shape above it again; the first of them takes over how the group joined the rest. Ctrl+Z puts the group back.";
             ungroup = theme::tip(r, cx.tips, help).clicked();
@@ -1053,6 +1219,10 @@ impl ShapesTool {
         let label = format!("Place {}", unit.suffix());
         let help = "Where the shape's middle is. Type a number and press Enter to move it there.";
         let placed = three_boxes(ui, cx, &label, &mut self.fields.position, show(world.position), help);
+        // In a bent group the numbers are those of the shape as it was made.
+        if crate::bend::warp_of(&self.session.shapes, index).is_some() {
+            theme::hint(ui, "Its group is bent: these are the size and place it was made with, before the bend. Move it in the view to put it where you see it.");
+        }
         let mut wanted = world;
         if let Some(axis) = sized {
             match parse_length(&self.fields.size[axis], unit).filter(|v| *v > 0.0) {

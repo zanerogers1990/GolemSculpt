@@ -441,6 +441,11 @@ impl TubeTool {
         self.tubes.iter_mut().for_each(LiveTube::lay_again);
         if self.tubes.is_empty() {
             self.say(self.invitation());
+        } else if !self.is_merging() {
+            let count = self.tube_count();
+            let kind = self.kind();
+            let word = if count == 1 { kind.one() } else { kind.many() };
+            self.say(format!("{count} live {word} ready to edit."));
         }
         self.flush(cx);
     }
@@ -451,6 +456,14 @@ impl TubeTool {
         self.commit_edit();
         self.pointer.clear_hover();
         self.flush(cx);
+        if !self.is_merging() && !self.tubes.is_empty() {
+            let count = self.tube_count();
+            let kind = self.kind();
+            let word = if count == 1 { kind.one() } else { kind.many() };
+            let paused = format!("{count} live {word} paused");
+            cx.status(format!("{paused}. Reopen {} to continue editing.", kind.title()), true);
+            cx.toast(paused);
+        }
     }
 
     /// What to do first, for the status line and the panel.
@@ -462,7 +475,7 @@ impl TubeTool {
             (Kind::Muscle, true) => "Drag across the model to lay a muscle on it.",
             (Kind::Muscle, false) => "Drag from the model to draw a muscle floating in front of it.",
             (Kind::Tube, true) => "Drag across the model to lay a tube on its surface.",
-            (Kind::Tube, false) => "Drag from the model to grow a tube out of it.",
+            (Kind::Tube, false) => "Drag from the model to draw a tube.",
         }
     }
 

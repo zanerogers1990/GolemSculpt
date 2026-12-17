@@ -1,0 +1,15 @@
+[package]
+name = "sculpt-mold"
+version = "0.1.0"
+edition = "2024"
+description = "The Mold Maker tool: fast two-part, multi-cavity, and multi-sectional molds with full MCP access."
+
+[dependencies]
+glam = { workspace = true }
+rayon = { workspace = true }
+egui = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sculpt-geom = { path = "../geom" }
+sculpt-toolkit = { path = "../toolkit" }
+sculpt-volume = { path = "../volume" }

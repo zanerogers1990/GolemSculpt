@@ -353,7 +353,7 @@ enum Shared {
     Sampler,
 }
 
-const SHARED: [(u32, Shared); 8] = [
+const SHARED: [(u32, Shared); 10] = [
     (0, Shared::Uniform),
     (4, Shared::Uniform),
     (5, Shared::Texture(wgpu::TextureViewDimension::Cube)),
@@ -364,6 +364,9 @@ const SHARED: [(u32, Shared); 8] = [
     // The view through resin, which a painted resin's code names but never
     // reads under the tracer (it traces the resin itself).
     (19, Shared::Texture(wgpu::TextureViewDimension::D2)),
+    // The detail volume the finishes read (detail.rs).
+    (20, Shared::Texture(wgpu::TextureViewDimension::D3)),
+    (21, Shared::Sampler),
 ];
 
 pub struct Inputs<'a> {
@@ -376,6 +379,8 @@ pub struct Inputs<'a> {
     pub dfg: &'a wgpu::TextureView,
     /// Bound as the view through resin (`SHARED`'s 19): a stand-in.
     pub through: &'a wgpu::TextureView,
+    pub detail: &'a wgpu::TextureView,
+    pub detail_sampler: &'a wgpu::Sampler,
     /// The table the HDRI's lights are picked by (render/envpick.rs).
     pub env_pick: &'a wgpu::TextureView,
 }
@@ -1309,6 +1314,8 @@ impl Path {
                     12 => wgpu::BindingResource::Sampler(inputs.hdri_sampler),
                     13 => wgpu::BindingResource::TextureView(inputs.dfg),
                     19 => wgpu::BindingResource::TextureView(inputs.through),
+                    20 => wgpu::BindingResource::TextureView(inputs.detail),
+                    21 => wgpu::BindingResource::Sampler(inputs.detail_sampler),
                     _ => unreachable!("binding {binding} is not one the pass reads"),
                 };
                 wgpu::BindGroupEntry { binding, resource }

@@ -462,6 +462,16 @@ pub struct MetalPreset {
     pub sparkle: f32,
     pub undulation: f32,
     pub undulation_size: f32,
+    /// The fine detail over all of that (`finish_metal`'s detail volume),
+    /// each 0 for none: how far the coat is a crust that chips off whole (1)
+    /// and not a film that thins out evenly (0), scratches in the bare metal
+    /// and through the coat, smudges that dull the metal's shine, pits and
+    /// blooms in the coat, and runs where the coat has washed down the piece.
+    pub chipping: f32,
+    pub scratches: f32,
+    pub smudges: f32,
+    pub pitting: f32,
+    pub runs: f32,
 }
 
 pub const METALS: [MetalPreset; 8] = [
@@ -490,6 +500,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 1.0,
+        scratches: 0.3,
+        smudges: 0.5,
+        pitting: 1.0,
+        runs: 0.6,
     },
     MetalPreset {
         id: "patina",
@@ -516,6 +531,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.6,
+        scratches: 0.4,
+        smudges: 0.6,
+        pitting: 0.5,
+        runs: 0.5,
     },
     MetalPreset {
         id: "red_wash",
@@ -542,6 +562,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.5,
+        scratches: 0.5,
+        smudges: 0.6,
+        pitting: 0.2,
+        runs: 0.0,
     },
     MetalPreset {
         id: "antique_silver",
@@ -549,7 +574,7 @@ pub const METALS: [MetalPreset; 8] = [
         description: "Blackened base with bright silver dry-brushed onto every raised detail.",
         metal: [0.86, 0.86, 0.88],
         metal_smoothness: 0.55,
-        metal_metallic: 0.8,
+        metal_metallic: 1.0,
         coat_a: [0.06, 0.06, 0.065],
         coat_b: [0.035, 0.035, 0.04],
         coat_metallic: 0.6,
@@ -568,6 +593,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.35,
+        scratches: 0.8,
+        smudges: 0.7,
+        pitting: 0.2,
+        runs: 0.0,
     },
     MetalPreset {
         id: "antique_gold",
@@ -575,7 +605,7 @@ pub const METALS: [MetalPreset; 8] = [
         description: "Polished brass-gold with black worked into the recesses.",
         metal: [0.86, 0.65, 0.30],
         metal_smoothness: 0.6,
-        metal_metallic: 0.85,
+        metal_metallic: 1.0,
         coat_a: [0.08, 0.06, 0.035],
         coat_b: [0.04, 0.03, 0.02],
         coat_metallic: 0.5,
@@ -594,6 +624,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.25,
+        scratches: 0.8,
+        smudges: 0.7,
+        pitting: 0.2,
+        runs: 0.0,
     },
     MetalPreset {
         id: "worn_steel",
@@ -601,7 +636,7 @@ pub const METALS: [MetalPreset; 8] = [
         description: "Dark gunmetal steel, glossy but hand-worn: dull etched blotches, fine sparkle and a hammered ripple in the reflections.",
         metal: [0.39, 0.385, 0.39],
         metal_smoothness: 0.69,
-        metal_metallic: 0.85,
+        metal_metallic: 1.0,
         coat_a: [0.34, 0.335, 0.34],
         coat_b: [0.29, 0.285, 0.29],
         coat_metallic: 0.75,
@@ -620,6 +655,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.4,
         undulation: 0.3,
         undulation_size: 0.18,
+        chipping: 0.6,
+        scratches: 1.0,
+        smudges: 0.8,
+        pitting: 0.3,
+        runs: 0.0,
     },
     MetalPreset {
         id: "gothic_pewter",
@@ -627,7 +667,7 @@ pub const METALS: [MetalPreset; 8] = [
         description: "Dark cast pewter: cool blue-slate across the forms, warm polished silver on the crests, black in the deep carving.",
         metal: [0.60, 0.56, 0.50],
         metal_smoothness: 0.62,
-        metal_metallic: 0.75,
+        metal_metallic: 0.95,
         coat_a: [0.30, 0.345, 0.37],
         coat_b: [0.16, 0.185, 0.205],
         coat_metallic: 0.65,
@@ -646,6 +686,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.15,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.3,
+        scratches: 0.6,
+        smudges: 0.7,
+        pitting: 0.4,
+        runs: 0.0,
     },
     MetalPreset {
         id: "verdigris",
@@ -672,6 +717,11 @@ pub const METALS: [MetalPreset; 8] = [
         sparkle: 0.0,
         undulation: 0.0,
         undulation_size: 0.2,
+        chipping: 0.7,
+        scratches: 0.3,
+        smudges: 0.5,
+        pitting: 0.6,
+        runs: 1.0,
     },
 ];
 
@@ -694,6 +744,14 @@ pub struct ClayPreset {
     pub mottle_size: f32,
     pub grain: f32,
     pub grain_size: f32,
+    /// What the hands and tools left (`finish_clay`'s detail volume), each 0
+    /// for none: smears where the clay was rubbed darker and shinier, the lumps
+    /// of a surface modelled by hand, the pale grooves of a rake or a scraper,
+    /// and pinholes in the body.
+    pub smears: f32,
+    pub lumps: f32,
+    pub rake: f32,
+    pub pinholes: f32,
 }
 
 pub const CLAYS: [ClayPreset; 5] = [
@@ -714,6 +772,10 @@ pub const CLAYS: [ClayPreset; 5] = [
         mottle_size: 0.12,
         grain: 0.25,
         grain_size: 0.0015,
+        smears: 1.0,
+        lumps: 0.7,
+        rake: 0.5,
+        pinholes: 0.25,
     },
     ClayPreset {
         id: "charcoal",
@@ -732,6 +794,10 @@ pub const CLAYS: [ClayPreset; 5] = [
         mottle_size: 0.1,
         grain: 0.4,
         grain_size: 0.0015,
+        smears: 1.0,
+        lumps: 0.7,
+        rake: 0.8,
+        pinholes: 0.3,
     },
     ClayPreset {
         id: "warm_grey",
@@ -750,6 +816,10 @@ pub const CLAYS: [ClayPreset; 5] = [
         mottle_size: 0.12,
         grain: 0.4,
         grain_size: 0.0015,
+        smears: 0.8,
+        lumps: 0.9,
+        rake: 0.7,
+        pinholes: 0.5,
     },
     ClayPreset {
         id: "terracotta",
@@ -768,6 +838,10 @@ pub const CLAYS: [ClayPreset; 5] = [
         mottle_size: 0.12,
         grain: 0.35,
         grain_size: 0.0015,
+        smears: 0.8,
+        lumps: 0.8,
+        rake: 0.6,
+        pinholes: 0.5,
     },
     ClayPreset {
         id: "red_oil",
@@ -786,6 +860,10 @@ pub const CLAYS: [ClayPreset; 5] = [
         mottle_size: 0.12,
         grain: 0.3,
         grain_size: 0.0015,
+        smears: 0.9,
+        lumps: 0.7,
+        rake: 0.5,
+        pinholes: 0.3,
     },
 ];
 
@@ -816,6 +894,16 @@ pub struct WoodPreset {
     pub wax: f32,
     pub wax_sharpness: f32,
     pub checks: f32,
+    /// The fine detail over all of that (`finish_wood`'s detail volume), each
+    /// 0 for none. In the wood itself: how much its colour drifts from year
+    /// to year and in long streaks down the log, and how open the grain is
+    /// (fibres standing proud, pores sunk). And what age did to the finish:
+    /// scuffs through it to paler wood, dark specks, and wax polished unevenly.
+    pub figure: f32,
+    pub open_grain: f32,
+    pub scuffs: f32,
+    pub specks: f32,
+    pub polish: f32,
 }
 
 pub const WOODS: [WoodPreset; 6] = [
@@ -844,6 +932,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.25,
         wax_sharpness: 30.0,
         checks: 0.3,
+        figure: 0.8,
+        open_grain: 0.5,
+        scuffs: 0.8,
+        specks: 0.8,
+        polish: 1.0,
     },
     WoodPreset {
         id: "walnut",
@@ -870,6 +963,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.22,
         wax_sharpness: 35.0,
         checks: 0.0,
+        figure: 1.0,
+        open_grain: 0.6,
+        scuffs: 0.4,
+        specks: 0.3,
+        polish: 0.7,
     },
     WoodPreset {
         id: "oak",
@@ -896,6 +994,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.2,
         wax_sharpness: 30.0,
         checks: 0.15,
+        figure: 0.9,
+        open_grain: 1.0,
+        scuffs: 0.4,
+        specks: 0.3,
+        polish: 0.6,
     },
     WoodPreset {
         id: "mahogany",
@@ -922,6 +1025,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.4,
         wax_sharpness: 70.0,
         checks: 0.0,
+        figure: 0.7,
+        open_grain: 0.3,
+        scuffs: 0.5,
+        specks: 0.2,
+        polish: 0.8,
     },
     WoodPreset {
         id: "limewood",
@@ -948,6 +1056,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.1,
         wax_sharpness: 25.0,
         checks: 0.0,
+        figure: 0.5,
+        open_grain: 0.4,
+        scuffs: 0.3,
+        specks: 0.2,
+        polish: 0.4,
     },
     WoodPreset {
         id: "ebonized",
@@ -974,6 +1087,11 @@ pub const WOODS: [WoodPreset; 6] = [
         wax: 0.35,
         wax_sharpness: 45.0,
         checks: 0.0,
+        figure: 0.6,
+        open_grain: 0.6,
+        scuffs: 0.9,
+        specks: 0.4,
+        polish: 0.9,
     },
 ];
 
@@ -1394,6 +1512,11 @@ pub struct MetalSettings {
     pub gloss: f32,
     pub seed: f32,
     pub reference: f32,
+    /// How weathered the surface is: how much of the preset's fine detail
+    /// shows (scratches, smudges, pits, chipped edges, runs). 0 none, 1 as
+    /// the preset has it.
+    #[serde(default = "one")]
+    pub weathering: f32,
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -1407,6 +1530,10 @@ pub struct ClaySettings {
     pub detail: f32,
     pub grain: f32,
     pub reference: f32,
+    /// How worked the clay looks: how much of the preset's marks show (smears,
+    /// lumps, tool marks, pinholes). 0 none, 1 as the preset has them.
+    #[serde(default = "one")]
+    pub tool_marks: f32,
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -1424,6 +1551,10 @@ pub struct WoodSettings {
     pub cracks: f32,
     pub seed: f32,
     pub reference: f32,
+    /// How weathered the finish is: how much of the preset's scuffs, specks
+    /// and uneven polish show. 0 none, 1 as the preset has them.
+    #[serde(default = "one")]
+    pub weathering: f32,
 }
 
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -2156,6 +2287,7 @@ impl Default for Look {
                 gloss: 1.0,
                 seed: 0.0,
                 reference: 0.0,
+                weathering: 1.0,
             },
             clay: ClaySettings {
                 preset: 3,
@@ -2166,6 +2298,7 @@ impl Default for Look {
                 detail: 1.0,
                 grain: 1.0,
                 reference: 0.0,
+                tool_marks: 1.0,
             },
             wood: WoodSettings {
                 preset: 0,
@@ -2179,6 +2312,7 @@ impl Default for Look {
                 cracks: 1.0,
                 seed: 0.0,
                 reference: 0.0,
+                weathering: 1.0,
             },
             resin: ResinSettings::default(),
             glow: GlowSettings {
@@ -2486,9 +2620,9 @@ impl FinishParams {
 /// its functions read no further).
 pub const PBR_SLOTS: usize = 1;
 pub const PLASTIC_SLOTS: usize = 9;
-pub const METAL_SLOTS: usize = 11;
-pub const CLAY_SLOTS: usize = 6;
-pub const WOOD_SLOTS: usize = 12;
+pub const METAL_SLOTS: usize = 12;
+pub const CLAY_SLOTS: usize = 7;
+pub const WOOD_SLOTS: usize = 13;
 pub const GLOW_SLOTS: usize = 5;
 pub const RESIN_SLOTS: usize = 2;
 
@@ -3047,7 +3181,8 @@ impl Look {
             ],
             [p.patch_contrast, p.patchiness, p.follows_recesses, p.grain_size * size * s.pattern_size],
             [p.grain, s.detail, p.patch_breakup, p.sparkle],
-            [p.undulation, p.undulation_size * size * s.pattern_size, 0.0, 0.0],
+            [p.undulation, p.undulation_size * size * s.pattern_size, s.weathering.clamp(0.0, 2.0), p.scratches],
+            [p.smudges, p.pitting, p.runs, p.chipping],
             [clamp01(s.burnish), clamp01(s.grime), clamp01(s.oxidation), clamp01(s.heat_tint)],
         ])
     }
@@ -3068,7 +3203,8 @@ impl Look {
                 p.subsurface * s.subsurface,
             ],
             [p.recess_depth * s.recess, p.ridge_burnish, p.mottle, p.mottle_size * size],
-            [p.grain * s.grain, p.grain_size * size, s.detail, 0.0],
+            [p.grain * s.grain, p.grain_size * size, s.detail, s.tool_marks.clamp(0.0, 2.0)],
+            [p.smears, p.lumps, p.rake, p.pinholes],
         ])
     }
 
@@ -3107,7 +3243,9 @@ impl Look {
                 // Additive, so the slider can add cracks to a preset that has none.
                 clamp01(p.checks + (s.cracks - 1.0) * 0.5),
             ],
-            [s.detail, 0.0, 0.0, 0.0],
+            // The figure goes with the Grain slider, as the rings and fibres do.
+            [s.detail, s.weathering.clamp(0.0, 2.0), (p.figure * s.grain).min(2.0), p.open_grain],
+            [p.scuffs, p.specks, p.polish, 0.0],
         ])
     }
 

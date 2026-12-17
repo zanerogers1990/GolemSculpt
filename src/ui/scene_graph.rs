@@ -131,7 +131,18 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, state: &mut UiState, actions: &mut Vec<A
         summary += &format!(", {picked} selected");
     }
     let (assets, st) = (&state.assets, &mut state.graph);
-    theme::category(ui, "Add Object", Color32::from_rgb(115, 217, 128), "", true, |ui| {
+    theme::category(ui, "Objects", theme::lit(ACCENT()), &summary, true, |ui| {
+        theme::about(ui, "Ctrl + click adds to the selection. Double-click renames. Hold a row, then drag, to reorder.");
+        if doc.scene.in_local_view() {
+            // Stays up for as long as it is on: a scene with most of its
+            // objects missing should say why.
+            let text = "Local View is on: the rest of the scene is set aside. Press / to bring it back.";
+            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(11.0)).color(theme::KEY)).wrap());
+        }
+
+        list(ui, &doc.scene, assets, st, tips, actions);
+    });
+    theme::category(ui, "Add Object", Color32::from_rgb(115, 217, 128), "", false, |ui| {
         for row in Primitive::ALL.chunks(3) {
             ui.horizontal(|ui| {
                 let w = theme::row_width(ui, row.len(), 4.0);
@@ -154,17 +165,6 @@ pub fn show(ui: &mut Ui, doc: &mut Doc, state: &mut UiState, actions: &mut Vec<A
             doc.opts.new_shape_tris = 10f32.powf(log);
         }
         super::spheres::new_rig_button(ui, assets.icon("tool_sspheres"), tips, actions);
-    });
-    theme::category(ui, "Objects", theme::lit(ACCENT()), &summary, true, |ui| {
-        theme::about(ui, "Ctrl + click adds to the selection. Double-click renames. Hold a row, then drag, to reorder.");
-        if doc.scene.in_local_view() {
-            // Stays up for as long as it is on: a scene with most of its
-            // objects missing should say why.
-            let text = "Local View is on: the rest of the scene is set aside. Press / to bring it back.";
-            ui.add(egui::Label::new(egui::RichText::new(text).font(theme::font(11.0)).color(theme::KEY)).wrap());
-        }
-
-        list(ui, &doc.scene, assets, st, tips, actions);
     });
     let name = doc.scene.active().name.clone();
     theme::category(ui, "Selected Object", Color32::from_rgb(120, 190, 255), &name, true, |ui| {

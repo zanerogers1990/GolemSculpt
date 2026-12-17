@@ -216,7 +216,8 @@ impl TubeTool {
         }
         if groups.is_empty() {
             let many = kind.many();
-            self.say(format!("These {many} were drawn in empty space, so there is nothing to merge them into. Use Keep Separate."));
+            let separate = crate::separate_label(self.tube_count());
+            self.say(format!("These {many} were drawn in empty space, so there is nothing to merge them into. Use {separate}."));
             return;
         }
 
@@ -415,7 +416,8 @@ impl TubeTool {
             );
         }
         if loose > 0 {
-            message += &format!(" {} drawn in empty space left live: use Keep Separate.", plural(loose, one, many));
+            let separate = crate::separate_label(self.tube_count());
+            message += &format!(" {} drawn in empty space left live: use {separate}.", plural(loose, one, many));
         }
         if let Some(failure) = &failure {
             message += &format!(" Failed: {failure}");

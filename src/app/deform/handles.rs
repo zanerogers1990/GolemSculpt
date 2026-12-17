@@ -92,6 +92,16 @@ impl Running {
         best(false).or_else(|| best(true))
     }
 
+    /// Whether a deformer's handle is under the pixel `px` (a finger landing
+    /// there grabs it: app/tablet.rs).
+    pub(in crate::app) fn deform_handle_near(&mut self, px: Vec2) -> bool {
+        if !self.deform_on() {
+            return false;
+        }
+        self.sync_view();
+        self.deform_handle_at(px).is_some()
+    }
+
     /// A press on the view while the deformers are up. A press on a handle
     /// takes the drag.
     pub(in crate::app) fn deform_pressed(&mut self, button: MouseButton) -> Option<Drag> {

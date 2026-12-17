@@ -121,7 +121,24 @@ pub struct PenMeter {
     /// A tablet was found through WinTab when the app opened, so pressure
     /// can arrive that way: the readout's advice goes by it.
     pub wintab_tablet: bool,
+    /// The pen now in use reports no pressure at all, though one that does
+    /// has been seen: a stroke opened at a guessed no-pressure went on
+    /// without any. The Huion with Windows Ink off, after the SuperDisplay
+    /// tablet's pen was used. Its strokes draw as a mouse's until a pen
+    /// reports pressure again.
+    pub bare: bool,
+    /// Points the stroke now down has gone, since opening at a guessed
+    /// no-pressure, without reporting any; 0 when it is not guessing.
+    pub guessing: u32,
+    /// The stroke now down turned out to come from a pen without pressure:
+    /// it carries on at full pressure.
+    pub full: bool,
 }
+
+/// How many points a stroke opened at a guessed no-pressure may go without
+/// reporting any before it is taken for a pen that has none. A light pen's
+/// pressure shows within a point or two.
+const GUESS_POINTS: u32 = 6;
 
 impl PenMeter {
     /// The pen's tip is on the tablet, reporting `force` (or none). Returns
@@ -132,22 +149,51 @@ impl PenMeter {
     /// arrives, and a stroke that opens that way is a mouse's: at full
     /// strength and full size, a blob at the head of a light stroke. So once
     /// a pen has shown pressure, in this session or an earlier one, a touch
-    /// without any opens at no pressure instead.
+    /// without any opens at no pressure instead, unless the pen in use has
+    /// turned out to have none ([`PenMeter::bare`]).
     pub fn down(&mut self, force: Option<f32>) -> Option<f32> {
-        let pressure = force.or((self.seen || self.known).then_some(0.0));
+        let guess = force.is_none() && (self.seen || self.known) && !self.bare;
+        let pressure = force.or(guess.then_some(0.0));
         self.moved(pressure);
+        (self.guessing, self.full) = (u32::from(guess), false);
         pressure
+    }
+
+    /// The stroke's tip has moved, reporting `force`. Returns the pressure
+    /// the stroke is to take: `force`, or full pressure once a stroke opened
+    /// at a guess has gone [`GUESS_POINTS`] without reporting any. Without
+    /// that, such a pen's every stroke stayed at no pressure and did nothing.
+    pub fn tip_moved(&mut self, force: Option<f32>) -> Option<f32> {
+        self.moved(force);
+        if force.is_some() {
+            (self.guessing, self.full) = (0, false);
+            return force;
+        }
+        if self.guessing > 0 {
+            self.guessing += 1;
+            if self.guessing > GUESS_POINTS {
+                (self.guessing, self.full, self.bare) = (0, true, true);
+            }
+        }
+        self.full.then_some(1.0)
     }
 
     /// The tip is still down, now reporting `force`.
     pub fn moved(&mut self, force: Option<f32>) {
         self.seen |= force.is_some();
+        if force.is_some_and(|f| f > 0.0) {
+            self.bare = false;
+        }
         self.now = force.map(|f| f.clamp(0.0, 1.0)).or(self.now);
     }
 
     /// The tip has left the tablet.
     pub fn lifted(&mut self) {
-        self.now = None;
+        // A short stroke that never reported pressure counts as well.
+        if self.guessing > 2 {
+            self.bare = true;
+        }
+        (self.now, self.guessing, self.full) = (None, 0, false);
     }
 }
 

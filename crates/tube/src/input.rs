@@ -1048,10 +1048,12 @@ impl TubeTool {
         self.touch();
         self.commit_edit();
         self.select_tube(self.tubes.len() - 1, None);
-        let title = self.kind().title();
+        let kind = self.kind();
+        let title = kind.title();
+        let separate = crate::separate_label(self.tube_count());
         self.say(match on {
             Some(name) => format!("{title} drawn on {name}: {points} points. Drag them to refine; Enter merges."),
-            None => format!("{title} drawn in space: {points} points. Keep Separate makes it an object."),
+            None => format!("{title} drawn in space: {points} points. Use {separate} to commit it."),
         });
     }
 

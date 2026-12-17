@@ -42,6 +42,8 @@ pub(crate) struct Part {
     pub unit: f32,
     /// The sculpts its Sculpt pieces use.
     pub sculpts: Vec<std::sync::Arc<sculpt_solid::Sculpted>>,
+    /// The stamps its Stamp pieces use.
+    pub stamps: Vec<std::sync::Arc<sculpt_solid::Stamp>>,
 }
 
 /// Where the parts are, when this run keeps any.
@@ -92,6 +94,9 @@ pub(crate) fn part_of(build: &Build, names: &[String], group_names: &[String], u
             .fold(sculpt_geom::Aabb::EMPTY, sculpt_geom::Aabb::union)
     };
     let bounds = Some(boxes(false)).filter(|b| !b.is_empty()).unwrap_or_else(|| boxes(true));
+    // A bent group is not where its shapes' boxes are: then it is the build's box after all.
+    let bent = build.groups.iter().any(|group| group.deform.is_on() && build.pieces.iter().any(|p| p.group == group.id));
+    let bounds = if bent { build.bounds() } else { bounds };
     let base = Vec3::new(bounds.center().x, bounds.min.y, bounds.center().z);
     let pieces = build.pieces.iter().map(|p| moved(p, Quat::IDENTITY, -base, 1.0)).collect();
     let (mut groups, mut kept_names) = (Vec::new(), Vec::new());
@@ -101,7 +106,7 @@ pub(crate) fn part_of(build: &Build, names: &[String], group_names: &[String], u
             kept_names.push(group_names.get(at).cloned().unwrap_or_default());
         }
     }
-    Some(Part { pieces, names: names.to_vec(), groups, group_names: kept_names, unit, sculpts: build.sculpts.clone() })
+    Some(Part { pieces, names: names.to_vec(), groups, group_names: kept_names, unit, sculpts: build.sculpts.clone(), stamps: build.stamps.clone() })
 }
 
 /// Writes `part` as `name`; the file's path.
@@ -114,6 +119,7 @@ pub(crate) fn save(folder: &Path, name: &str, part: &Part, fixed_edges: bool) ->
         ("fixed_edges", fixed_edges.into()),
         ("pieces", Saved::List(pieces)),
         ("sculpts", crate::saved::sculpts_to_saved(&part.pieces, &part.sculpts)),
+        ("stamps", crate::saved::stamps_to_saved(&part.pieces, &part.stamps)),
         ("groups", crate::saved::groups_to_saved(&part.groups, &part.group_names)),
     ]);
     let text = serde_json::to_string_pretty(&to_json(&saved)).map_err(|e| e.to_string())?;
@@ -144,8 +150,9 @@ pub(crate) fn load(folder: &Path, name: &str) -> Result<Part, String> {
         return Err(format!("The part \"{name}\" has no shapes in it."));
     }
     let sculpts = crate::saved::sculpts_from_saved(saved.get("sculpts"), &mut pieces);
+    let stamps = crate::saved::stamps_from_saved(saved.get("stamps"), &mut pieces);
     let (groups, group_names) = crate::saved::groups_from_saved(saved.get("groups"));
-    Ok(Part { pieces, names, groups, group_names, unit, sculpts })
+    Ok(Part { pieces, names, groups, group_names, unit, sculpts, stamps })
 }
 
 /// Takes the part called `name` away.
