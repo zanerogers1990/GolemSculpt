@@ -359,3 +359,24 @@ Gothic Pewter spine, 448 × 448, 120 frames, Soft HDR and built-in denoising at 
 These gains are small. For studio reference pixels at or above 160, error rose slightly (12.28 → 12.29 with signed differences clipped to −128…127). All 120 strip frames with temporal disabled matched the prior build exactly. Four alternating 120-frame strip exports per build took 3.72 s median before and 3.82 s after, including startup and PNG output with other tests running. No speedup established.
 
 Run `python tools/check_render_temporal.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. Optionally append a mesh path. The test checks that history starts empty, changes a slow turn and is ignored for 30-degree jumps. Both the default sphere and the spine passed. A separate 28-frame run with Intel requested completed.
+
+## GPU scheduling and glossy panel sampling
+
+Stop When Clean now appends each open tile ID to the second half of the area buffer, using the same atomic increment that counts open tiles. This costs four extra bytes per 8 × 8 tile and no additional GPU readback. Both grain checks and filtered-picture checks refresh the list. Above half occupancy the path pass keeps the regular grid. Below that threshold or at half occupancy the GPU launches one group per open tile with padding at the end of long lists. When all tiles have finished, only the resolve is needed. The shader reconstructs the original pixel coordinates before generating any random numbers. A fresh picture, resize or failed check invalidates the schedule.
+
+On the 896 × 896 spine with a 256 cap and Intel denoising, the scheduler alone reproduced every pixel and every sample-map value for Gothic Pewter, Worn Steel, Antique Silver and polished metal. After 64 samples the pewter case had 664 of 12,544 groups left. The previous shader already skipped rays in closed groups, so fewer groups dispatched does not imply a comparable reduction in render time.
+
+Glossy softbox samples use a narrower distribution around the mirror direction. The per-axis minimum width went from 0.85 to 0.42 and the roughness multiplier from 4 to 2.5. The inverse area correction and complementary light and reflection weights are unchanged. This applies only when the specular lobe probability exceeds 0.8 and there is no scattering. A spherical-cap normal sampler and an alternative using warped panel densities in both MIS weights were tested separately and dropped after regressions.
+
+RGB RMS on the same spine against the earlier 4,096-sample raw references. Edges use the reference 3 × 3 greyscale range of at least 32 levels. Each pair compares the prior build with the combined changes.
+
+| Finish | 128 raw | 128 raw edges | 256 adaptive Intel | 256 adaptive Intel edges |
+| --- | --- | --- | --- | --- |
+| Gothic Pewter | 0.5433 → 0.5394 | 1.5680 → 1.5490 | 0.5795 → 0.5790 | 1.6548 → 1.6534 |
+| Worn Steel | 1.0861 → 1.0658 | 3.4226 → 3.3396 | 0.9164 → 0.9093 | 2.8201 → 2.7938 |
+| Antique Silver | 1.4060 → 1.3828 | 4.1477 → 4.0774 | 1.1214 → 1.1124 | 3.2828 → 3.2543 |
+| Polished metal | 6.5078 → 6.5019 | 19.0132 → 18.9959 | 5.0998 → 5.0968 | 15.2159 → 15.2064 |
+
+The odd-sized wire test measured 0.3024 fixed and 0.5780 adaptive alpha RMS. The deep fin test measured 40.18 mean gap brightness and 253 near-black pixels. Run `cargo test -j 8 an_area_is_clean_once_its_denoised_picture_holds_still -- --ignored` to check the work list on a GPU. The test sorts the live IDs because append order varies.
+
+Two timing runs each alternated four pairs of 1280 × 1280 adaptive exports at a 1,024 cap with Intel denoising. For Gothic Pewter the per-run medians in seconds went from 1.290 to 1.315 and 1.245 to 1.430. For polished metal they went from 1.795 to 1.765 and 2.415 to 2.435. Background load varied, including concurrent builds during the first run. The compact schedule reduces dispatches for sparse passes, but these measurements do not establish an export speedup.

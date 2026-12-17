@@ -277,6 +277,9 @@ pub struct PathParams {
     /// w 0 for ordinary folding, negative to update only the sums, or
     /// the sample count to resolve from the sums in this pass.
     pub burst: [f32; 4],
+    /// Active tiles, dispatch width, image width in tiles and list base.
+    /// A zero first component selects the ordinary rectangular grid.
+    pub schedule: [u32; 4],
     /// Two camera offsets per uniform row, relative to the first sample.
     pub offsets: [[f32; 4]; MAX_BURST as usize / 2],
 }
@@ -287,6 +290,18 @@ const GLOW_ROW: u64 = 16;
 const GLOW_BLOCK: u64 = 1024;
 /// The most groups a side of a dispatch may have.
 const MOST_GROUPS: u64 = 65535;
+
+// Retain spatial locality on dense frames. Balance long lists across rows
+// to stay within the dispatch limit with at most one short final row.
+fn tile_dispatch(across: u32, down: u32, active: Option<u32>) -> ((u32, u32), [u32; 4]) {
+    let total = across * down;
+    if let Some(n) = active.filter(|&n| n > 0 && n <= total / 2) {
+        let rows = n.div_ceil(MOST_GROUPS as u32);
+        let width = n.div_ceil(rows);
+        return ((width, rows), [n, width, across, total]);
+    }
+    ((across, down), [0; 4])
+}
 
 /// The pass's settings for a sample: `view_proj` the view as the sample
 /// draws it (moved a fraction of a pixel), `sample` its number,
@@ -320,6 +335,7 @@ pub fn params(
     }
     PathParams {
         offsets,
+        schedule: [0; 4],
         unproject: unproject.to_cols_array_2d(),
         params: [sample as f32, MOST_BOUNCES as f32, if transparent { 1.0 } else { 0.0 }, REACH],
         more: [CLAMP_INDIRECT, if denoise { 1.0 } else { 0.0 }, env[0], env[1]],
@@ -535,8 +551,11 @@ pub struct Path {
     sums: Option<(wgpu::Buffer, (u32, u32))>,
     /// For each area of the picture (`AREA` pixels a side, row by row): 0
     /// while it takes samples, else how many it had when `noise` found it
-    /// clean (`pt_areas` in path.wgsl). All 0 unless Stop When Clean is on.
+    /// clean (`pt_areas` in path.wgsl). The second half holds open tile IDs
+    /// appended by the latest adaptive check. Only the first half is read back.
     areas: Option<(wgpu::Buffer, (u32, u32))>,
+    // Valid only between the last successful adaptive check and a restart.
+    active_tiles: Option<u32>,
     pub(super) denoise: super::denoise::Denoise,
     /// What measures how much noise is left (`noise`), made the first time.
     noise: Option<Noise>,
@@ -826,6 +845,7 @@ impl Path {
             copy_layout,
             sums: None,
             areas: None,
+            active_tiles: None,
             denoise: super::denoise::Denoise::new(device),
             noise: None,
             settle: None,
@@ -1259,20 +1279,25 @@ impl Path {
         }
         let sums = &self.sums.as_ref().unwrap().0;
         if self.areas.as_ref().is_none_or(|(_, s)| *s != size) {
+            self.active_tiles = None;
             let (across, down) = areas_in(size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("path areas"),
-                size: across as u64 * down as u64 * 4,
+                size: across as u64 * down as u64 * 8, // counts, then open tile IDs
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.areas = Some((buffer, size));
         } else if params.params[0] == 0.0 {
             // A picture drawn afresh: every area takes samples again.
+            self.active_tiles = None;
             encoder.clear_buffer(&self.areas.as_ref().unwrap().0, 0, None);
         }
         let areas = &self.areas.as_ref().unwrap().0;
-        let params = PathParams { glow, ..*params };
+        let (across, down) = areas_in(size);
+        let active = self.active_tiles.filter(|_| params.burst[3] != 0.0);
+        let (dispatch, schedule) = tile_dispatch(across, down, active);
+        let params = PathParams { glow, schedule, ..*params };
         gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
         let shared: Vec<wgpu::BindGroupEntry> = SHARED
             .iter()
@@ -1378,13 +1403,14 @@ impl Path {
                 pass.dispatch_workgroups(size.0, size.1, 1);
             }
         }
-        {
+        // If the last check closed every tile, only the resolve remains.
+        if active != Some(0) {
             let mut pass =
                 encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("path trace"), timestamp_writes: None });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &read, &[]);
             pass.set_bind_group(1, &own, &[]);
-            pass.dispatch_workgroups(size.0.div_ceil(8), size.1.div_ceil(8), 1);
+            pass.dispatch_workgroups(dispatch.0, dispatch.1, 1);
         }
         if params.burst[3] < 0.0 {
             return; // No intermediate picture requested.
@@ -1462,7 +1488,7 @@ impl Path {
         if *of != size {
             return None;
         }
-        read_back(gpu, areas, areas.size())
+        read_back(gpu, areas, areas.size() / 2)
     }
 
     /// Each area's count for a picture of `size` (`pt_areas`: 0 for one
@@ -1485,6 +1511,7 @@ impl Path {
         if *at != size || *of != size || samples < 2 || !Self::can_denoise(&gpu.device, size) {
             return None;
         }
+        self.active_tiles = None;
         let noise = self.noise.get_or_insert_with(|| Noise::new(&gpu.device));
         let params: [u32; 8] = [size.0, size.1, samples, limit.to_bits(), AREA, share.to_bits(), 0, 0];
         gpu.queue.write_buffer(&noise.params, 0, bytemuck::cast_slice(&params));
@@ -1519,6 +1546,7 @@ impl Path {
         let counts: [u32; 4] = bytemuck::pod_read_unaligned(&slice.get_mapped_range().ok()?);
         noise.read.unmap();
         let pixels = (size.0 as f32 * size.1 as f32).max(1.0);
+        self.active_tiles = Some(counts[1]);
         Some(NoiseLeft { noisy: counts[0] as f32 / pixels, open: counts[1], areas: across * down })
     }
 
@@ -1540,6 +1568,7 @@ impl Path {
         self.out = None;
         self.sums = None;
         self.areas = None;
+        self.active_tiles = None;
         self.photons = None;
         self.denoise.release();
         if let Some(settle) = &mut self.settle {
@@ -1617,7 +1646,10 @@ fn cs_noise(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     atomicAdd(&counts[0], noisy);
-    atomicAdd(&counts[1], 1u);
+    // Append to the second half of the area buffer using the existing
+    // open counter. Each live tile owns exactly one slot.
+    let slot = atomicAdd(&counts[1], 1u);
+    areas[across * down + slot] = a;
 }
 "#;
 
@@ -1880,8 +1912,20 @@ mod tests {
         assert_eq!(p.params[1], MOST_BOUNCES as f32);
         assert_eq!(p.params[2], 1.0);
         assert_eq!(params(&identity, 0, false, false, [0.0; 4], [0.0; 2], 1, [0.0; 2]).params[2], 0.0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 144 + MAX_BURST as usize * 8);
+        assert_eq!(std::mem::size_of::<PathParams>(), 160 + MAX_BURST as usize * 8);
         assert_eq!(std::mem::size_of::<ObjectRef>(), 80);
+    }
+
+    #[test]
+    fn sparse_tiles_fit_dispatch_limits_and_dense_grids_stay_in_order() {
+        assert_eq!(tile_dispatch(11, 7, None), ((11, 7), [0; 4]));
+        assert_eq!(tile_dispatch(11, 7, Some(39)), ((11, 7), [0; 4]));
+        assert_eq!(tile_dispatch(11, 7, Some(1)), ((1, 1), [1, 1, 11, 77]));
+        for n in [65535, 65536, 65537, 131071, 524288] {
+            let ((x, y), schedule) = tile_dispatch(1024, 1024, Some(n));
+            assert!(x <= 65535 && y <= 65535 && x * y >= n && x * y - n < y);
+            assert_eq!(schedule, [n, x, 1024, 1024 * 1024]);
+        }
     }
 
     #[test]

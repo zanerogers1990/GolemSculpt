@@ -291,6 +291,7 @@ impl Path {
             return self.noise(gpu, size, samples, judge.limit, judge.share).map(|left| (left, 0));
         }
         let device = &gpu.device;
+        self.active_tiles = None;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path judge") });
         // The picture as the denoiser has it now.
@@ -313,6 +314,7 @@ impl Path {
             h.grain_only = u64::from(counts[3]) * 200 < u64::from(across) * u64::from(down);
         }
         let pixels = (size.0 as f32 * size.1 as f32).max(1.0);
+        self.active_tiles = Some(counts[1]);
         Some((NoiseLeft { noisy: counts[0] as f32 / pixels, open: counts[1], areas: across * down }, counts[2]))
     }
 }
@@ -453,7 +455,10 @@ fn cs_judge(@builtin(global_invocation_id) id: vec3<u32>) {
         atomicAdd(&counts[3], 1u);
     }
     atomicAdd(&counts[0], noisy);
-    atomicAdd(&counts[1], 1u);
+    // Append to the second half of the area buffer using the existing
+    // open counter. Each live tile owns exactly one slot.
+    let slot = atomicAdd(&counts[1], 1u);
+    areas[across * down + slot] = a;
 }
 "#;
 
@@ -522,7 +527,7 @@ mod tests {
             })
         };
         let pixels = (size.0 * size.1) as u64;
-        let (sums, areas, now) = (buffer(pixels * 48), buffer(6 * 4), buffer(pixels * 16));
+        let (sums, areas, now) = (buffer(pixels * 48), buffer(12 * 4), buffer(pixels * 16));
         queue.write_buffer(&areas, 0, bytemuck::cast_slice(&[0u32; 6]));
         // Which of the six areas a pixel is in, and how unsure each area's
         // pixels are of a brightness of one half.
@@ -562,16 +567,23 @@ mod tests {
             let counts = settle.counted(&device).expect("the look's counts");
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
-                size: 24,
+                size: 48,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             let mut encoder = device.create_command_encoder(&Default::default());
-            encoder.copy_buffer_to_buffer(&areas, 0, &staging, 0, Some(24));
+            encoder.copy_buffer_to_buffer(&areas, 0, &staging, 0, Some(48));
             queue.submit([encoder.finish()]);
             staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
             device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("the card");
-            let marks: [u32; 6] = bytemuck::pod_read_unaligned(&staging.slice(..).get_mapped_range().expect("mapped"));
+            let [marks, mut list]: [[u32; 6]; 2] =
+                bytemuck::pod_read_unaligned(&staging.slice(..).get_mapped_range().expect("mapped"));
+            // Atomic append order is unspecified. Every open tile must
+            // appear once and closed tiles must never be dispatched.
+            let live = &mut list[..counts[1] as usize];
+            live.sort_unstable();
+            let expected: Vec<u32> = (0..6).filter(|&i| marks[i as usize] == 0).collect();
+            assert_eq!(live, expected.as_slice());
             println!("look {look} at {samples} samples: areas {marks:?}, counted {counts:?}");
             assert_eq!(counts[3], if look == 2 { 2 } else { 3 });
             closed.push((marks, counts[1], counts[2]));

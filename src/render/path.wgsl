@@ -48,6 +48,9 @@ struct PathParams {
     // as ever), y and z the first sample's offset. The resolve pass
     // uses w to read back the current average from the sums.
     burst: vec4<f32>,
+    // Open tile count (zero for a full grid), dispatch width, tiles
+    // across the image and first tile ID in the area buffer.
+    schedule: vec4<u32>,
     // Camera offsets for up to 128 samples, computed once per pass.
     offsets: array<vec4<f32>, 64>,
 };
@@ -1091,8 +1094,9 @@ fn pt_gloss_panel(i: i32, u: vec2<f32>, at: vec3<f32>, mirror: vec3<f32>, rough:
     let offset = d * mirror - centre;
     let aim = vec2<f32>(dot(offset, side), dot(offset, up)) / axis;
     let mid = clamp(aim, vec2<f32>(-1.0), vec2<f32>(1.0));
-    // Keep a broad tail on polished finishes, even at the very edge.
-    let width = max(vec2<f32>(0.85), 4.0 * rough * d * inverseSqrt(axis) + abs(aim - mid));
+    // A reflected ray covers roughly twice the microfacet slope. Keep
+    // a broad tail for oblique views and for mirrors missing the panel.
+    let width = max(vec2<f32>(0.42), 2.5 * rough * d * inverseSqrt(axis) + abs(aim - mid));
     let low = (-1.0 - mid) / (width + abs(-1.0 - mid));
     let high = (1.0 - mid) / (width + abs(1.0 - mid));
     let z = mix(low, high, u);
@@ -2246,11 +2250,17 @@ fn cs_glow_blocks(@builtin(local_invocation_index) li: u32) {
 @compute @workgroup_size(8, 8)
 fn cs_path(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(pt_out);
-    if (id.x >= size.x || id.y >= size.y) {
-        return;
+    var pixel = id.xy;
+    if (pt.schedule.x != 0u) {
+        let group = id.xy / PT_AREA;
+        let slot = group.y * pt.schedule.y + group.x;
+        if (slot >= pt.schedule.x) { return; }
+        let tile = pt_areas[pt.schedule.w + slot];
+        let cell = vec2<u32>(tile % pt.schedule.z, tile / pt.schedule.z);
+        pixel = cell * PT_AREA + id.xy % PT_AREA;
     }
-    let pixel = id.xy;
-    if (pt.burst.w != 0.0) {
+    if (any(pixel >= size)) { return; }
+    if (pt.burst.w != 0.0 && pt.schedule.x == 0u) {
         // Adaptive passes resolve from sums or skip the preview. A closed
         // group need neither load those sums nor write a scratch image.
         let had = pt_areas[(pixel.y / PT_AREA) * ((size.x + PT_AREA - 1u) / PT_AREA) + pixel.x / PT_AREA];
