@@ -31,15 +31,23 @@ const MAX_RADIUS: f32 = 0.05;
 /// reason), so its focus distance of 4 is 2 of our units.
 const UNITY_SCALE: f32 = 2.0;
 
-/// The lens for Path Traced pictures (path.rs), from the same two settings:
-/// x how wide the lens is, as a fraction of the picture's height that the
-/// blur reaches far beyond the focus, y the focus distance in world units, w
-/// 1 (z is filled in by the renderer). Matched to the blur this pass draws in
-/// a picture about 1080 high, but a real lens's: what is far behind blurs no
-/// more than that, what is near blurs as much as it does.
-pub fn traced_lens(look: &Look) -> [f32; 4] {
+/// Path-traced lens. Mode 1 keeps the original 1080-high blur calibration.
+/// Mode 2 specifies an entrance pupil radius in world units. Both focus
+/// on a plane perpendicular to the camera, including in orthographic view.
+pub fn traced_lens(look: &Look, tan_half_fov: f32, camera: [f32; 4]) -> [f32; 4] {
     let focus = look.focus_distance.clamp(0.1, 10.0);
     let aperture = look.aperture.clamp(1.0, 32.0);
+    if look.physical_lens {
+        // Keep framing fixed. The sensor distance follows from the field
+        // of view. Solve 1/f = 1/object + 1/image in metres, then convert
+        // the entrance pupil radius to scene units. For orthographic
+        // shots use the perspective angle subtended at the orbit centre.
+        let tangent = if tan_half_fov > 0.0 { tan_half_fov } else { camera[0] / camera[3].max(1e-6) };
+        let focus = if look.focus_pivot && camera[3] > 0.0 { camera[3] * UNITY_SCALE } else { focus };
+        let image = crate::camera::FRAME_HEIGHT_MM * 0.0005 / tangent.max(1e-6);
+        let focal = focus * image / (focus + image);
+        return [focal / (2.0 * aperture * UNITY_SCALE), focus / UNITY_SCALE, 0.0, 2.0];
+    }
     let focal_length = FOCAL_LENGTH_MM / 1000.0;
     let blur = (FOCAL_LENGTH_MM / aperture) * focal_length / (focus - focal_length).max(1e-3);
     [blur.min(1.5) * MAX_RADIUS_PX / 1080.0, focus / UNITY_SCALE, 0.0, 1.0]
@@ -327,6 +335,24 @@ mod tests {
         let clip: Vec4 = view.view_proj * (view.pos + view.forward * away).extend(1.0);
         let d = clip.z / clip.w;
         (b - d * e) / (d * c - a)
+    }
+
+    #[test]
+    fn physical_lens_tracks_framing_aperture_and_pivot() {
+        let mut look = Look { physical_lens: true, aperture: 2.0, focus_distance: 2.0, ..Look::default() };
+        let camera = [0.48, 0.0, 0.0, 2.0];
+        let lens = traced_lens(&look, 0.24, camera);
+        assert_eq!(lens[1..], [1.0, 0.0, 2.0]);
+        // 50 mm sensor distance and 2 m subject distance, in scene units.
+        assert!((lens[0] - (0.05 * 2.0 / 2.05) / 8.0).abs() < 1e-7);
+        assert_eq!(traced_lens(&look, 0.0, camera), lens);
+        look.aperture = 4.0;
+        assert_eq!(traced_lens(&look, 0.24, camera)[0], lens[0] * 0.5);
+        assert!(traced_lens(&look, 0.12, camera)[0] > lens[0] * 0.9);
+        look.focus_pivot = true;
+        assert_eq!(traced_lens(&look, 0.24, camera)[1], 2.0);
+        look.physical_lens = false;
+        assert_eq!(traced_lens(&look, 0.24, camera)[1..], [1.0, 0.0, 1.0]);
     }
 
     #[test]

@@ -1807,6 +1807,12 @@ pub struct Look {
     pub focus_distance: f32,
     /// The lens's f-number, 1-32: lower blurs more.
     pub aperture: f32,
+    /// Path-traced thin lens with a 24 mm sensor height and nine iris blades.
+    #[serde(default)]
+    pub physical_lens: bool,
+    /// Track the orbit pivot instead of a fixed lens distance.
+    #[serde(default)]
+    pub focus_pivot: bool,
     /// A clear lacquer over whatever finish is on (not resin): 0 none, 1 a
     /// full wet coat. Its own sharp highlight over the finish's, which it
     /// dims a little where it reflects most.
@@ -2236,6 +2242,8 @@ impl Default for Look {
             depth_of_field: false,
             focus_distance: 10.0,
             aperture: 5.6,
+            physical_lens: false,
+            focus_pivot: false,
             lacquer: 0.0,
             lacquer_gloss: lacquer_gloss(),
             brushed: 0.0,
@@ -3278,6 +3286,8 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "vignette" => look.vignette = on,
             "hdribg" => look.hdri_background = on,
             "dof" => look.depth_of_field = on,
+            "physicallens" | "physical_lens" => look.physical_lens = on,
+            "focuspivot" | "focus_pivot" => look.focus_pivot = on,
             "focus" => look.focus_distance = number.unwrap_or(10.0),
             "aperture" => look.aperture = number.unwrap_or(5.6),
             "brightness" => look.brightness = number.unwrap_or(1.0),

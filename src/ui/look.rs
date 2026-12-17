@@ -721,16 +721,31 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         if look.depth_of_field {
             // At the settings it starts with there is next to nothing to see.
             theme::hint(ui, "A close-up effect: bring Focus Distance in to the model, then lower Aperture.");
-            tip(
-                theme::slider(ui, "Focus Distance", &mut look.focus_distance, 0.1..=10.0, two),
-                tips,
-                "Distance from the camera that stays sharp.",
-            );
+            if !look.physical_lens || !look.focus_pivot {
+                tip(
+                    theme::slider(ui, "Focus Distance", &mut look.focus_distance, 0.1..=10.0, two),
+                    tips,
+                    "Distance from the camera that stays sharp.",
+                );
+            }
             tip(
                 theme::slider(ui, "Aperture (lower = blurrier)", &mut look.aperture, 1.0..=32.0, |v| format!("f/{v:.1}")),
                 tips,
                 "The lens opening: lower values blur what is out of focus more.",
             );
+            tip(
+                theme::checkbox(ui, &mut look.physical_lens, "Physical Lens", ACCENT()),
+                tips,
+                "Uses the camera field of view, focus and f-number to simulate a nine-blade aperture in Rendered View and path-traced pictures.",
+            );
+            if look.physical_lens {
+                tip(
+                    theme::checkbox(ui, &mut look.focus_pivot, "Focus on Pivot", ACCENT()),
+                    tips,
+                    "Keep the point you orbit around sharp as the camera moves. Switch off to set the focus distance by hand.",
+                );
+                theme::hint(ui, "Use Rendered View to preview the nine-blade lens.");
+            }
         }
         theme::heading(ui, "Colour");
         theme::checkbox(ui, &mut look.grading, "Adjust", ACCENT());

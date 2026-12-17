@@ -267,10 +267,8 @@ pub struct PathParams {
     /// y in how many blocks, z how many objects, w 1 once it is made. The
     /// pass sets it (`trace`).
     pub glow: [u32; 4],
-    /// Depth of field (`dof::traced_lens`): x how wide the lens is, as a
-    /// fraction of the picture's height, y the focus distance from the eye,
-    /// z how far behind the eye the camera is parked (orthographic views),
-    /// w 1 while it is on.
+    /// Lens size, focus distance, orthographic eye offset and mode.
+    /// Size is a blur fraction in mode 1 and a world radius in mode 2.
     pub lens: [f32; 4],
     /// A burst: x how many samples the pass takes (1 as a rule), y and z
     /// how far `unproject`'s view is moved, in pixels across and down.
@@ -1454,12 +1452,13 @@ impl Path {
         target: &wgpu::TextureView,
         size: (u32, u32),
         samples: u32,
+        preview: bool,
     ) {
         if let (Some((sums, at)), Some((areas, of))) = (&self.sums, &self.areas)
             && *at == size
             && *of == size
         {
-            self.denoise.run(gpu, encoder, sums, areas, size, samples, target);
+            self.denoise.run(gpu, encoder, sums, areas, size, samples, target, preview);
         }
     }
 

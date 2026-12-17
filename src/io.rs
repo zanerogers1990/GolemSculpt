@@ -2915,6 +2915,8 @@ f -3 -2 -1
         look.depth_of_field = true;
         look.focus_distance = 2.5;
         look.aperture = 2.8;
+        look.physical_lens = true;
+        look.focus_pivot = true;
         // True only while the app runs, so not for the file.
         look.hdri.loaded = true;
         look.hdri.status = "studio small.hdr (2048x1024)".into();
@@ -3057,6 +3059,7 @@ f -3 -2 -1
         let look: Look = back.details.get_over(slot::LOOK, &Look::default()).unwrap();
         assert_eq!(look.brightness, 1.75);
         assert_eq!(look.aperture, Look::default().aperture);
+        assert!(!look.physical_lens && !look.focus_pivot);
         assert!(back.details.get::<Mirror>(slot::MIRROR).is_none(), "and a part that is not there is simply not there");
     }
 

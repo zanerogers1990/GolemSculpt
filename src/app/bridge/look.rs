@@ -291,7 +291,7 @@ impl Running {
             "tonemap": look.tonemap.label(), "exposure": look.exposure,
             "bloom": { "on": look.bloom, "intensity": look.bloom_intensity, "threshold": look.bloom_threshold },
             "vignette": { "on": look.vignette, "intensity": look.vignette_intensity },
-            "depth_of_field": { "on": look.depth_of_field, "focus_distance": look.focus_distance, "aperture": look.aperture },
+            "depth_of_field": { "on": look.depth_of_field, "focus_distance": look.focus_distance, "aperture": look.aperture, "physical_lens": look.physical_lens, "focus_pivot": look.focus_pivot },
             "grading": { "on": look.grading, "saturation": look.saturation, "contrast": look.contrast },
             "film_grain": look.film_grain, "sharpen": look.sharpen,
             "lut": { "loaded": look.lut.loaded, "status": look.lut.status, "strength": look.lut.strength },
@@ -825,6 +825,12 @@ impl Running {
         }
         if let Some(v) = between(args, "aperture", 1.0, 32.0) {
             look.aperture = v;
+        }
+        if let Some(v) = flag(args, "focus_pivot") {
+            look.focus_pivot = v;
+        }
+        if let Some(v) = flag(args, "physical_lens") {
+            look.physical_lens = v;
         }
         if let Some(v) = flag(args, "grading") {
             look.grading = v;

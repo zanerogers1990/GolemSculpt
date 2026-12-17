@@ -25,7 +25,7 @@ pub const LENSES: [f32; 6] = [18.0, 24.0, 35.0, 50.0, 85.0, 135.0];
 pub const LENS_RANGE: std::ops::RangeInclusive<f32> = 12.0..=135.0;
 /// The height of the frame a lens's millimetres are counted against: a 35 mm
 /// camera's, 24 mm tall, so a 50 mm lens here frames what it frames there.
-const FRAME_HEIGHT_MM: f32 = 24.0;
+pub(crate) const FRAME_HEIGHT_MM: f32 = 24.0;
 
 /// The focal length, in millimetres, that gives an angle of view of `fov_y`
 /// degrees from top to bottom.

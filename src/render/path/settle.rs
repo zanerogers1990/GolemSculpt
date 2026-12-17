@@ -295,7 +295,7 @@ impl Path {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("path judge") });
         // The picture as the denoiser has it now.
-        self.denoise.filter(gpu, &mut encoder, sums, areas, size, samples);
+        self.denoise.filter(gpu, &mut encoder, sums, areas, size, samples, false);
         let now = self.denoise.finished()?;
         let settle = self.settle.get_or_insert_with(|| Settle::new(device));
         settle.look(device, &gpu.queue, &mut encoder, sums, areas, now, size, samples, judge);

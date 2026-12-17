@@ -190,8 +190,9 @@ impl Denoise {
         size: (u32, u32),
         samples: u32,
         target: &wgpu::TextureView,
+        preview: bool,
     ) {
-        self.filter(gpu, encoder, sums, areas, size, samples);
+        self.filter(gpu, encoder, sums, areas, size, samples, preview);
         self.write_out(&gpu.device, encoder, target);
     }
 
@@ -199,6 +200,7 @@ impl Denoise {
     /// filter's own buffer (`finished`) and no picture is written. For Stop
     /// When Clean's looks at the picture as the denoiser has it
     /// (path/settle.rs).
+    #[allow(clippy::too_many_arguments)]
     pub fn filter(
         &mut self,
         gpu: &Gpu,
@@ -207,11 +209,15 @@ impl Denoise {
         areas: &wgpu::Buffer,
         size: (u32, u32),
         samples: u32,
+        preview: bool,
     ) {
+        // Use the three narrowest scales during live refinement. Keep
+        // parity so finish reads the same ping buffer on both paths.
+        let passes = if preview { PASSES - 2 } else { PASSES };
         let device = &gpu.device;
         self.ensure(device, size);
         let buffers = self.buffers.as_ref().unwrap();
-        for (k, params) in self.params.iter().enumerate() {
+        for (k, params) in self.params.iter().take(passes + 1).enumerate() {
             // The first pass reads its neighbours, the filter's pixels 1, 2, 4 ... apart.
             let apart = if k == 0 { 0 } else { 1 << (k - 1) };
             let p = Params { size: [size.0, size.1, samples, apart] };
@@ -240,7 +246,7 @@ impl Denoise {
             pass.set_bind_group(0, &group(&self.params[0], &buffers.ping[1], &buffers.ping[0]), &[]);
             pass.dispatch_workgroups(groups.0, groups.1, 1);
             pass.set_pipeline(&self.atrous);
-            for k in 0..PASSES {
+            for k in 0..passes {
                 let (src, dst) = (&buffers.ping[k % 2], &buffers.ping[(k + 1) % 2]);
                 pass.set_bind_group(0, &group(&self.params[k + 1], src, dst), &[]);
                 pass.dispatch_workgroups(groups.0, groups.1, 1);

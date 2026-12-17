@@ -541,8 +541,7 @@ pub struct Renderer {
     /// Set while drawing a render with Path Traced on: on a card that
     /// traces rays, the whole picture's light is traced (path.rs).
     pub path_traced: bool,
-    /// Set while drawing a path-traced render that is denoised once it has
-    /// all its samples (denoise.rs).
+    /// Denoise finished pictures and lightly filter visible live previews.
     pub denoise: bool,
     /// Set while drawing a path-traced render that may stop once it is
     /// clean: the samples are summed as for the denoiser, so `path_noise`
@@ -1599,10 +1598,11 @@ impl Renderer {
         key.push(&(traced as u32));
         key.push(&(path as u32));
         key.push(&(denoising as u32));
-        // Stop When Clean already keeps full precision sums. Use them as
-        // the running average too, and never mix that with ordinary folds.
-        let adaptive = summing && self.measure_noise;
-        key.push(&(adaptive as u32));
+        // A live denoised frame is display-only. Continue tracing from
+        // linear sums so a preview never becomes input to the next sample.
+        let live = path && !self.picture;
+        let resolve_sums = summing && (self.measure_noise || live);
+        key.push(&(resolve_sums as u32));
         // A picture that changes frame after frame is in motion: its costlier
         // parts (the soft shadow's taps, the occlusion's, the softboxes'
         // highlights) are drawn the cheaper way meanwhile, and the first
@@ -1610,7 +1610,13 @@ impl Renderer {
         // frame is drawn the cheaper way, so nothing jumps when it stops.
         let targets = self.targets.as_mut().unwrap();
         let changed = targets.last_inputs.as_ref() != Some(&key);
-        let moving = (self.steady || changed && targets.changing) && !self.picture;
+        // A change detected in a speculative live batch belongs to the
+        // visible draw that follows. Do not spend a batch on a moving view.
+        if live && changed && self.accumulate_only {
+            self.refine_pending = false;
+            return;
+        }
+        let moving = (self.steady || changed && targets.changing) && !self.picture && !live;
         (targets.changing, targets.last_inputs) = (changed, Some(key.clone()));
         key.push(&(moving as u32));
 
@@ -1629,8 +1635,11 @@ impl Renderer {
         // as it was.
         let wanted = if lit && !(self.steady && moving) { self.refine_to.max(1) } else { 1 };
         let targets = self.targets.as_mut().unwrap();
-        let same = targets.drawn.as_ref() == Some(&key);
         let shown = targets.shown;
+        // Raising a live sample goal can reuse every sum. A lower goal
+        // must not return an over-budget image or cache a preview as final.
+        let restart = live && (shown > wanted || (shown == wanted && self.refine_pending));
+        let same = !restart && targets.drawn.as_ref() == Some(&key);
         let refining = same && shown < wanted;
         self.refine_pending = false;
         if same && !refining {
@@ -1652,7 +1661,9 @@ impl Renderer {
         }.min(path::MAX_BURST);
         // Only added to the picture, not finished: never its last sample.
         let quiet = self.accumulate_only && sample + burst < wanted;
-        if refining && !adaptive && targets.refine.is_none() {
+        let preview = live && !quiet && sample + burst < wanted && sample + burst >= denoise::LEAST_SAMPLES;
+        let filter = denoising && (preview || sample + burst == wanted);
+        if refining && !resolve_sums && targets.refine.is_none() {
             targets.refine = Some(self.refine.buffers(gpu, size, &targets.scene, HDR_FORMAT));
         }
         let mut globals = *globals;
@@ -1937,7 +1948,7 @@ impl Renderer {
             // The path tracer's picture, where the viewport pass's would go
             // (path.rs).
             let out = match (sample, &targets.refine) {
-                (1.., Some(buffers)) if !adaptive => &buffers.sample,
+                (1.., Some(buffers)) if !resolve_sums => &buffers.sample,
                 _ => &targets.scene,
             };
             let inputs = path::Inputs {
@@ -1959,12 +1970,14 @@ impl Renderer {
             };
             let mut lens = [0.0; 4];
             if settings.depth_of_field {
-                lens = dof::traced_lens(settings);
+                lens = dof::traced_lens(settings, globals.viewport[2], look.cam_params);
                 lens[2] = look.cam_params[1];
             }
             let mut params =
                 path::params(&globals.view_proj, sample, self.transparent, summing, lens, env_lights, burst, shift);
-            if adaptive {
+            if resolve_sums {
+                // The denoiser writes RGB only. Every visible frame still
+                // needs the resolved coverage in the scene's alpha channel.
                 params.burst[3] = if quiet { -1.0 } else { (sample + burst) as f32 };
             }
             if let (Some(tracer), Some(scene)) = (self.path.as_mut(), self.rays.as_ref().and_then(ray::Rays::scene)) {
@@ -2056,17 +2069,16 @@ impl Renderer {
                 view.draw(gpu, encoder, out, &targets.depth, &uniform);
             }
         }
-        // Adaptive pictures already have full-precision sums. Ordinary
-        // pictures still fold each batch into their running average.
+        // Only pictures without a direct resolve need a separate average.
         let targets = self.targets.as_mut().unwrap();
-        if sample > 0 && !adaptive {
+        if sample > 0 && !resolve_sums {
             let buffers = targets.refine.as_mut().expect("ordinary refinement has an average");
             self.refine.fold(gpu, encoder, buffers, &targets.scene, sample, burst);
         }
         targets.shown = sample + burst;
         self.refine_pending = targets.shown < wanted;
-        if denoising && !self.refine_pending && let Some(tracer) = self.path.as_mut() {
-            tracer.denoise(gpu, encoder, &targets.scene, size, targets.shown);
+        if filter && let Some(tracer) = self.path.as_mut() {
+            tracer.denoise(gpu, encoder, &targets.scene, size, targets.shown, preview);
         }
         if quiet {
             self.targets.as_mut().unwrap().drawn = Some(key);
@@ -2204,6 +2216,8 @@ impl Renderer {
             flag(settings.depth_of_field),
             settings.focus_distance,
             settings.aperture,
+            flag(settings.physical_lens),
+            flag(settings.focus_pivot),
             flag(settings.bloom),
             flag(self.overlays),
             flag(self.picture_previews),

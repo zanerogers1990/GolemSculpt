@@ -42,7 +42,7 @@ struct PathParams {
     // Depth of field: x how wide the lens is (as a fraction of the picture's
     // height, the blur far beyond the focus), y the focus distance from the
     // eye, z how far behind the eye the camera is parked (orthographic
-    // views), w 1 while it is on.
+    // views), w 1 for the original disc or 2 for physical iris radius in x.
     lens: vec4<f32>,
     // Several samples in one pass (a burst, `cs_path`): x how many (1: one,
     // as ever), y and z the first sample's offset. The resolve pass
@@ -2559,9 +2559,19 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
         let radius = pt.lens.x * 2.0 * pt.lens.y * scale;
         pt_dim = 0u;
         let u = pt_random2();
-        let r = radius * sqrt(u.x);
         let turn = TAU * u.y;
-        let through = at_eye + g.cam_right.xyz * (r * cos(turn)) + g.cam_up.xyz * (r * sin(turn));
+        var pupil = radius * sqrt(u.x) * vec2<f32>(cos(turn), sin(turn));
+        if (pt.lens.w > 1.5) {
+            // Nine equal-area triangles. Uniform interpolation along the
+            // selected blade and a square-root radius fill the iris evenly.
+            let blade = 9.0 * u.y;
+            let angle = (floor(blade) + 0.5) * (TAU / 9.0);
+            let axis = vec2<f32>(cos(angle), sin(angle));
+            let tangent = vec2<f32>(-axis.y, axis.x);
+            let edge = cos(TAU / 18.0) * axis + (2.0 * fract(blade) - 1.0) * sin(TAU / 18.0) * tangent;
+            pupil = pt.lens.x * sqrt(u.x) * edge;
+        }
+        let through = at_eye + g.cam_right.xyz * pupil.x + g.cam_up.xyz * pupil.y;
         dir = normalize(focus - through);
         origin = through - dir * (dot(through - origin, forward) / max(dot(dir, forward), 1e-6));
     }

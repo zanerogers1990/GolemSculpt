@@ -187,6 +187,8 @@ pub static COMMANDS: &[Command] = &[
             flag("depth_of_field", "Blur what is nearer or farther than the focus distance."),
             number("focus_distance", "0.1 to 10 (the Unity app's scale)."),
             number("aperture", "The f-number, 1 to 32: lower blurs more."),
+            flag("focus_pivot", "With physical_lens, keep the orbit pivot sharp as the camera moves."),
+            flag("physical_lens", "Use a nine-blade thin lens with depth of field in Rendered View and path-traced renders."),
             flag("grading", "Colour adjustment on."),
             number("saturation", "-100 to 100, with grading on."),
             number("contrast", "-100 to 100, with grading on."),
@@ -209,7 +211,7 @@ pub static COMMANDS: &[Command] = &[
         settings: &[
             flag("on", "Rendered View on or off. Default: the other one from what it is now."),
             number("samples", "How many samples the view refines to, 1 or more (16, 64, 128, 256 or 1024 are the card's). It is the Render Picture card's Samples, which renders use too."),
-            flag("denoise", "Smooth away the grain left once the samples are in (the Render Picture card's Denoise, which renders use too)."),
+            flag("denoise", "Reduce grain during refinement and apply full denoising at the end. Also sets Denoise for Render Picture."),
             flag("wait", "Answer only once the view has all its samples (90 seconds at most), so a screenshot taken next shows the finished picture. Default: true."),
         ],
     },

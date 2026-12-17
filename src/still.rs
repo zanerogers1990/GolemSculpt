@@ -239,7 +239,7 @@ pub fn live_switch(ui: &mut egui::Ui, doc: &mut Doc) {
     theme::tip(
         switch,
         tips,
-        "Shows the view as a Path Traced render, live: real bounced light, soft shadows, reflections and glass, with the Look's finish in place of the matcap. It starts grainy and cleans up while you look, to the Samples on the Render Picture card. While you sculpt or move things the ordinary view shows.",
+        "Shows the view as a Path Traced render, live: real bounced light, soft shadows, reflections and glass, with the Look's finish in place of the matcap. With Denoise on, the preview smooths out after four samples and gets full denoising at the Render Picture sample goal. While you sculpt or move things the ordinary view shows.",
     );
     if let (true, Some((shown, total))) = (still.live.on, still.live.progress) {
         let words = if shown >= total { format!("{total} samples") } else { format!("{shown} / {total}") };
