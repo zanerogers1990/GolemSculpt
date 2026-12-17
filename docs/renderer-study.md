@@ -312,3 +312,23 @@ Mechanical spine at 896 × 896. Both versions are compared to a shared 4,096-sam
 | Gothic Pewter, Studio with floor | 0.5390 → 0.5390 | 0.4398 → 0.4399 | 1.1564 → 1.1569 | 0.855 → 0.830 |
 
 With Stop When Clean enabled at a 256-sample cap, edge RMS went from 16.6488 to 14.8042 on the polished spine, 2.8238 to 2.8230 on Worn Steel, and 1.6802 to 1.6813 on Gothic Pewter.
+
+## Subpixel detail
+
+The first 256 camera positions now give extra weight to horizontal, vertical and diagonal projections during the last 200 iterations of the offline optimizer. The outermost positions also close gaps across pixel boundaries at 64, 128 and 256 samples. The first ray stays at the centre. The sequence after 256 is unchanged. Regenerate the table with `rustc -O tools/camera_samples.rs -o target/camera_samples.exe` and redirect its output to `src/render/path/camera.in`.
+
+Stop When Clean checks the first-hit guides as well as luminance. A tile with fractional coverage and a shortened average normal stays open until at least 128 samples, subject to the requested cap. Both noise tests skip the white, vertically oriented guides of the fading floor and backdrop. The guard can only protect geometry a ray has already found. Fully opaque interior detail still relies on camera placement and the existing noise tests.
+
+Run `python tools/check_render_wires.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU. On a transparent 769 × 769 grid of 196 thin ribbons at four orientations and six widths, the original 4,096-sample reference gave these alpha RMS errors in 8-bit levels.
+
+| Samples | Previous | New |
+| --- | ---: | ---: |
+| 64 fixed | 1.1106 | 0.9669 |
+| 256 fixed | 0.4108 | 0.3072 |
+| 256 cap, Stop When Clean | 1.0987 | 0.5746 |
+
+The adaptive grid averaged 80 samples instead of 65. The final GPU test using its own 4,096-sample reference measured 0.3024 fixed and 0.5780 adaptive. At 256 fixed, the oblique 22-degree quadrant alone increased from 0.3711 to 0.4199. All four quadrants improved with adaptive sampling.
+
+On the 896 × 896 spine with Intel denoising and a 256-sample cap, the new floor exclusion brought the initial trial's average down from 90 to 69 on Gothic Pewter and from 99 to 78 on Worn Steel. The previous build averaged 67 and 76. Against the original 4,096-sample references, edge RMS went from 1.6813 to 1.6548 on pewter and 2.8230 to 2.8201 on steel. Highly polished metal varied with the reference sequence. Edge RMS rose from 14.8042 to 15.2159 against the old reference and fell from 15.0482 to 14.9741 against the new one.
+
+Warm median exporter times over four alternating pairs, including the sample map, rose from 0.77 to 0.79 s for Gothic Pewter and from 0.79 to 0.83 s for Worn Steel.

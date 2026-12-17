@@ -1596,7 +1596,17 @@ fn cs_noise(@builtin(global_invocation_id) id: vec3<u32>) {
             let mean = dot(light.xyz, vec3<f32>(0.2126729, 0.7151522, 0.0721750)) / n;
             let spread = max(light.w / n - mean * mean, 0.0);
             let unsure = sqrt(spread / n) / sqrt(max(mean, 0.0) + 1e-3);
-            if (unsure > limit) {
+            // A dark wire against a dark backdrop can look noise-free
+            // before its coverage settles. Reserve a second camera prefix
+            // for mixed silhouettes. A flat shadow catcher has a unit
+            // normal even where its shadow makes alpha fractional.
+            let guide = sums[(y * p.size.x + x) * 3u + 2u];
+            let partial = p.samples < 128u && guide.w > 0.0 && guide.w < n
+                && dot(guide.xyz, guide.xyz) < 0.99 * n * n
+                // The fading floor and backdrop both have white albedo
+                // and no horizontal normal component. Skip that transition.
+                && (any(guide.xz != vec2<f32>(0.0)) || any(sums[(y * p.size.x + x) * 3u + 1u].xyz != vec3<f32>(n)));
+            if (unsure > limit || partial) {
                 noisy++;
             }
         }
@@ -1838,6 +1848,21 @@ mod tests {
             let before = error(super::super::refine::jitter, n);
             let after = error(jitter, n);
             assert!(after < 0.65 * before, "{n} samples, squared error {before} -> {after}");
+        }
+    }
+
+    #[test]
+    fn camera_samples_cover_thin_horizontal_and_vertical_wires() {
+        // A wire wider than the largest gap must hit at least one ray,
+        // even when it straddles the boundary between adjacent pixels.
+        for (n, limit) in [(64, 3.3), (256, 3.5)] {
+            for axis in 0..2 {
+                let mut x: Vec<_> = (0..n).map(|k| jitter(k)[axis]).collect();
+                x.sort_by(f32::total_cmp);
+                let wrap = x[0] + 1.0 - x[x.len() - 1];
+                let gap = x.windows(2).map(|w| w[1] - w[0]).fold(wrap, f32::max);
+                assert!(gap * (n as f32) < limit, "{n} samples on axis {axis}: gap {gap}");
+            }
         }
     }
 

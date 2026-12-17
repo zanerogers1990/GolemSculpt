@@ -394,13 +394,20 @@ fn cs_judge(@builtin(global_invocation_id) id: vec3<u32>) {
                     let mean = dot(light.xyz, LUMA) / n;
                     let spread = max(light.w / n - mean * mean, 0.0);
                     let unsure = sqrt(spread / n) / sqrt(max(mean, 0.0) + 1e-3);
-                    if (unsure > p.limits.x) {
+                    let guide = sums[i * 3u + 2u];
+                    // Match the grain-only coverage guard in path.rs.
+                    let partial = p.size.z < 128u && guide.w > 0.0 && guide.w < n
+                        && dot(guide.xyz, guide.xyz) < 0.99 * n * n
+                        // The fading floor and backdrop both have white albedo
+                        // and no horizontal normal component. Skip that transition.
+                        && (any(guide.xz != vec2<f32>(0.0)) || any(sums[i * 3u + 1u].xyz != vec3<f32>(n)));
+                    if (unsure > p.limits.x || partial) {
                         noisy++;
                     }
-                    if (unsure > p.limits.z) {
+                    if (unsure > p.limits.z || partial) {
                         wild++;
                     }
-                    let met = sums[i * 3u + 2u] / n;
+                    let met = guide / n;
                     least = min(least, met);
                     most = max(most, met);
                     let colour = sums[i * 3u + 1u].rgb / n;

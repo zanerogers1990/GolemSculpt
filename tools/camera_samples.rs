@@ -41,25 +41,53 @@ fn main() {
             push[i] += weight / root;
         }
     }
-    for _ in 0..900 {
+    // Finish with extra weight on horizontal, vertical and diagonal edges.
+    // A thin wire along a pixel row repeats the same coverage error for
+    // its entire length. Project onto each axis and repel neighbours
+    // against the exact projected CDF (triangular for the diagonals).
+    for step in 0..1100 {
+        let w = if step < 900 { 0.0 } else { 0.045 };
         let mut force = [[0.0; 2]; N];
         for (i, &[x, y]) in p.iter().enumerate().skip(1) {
             force[i] = [
                 (side(1.0 - x, y) - side(x, y)) * pull[i],
                 (side(1.0 - y, x) - side(y, x)) * pull[i],
             ];
+            let diagonal = |t: f64| 0.5 * t.signum() * (2.0 * t.abs() - t * t);
+            let plus = diagonal(x + y - 1.0);
+            let minus = diagonal(x - y);
+            force[i][0] -= w * pull[i] * (2.0 * x - 1.0 + plus + minus);
+            force[i][1] -= w * pull[i] * (2.0 * y - 1.0 + plus - minus);
             for (j, &[u, v]) in p[..i].iter().enumerate() {
                 let (dx, dy) = (x - u, y - v);
                 let scale = push[i] / (dx * dx + dy * dy).sqrt().max(1e-12);
-                force[i][0] += scale * dx;
-                force[i][1] += scale * dy;
-                force[j][0] -= scale * dx;
-                force[j][1] -= scale * dy;
+                let plus = 0.5 * (dx + dy).signum();
+                let minus = 0.5 * (dx - dy).signum();
+                let fx = scale * dx + w * push[i] * (dx.signum() + plus + minus);
+                let fy = scale * dy + w * push[i] * (dy.signum() + plus - minus);
+                force[i][0] += fx;
+                force[i][1] += fy;
+                force[j][0] -= fx;
+                force[j][1] -= fy;
             }
         }
         for i in 1..N {
             for axis in 0..2 {
                 p[i][axis] = (p[i][axis] + 0.45 * force[i][axis] / pull[i]).clamp(0.00001, 0.99999);
+            }
+        }
+    }
+    // Close the gap across neighbouring pixels too. Move only the
+    // outermost sample of a prefix, and keep the centre sample fixed.
+    for n in [64, 128, 256] {
+        for axis in 0..2 {
+            for edge in [0.0_f64, 1.0] {
+                let dist = |i: usize| (p[i][axis] - edge).abs();
+                let i = (1..n).min_by(|&i, &j| dist(i).total_cmp(&dist(j))).unwrap();
+                let margin = 1.45 / n as f64;
+                if dist(i) > margin {
+                    p[i][axis] = edge + (1.0 - 2.0 * edge) * margin;
+                }
             }
         }
     }
