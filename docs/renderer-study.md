@@ -332,3 +332,15 @@ The adaptive grid averaged 80 samples instead of 65. The final GPU test using it
 On the 896 × 896 spine with Intel denoising and a 256-sample cap, the new floor exclusion brought the initial trial's average down from 90 to 69 on Gothic Pewter and from 99 to 78 on Worn Steel. The previous build averaged 67 and 76. Against the original 4,096-sample references, edge RMS went from 1.6813 to 1.6548 on pewter and 2.8230 to 2.8201 on steel. Highly polished metal varied with the reference sequence. Edge RMS rose from 14.8042 to 15.2159 against the old reference and fell from 15.0482 to 14.9741 against the new one.
 
 Warm median exporter times over four alternating pairs, including the sample map, rose from 0.77 to 0.79 s for Gothic Pewter and from 0.79 to 0.83 s for Worn Steel.
+
+## Soft HDR highlights
+
+Choose **Backdrop & Effects → Tone Curve → Soft HDR** on desktop, set `tonemap` to `soft_hdr` through the Look command, or pass `--look tonemap=soft_hdr`. The selection is saved with the scene. New scenes still use PBR Neutral and the previous shader indices are unchanged.
+
+Soft HDR maps the renderer's linear HDR lighting into the existing display and PNG range. It keeps the PBR Neutral shadow offset and the same response up to a peak of 0.58 after the offset. Above that, an inverse-square-root shoulder with matching slope at the join leaves more steps for the brightest reflections. It scales all channels together, then gradually mixes in white as the light increases. A second shoulder protects bright silhouettes where the ungraded background contribution would otherwise put a highlight back over white. Its threshold respects the brightest channel of the chosen backdrop. The curve leaves alpha alone. Later adjustments such as a high contrast grade, grain or a colour table can still push values into clipping. Output remains 8-bit sRGB.
+
+Use `python tools/check_render_hdr.py target/debug/sculpt.exe` with Pillow and a ray tracing GPU for the sphere test. The comparison uses a fixed camera, exposure, light rig and material, checks midtones on the fully covered sphere, compares transparent alpha, and verifies the background at two exposures.
+
+At 896 × 896 and 256 samples with Intel denoising, count pixels where any channel reaches 255 in the exported image. PBR Neutral gave 665 on polished metal, 446 on Antique Silver, 474 under coloured lights, 40 on Worn Steel, 13 on Gothic Pewter with the floor and zero on pewter under strips. Soft HDR gave zero in all six. On the sphere with bloom and vignette disabled, the count fell from 2,432 to zero, with identical alpha. With the default vignette the white backdrop corner measured 235 under both curves. With vignette off it stayed at 255.
+
+Across four alternating pairs in the new build, excluding the first pair for warm-up, median exports took 0.80 s under both curves for polished metal. The Gothic Pewter floor scene took 0.82 s with PBR Neutral and 0.86 s with Soft HDR. Both PBR Neutral exports matched the earlier build pixel for pixel.

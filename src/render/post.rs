@@ -28,13 +28,14 @@ pub struct PostParams {
     pub bloom: [f32; 4],
     /// x intensity * 3 (0 = off), y smoothness * 5
     pub vignette: [f32; 4],
-    /// x tone curve (0 none, 1 neutral, 2 ACES, 3 PBR Neutral, 4 AgX),
+    /// x tone curve (0 none, 1 neutral, 2 ACES, 3 PBR Neutral, 4 AgX, 5 Soft HDR),
     /// y grading on, z saturation, w contrast (both 1 = unchanged)
     pub grade: [f32; 4],
     /// x what the light is multiplied by before the tone curve (2 to the
     /// exposure in stops), y 1 when the backdrop is a picked colour (flat or
     /// gradient), which is shown as picked: no exposure, curve or grading,
-    /// z 1 for a picture with no backdrop (alpha out is the model's coverage)
+    /// z 1 for a picture with no backdrop (alpha out is the model's coverage),
+    /// w the maximum picked backdrop channel in linear light.
     pub exposure: [f32; 4],
     /// x 1 while the picture changes every frame (the occlusion takes fewer
     /// samples then)

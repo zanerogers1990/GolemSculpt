@@ -772,7 +772,7 @@ impl Running {
 
     fn effects_call(&mut self, args: &Value) -> Result<String, String> {
         let tonemap = match text(args, "tonemap") {
-            Some(word) => Some(tonemap_named(word).ok_or_else(|| format!("There is no tone curve \"{word}\": pbr_neutral, agx, aces, neutral or none."))?),
+            Some(word) => Some(tonemap_named(word).ok_or_else(|| format!("There is no tone curve \"{word}\": pbr_neutral, soft_hdr, agx, aces, neutral or none."))?),
             None => None,
         };
         let mut said = Vec::new();

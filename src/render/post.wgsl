@@ -13,12 +13,13 @@ struct PostU {
     bloom: vec4<f32>,
     // x intensity * 3 (0 = off), y smoothness * 5
     vignette: vec4<f32>,
-    // x tone curve (0 none, 1 neutral, 2 ACES, 3 PBR Neutral, 4 AgX),
+    // x tone curve (0 none, 1 neutral, 2 ACES, 3 PBR Neutral, 4 AgX, 5 Soft HDR),
     // y grading on, z saturation, w contrast (both 1 = unchanged)
     grade: vec4<f32>,
     // x what the light is multiplied by before the tone curve, y 1 when the
     // backdrop is a picked colour, which is shown as picked, z 1 for a
-    // picture with no backdrop: alpha out is how much of a pixel is model
+    // picture with no backdrop: alpha out is how much of a pixel is model.
+    // w the brightest channel of the picked backdrop.
     exposure: vec4<f32>,
     // x 1 while the picture changes every frame (the occlusion takes fewer
     // samples then)
@@ -374,6 +375,29 @@ fn pbr_neutral_tonemap(c_in: vec3<f32>) -> vec3<f32> {
     return mix(c, vec3<f32>(new_peak), g);
 }
 
+// Keep the PBR Neutral toe and midtones, then reserve more display
+// levels for bright reflections. The shoulder joins with slope one and
+// falls toward white as the inverse square root of the excess light.
+// Scaling RGB together keeps the hue of coloured studio lights.
+fn soft_hdr_tonemap(c_in: vec3<f32>) -> vec3<f32> {
+    let x = min(c_in.r, min(c_in.g, c_in.b));
+    let c = c_in - select(0.04, x - 6.25 * x * x, x < 0.08);
+    return soft_highlights(c, 0.58);
+}
+
+fn soft_highlights(c: vec3<f32>, knee: f32) -> vec3<f32> {
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak <= knee) {
+        return c;
+    }
+    let room = max(1.0 - knee, 1e-5);
+    let mapped = 1.0 - room * inverseSqrt(1.0 + 2.0 * (peak - knee) / room);
+    // Ease toward white in stops so very bright tinted reflections
+    // retain their colour longer than a linear desaturation would.
+    let tint = 1.0 / (1.0 + 0.15 * log2(1.0 + peak - mapped));
+    return mix(vec3<f32>(mapped), c * (mapped / peak), tint);
+}
+
 // AgX (Troy Sobotka's, in Benjamin Wrensch's fit): into a log space with
 // the primaries pulled in a little, an S curve there, and back out. Its
 // result is display-encoded; it is returned linear, for the encoding below.
@@ -447,7 +471,9 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     let as_picked = color;
     let backdrop = select(0.0, 1.0 - coverage, post.exposure.y > 0.5 && !transparent);
     color *= post.exposure.x;
-    if (post.grade.x > 3.5) {
+    if (post.grade.x > 4.5) {
+        color = soft_hdr_tonemap(color);
+    } else if (post.grade.x > 3.5) {
         color = agx_tonemap(color);
     } else if (post.grade.x > 2.5) {
         color = pbr_neutral_tonemap(color);
@@ -464,7 +490,14 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
         let luma = dot(color, vec3<f32>(0.2126729, 0.7151522, 0.0721750));
         color = max(vec3<f32>(luma) + post.grade.z * (color - luma), vec3<f32>(0.0));
     }
-    color = mix(color, as_picked, backdrop);
+    // At silhouettes the ungraded branch contains some reflected light
+    // too. Keep the chosen backdrop untouched while rolling off excess
+    // light before blending, so a partial pixel cannot clip back to white.
+    var background = as_picked;
+    if (post.grade.x > 4.5 && backdrop > 0.0) {
+        background = soft_highlights(as_picked, clamp(post.exposure.w, 0.58, 1.0));
+    }
+    color = mix(color, background, backdrop);
     if (post.extras.x > 0.0) {
         // Film grain: strongest in the mid tones, as on film.
         let luma = dot(color, vec3<f32>(0.2126729, 0.7151522, 0.0721750));

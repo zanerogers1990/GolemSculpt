@@ -1323,16 +1323,20 @@ pub enum Tonemap {
     /// Troy Sobotka's AgX: a filmic roll-off that keeps bright saturated
     /// colours from turning flat and garish.
     Agx,
+    /// Preserve midtones and spread intense reflections over a longer shoulder.
+    SoftHdr,
 }
 
 impl Tonemap {
     /// As the choice in the Backdrop & Effects card shows them, in its order.
-    pub const ALL: [Tonemap; 5] = [Tonemap::PbrNeutral, Tonemap::Agx, Tonemap::Aces, Tonemap::Neutral, Tonemap::None];
+    pub const ALL: [Tonemap; 6] =
+        [Tonemap::PbrNeutral, Tonemap::SoftHdr, Tonemap::Agx, Tonemap::Aces, Tonemap::Neutral, Tonemap::None];
 
     pub fn label(self) -> &'static str {
         match self {
             Tonemap::PbrNeutral => "PBR Neutral",
             Tonemap::Agx => "AgX",
+            Tonemap::SoftHdr => "Soft HDR",
             Tonemap::Aces => "ACES",
             Tonemap::Neutral => "Neutral",
             Tonemap::None => "None",
@@ -1347,6 +1351,7 @@ impl Tonemap {
             Tonemap::Aces => 2.0,
             Tonemap::PbrNeutral => 3.0,
             Tonemap::Agx => 4.0,
+            Tonemap::SoftHdr => 5.0,
         }
     }
 }
@@ -3207,7 +3212,7 @@ pub fn model_size(scene: &crate::scene::Scene, slot: &crate::mesh::Mesh) -> f32 
 /// `bloom`, `vignette`, `hdribg`, `dof` (on / off); `finish` (none, lure, metal,
 /// clay, wood, optionally `:preset`); `glow` (off or a preset) and `glowcast`
 /// (its Cast Light, 0 to 20); `light` (a
-/// preset); `tonemap` (none, neutral, aces, pbr, agx); `brightness`, `rotation`, `exposure`,
+/// preset); `tonemap` (none, neutral, aces, pbr, agx, soft_hdr); `brightness`, `rotation`, `exposure`,
 /// `metallic`, `smoothness`, `normal`, `focus`, `aperture`, `softness`
 /// (numbers); `shadowmap`, `reflections` (the shadow map's and the
 /// reflection cube's sides); `refine` (on / off) and `samples` (how many);
@@ -3314,6 +3319,7 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
                     "aces" => Tonemap::Aces,
                     "pbr" => Tonemap::PbrNeutral,
                     "agx" => Tonemap::Agx,
+                    "soft_hdr" => Tonemap::SoftHdr,
                     _ => Tonemap::Neutral,
                 }
             }
@@ -3903,7 +3909,13 @@ mod tests {
         // Each curve has its own number in the shader and its own place in the card.
         let mut numbers: Vec<f32> = Tonemap::ALL.iter().map(|t| t.shader_index()).collect();
         numbers.sort_by(f32::total_cmp);
-        assert_eq!(numbers, [0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(numbers, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        let mut opts = crate::doc::Options::default();
+        apply_spec(&mut opts, "tonemap=soft_hdr", 1.0);
+        assert_eq!(opts.look.tonemap, Tonemap::SoftHdr);
+        let saved = serde_json::to_value(&opts.look).unwrap();
+        let restored: Look = crate::io::read_over(&Look::default(), &saved).unwrap();
+        assert_eq!(restored.tonemap, Tonemap::SoftHdr);
     }
 
     #[test]

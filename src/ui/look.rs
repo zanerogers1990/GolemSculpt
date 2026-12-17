@@ -777,14 +777,15 @@ pub fn effects(ui: &mut egui::Ui, o: &mut Options, actions: &mut Vec<Action>) {
         // Two rows: the curves for presenting work, then the older ones.
         let at = Tonemap::ALL.iter().position(|&t| t == look.tonemap).unwrap_or(0);
         let labels = Tonemap::ALL.map(Tonemap::label);
-        if let Some(i) = choice(ui, &labels[..2], at) {
+        if let Some(i) = choice(ui, &labels[..3], at) {
             look.tonemap = Tonemap::ALL[i];
         }
-        if let Some(i) = choice(ui, &labels[2..], at.wrapping_sub(2)) {
-            look.tonemap = Tonemap::ALL[i + 2];
+        if let Some(i) = choice(ui, &labels[3..], at.wrapping_sub(3)) {
+            look.tonemap = Tonemap::ALL[i + 3];
         }
         let note = match look.tonemap {
             Tonemap::PbrNeutral => "Keeps colours true: the one for product shots.",
+            Tonemap::SoftHdr => "Keeps bright reflections distinct while preserving midtones.",
             Tonemap::Agx => "Filmic: rolls bright colours off gently.",
             _ => "",
         };

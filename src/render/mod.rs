@@ -2392,7 +2392,13 @@ fn post_params(globals: &Globals, look: &LookUniform, settings: &crate::look::Lo
             // Flat or gradient: a colour picked to be seen as it is.
             if look.bg_params[0] < 1.5 { 1.0 } else { 0.0 },
             if transparent { 1.0 } else { 0.0 },
-            0.0,
+            // Bound the ungraded branch of Soft HDR by the brighter end
+            // of the gradient. A flat backdrop only uses the bottom colour.
+            {
+                let peak = |c: [f32; 4]| c[0].max(c[1]).max(c[2]);
+                let bottom = peak(globals.bg_bottom);
+                if look.bg_params[0] > 0.5 { bottom.max(peak(globals.bg_top)) } else { bottom }
+            },
         ],
         occlusion: [0.0; 4],
         extras: [

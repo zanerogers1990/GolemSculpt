@@ -11,7 +11,7 @@ use super::{choice, flag, number, text};
 pub const LIGHTING: &[&str] = &["studio", "softclay", "highkey", "vibrant", "cinematic", "golden", "moody", "dramatic", "strip_studio", "rim_strips", "neon_strips", "top_bar"];
 pub const FINISHES: &[&str] = &["none", "lure", "metal", "clay", "wood", "resin"];
 pub const TRANSLUCENTS: &[&str] = &["skin", "wax", "jade", "marble"];
-pub const TONEMAPS: &[&str] = &["pbr_neutral", "agx", "aces", "neutral", "none"];
+pub const TONEMAPS: &[&str] = &["pbr_neutral", "soft_hdr", "agx", "aces", "neutral", "none"];
 
 // The 360 loop's settings, which `turntable` sets and `record_turntable` takes too.
 const LOOP_SPEED: Setting = number(
@@ -177,7 +177,7 @@ pub static COMMANDS: &[Command] = &[
         about: "The picture's post effects: tone curve, exposure, bloom, vignette, depth of field, colour grading, \
                 film grain, sharpening and a colour LUT. Only what is given changes.",
         settings: &[
-            choice("tonemap", TONEMAPS, "The tone curve that brings the light into what a screen shows."),
+            choice("tonemap", TONEMAPS, "The display tone curve. Use soft_hdr to retain detail in intense reflections."),
             number("exposure", "Brightness of the whole picture in stops, -4 to 4."),
             flag("bloom", "A halo round bright and glowing areas."),
             number("bloom_intensity", "0 to 3."),
