@@ -124,6 +124,8 @@ struct Look {
     under_tint: vec4<f32>,
     // x how strongly glows light what is round them (Cast Light): path.wgsl.
     glow_light: vec4<f32>,
+    wear: vec4<f32>,
+    caustics: vec4<f32>,
 };
 
 @group(0) @binding(4) var<uniform> look: Look;
@@ -1068,11 +1070,80 @@ fn physically_shade(s: Surface, n: vec3<f32>, albedo: vec3<f32>, metallic: f32, 
     return color;
 }
 
+// Scattered strokes and fingertip marks on one projection of the surface.
+// The footprint broadens narrow lines while reducing their contrast. When
+// the ridges are too small to see, the wider patch of oil remains.
+fn wear_plane(p: vec2<f32>, fp: f32, seed: f32) -> vec2<f32> {
+    var scratches = 0.0;
+    if (look.wear.x > 0.0) {
+        for (var i = 0; i < 3; i++) {
+            let angle = f32(i) * 1.17 + seed;
+            let axis = vec2<f32>(cos(angle), sin(angle));
+            let uv = vec2<f32>(dot(axis, p), dot(vec2<f32>(-axis.y, axis.x), p)) * 10.0;
+            let r = hash33(vec3<f32>(floor(uv), seed + f32(i)));
+            let q = fract(uv) - vec2<f32>(0.5, 0.2 + 0.6 * r.x);
+            let span = 0.16 + 0.31 * fract(17.1 * r.x);
+            let across = abs(q.y + q.x * ((r.y - 0.5) * 0.65 + (r.z - 0.5) * q.x * 0.12));
+            let thin = mix(0.004, 0.011, fract(7.31 * r.z));
+            let width = max(thin, fp * 4.0);
+            let taper = 1.0 - smoothstep(0.4 * span, span, abs(q.x));
+            scratches += taper * r.z * (1.0 - smoothstep(0.0, width, across)) * (thin / width);
+        }
+    }
+    var oil = 0.0;
+    if (look.wear.y > 0.0) {
+        let uv = p * 3.5;
+        let r = hash33(vec3<f32>(floor(uv), seed + 12.5));
+        let q = fract(uv) - 0.5 + (r.xy - 0.5) * 0.26;
+        let turn = r.z * TAU;
+        let axis = vec2<f32>(cos(turn), sin(turn));
+        let x = dot(q, axis);
+        let y = dot(q, vec2<f32>(-axis.y, axis.x));
+        let pressure = (1.0 - smoothstep(0.09, 0.34, length(vec2<f32>(x, y * 1.45))))
+            * smoothstep(0.25, 0.75, r.x);
+        // An off-centre loop opening towards the pad of the finger.
+        // Pressure and interrupted ridges vary within a single impression.
+        let bend = y + 0.026 * sin(16.0 * x + turn) + 0.18 * x;
+        let core = max(0.0, x + 0.055 + 0.12 * r.y);
+        let ridge = length(vec2<f32>(core * 0.74, bend)) * (37.0 + 6.0 * r.z);
+        let oiliness = value_noise(vec3<f32>(uv * 12.0, seed));
+        let detail = 1.0 - smoothstep(0.25, 1.1, fp * 147.0);
+        let band = cos(TAU * (ridge + 0.42 * oiliness));
+        oil = pressure * smoothstep(0.16, 0.68, oiliness) * (0.52 + 0.46 * detail * band);
+    }
+    return vec2<f32>(scratches, oil);
+}
+
+// Object coordinates keep the polish on a rotating sculpt. Blend the three
+// views by the smooth normal to hide projection seams. Leave pigments alone.
+fn worn_smoothness(s: Surface, smoothness: f32) -> f32 {
+    let p = s.p * look.wear.w;
+    let fp = s.footprint * look.wear.w;
+    var change = 0.0;
+    if (look.wear.z > 0.0) {
+        let mottling = value_noise(p * 9.0) - 0.5 + (value_noise(p * 39.0) - 0.5) * 0.4;
+        change = look.wear.z * 0.56 * mottling;
+    }
+    if (look.wear.x > 0.0 || look.wear.y > 0.0) {
+        let n = to_object_dir(s, s.smooth_n) * s.scale;
+        let power = n * n * n * n;
+        let weight = power / max(power.x + power.y + power.z, 1e-6);
+        let marks = weight.x * wear_plane(p.yz, fp, 1.9) + weight.y * wear_plane(p.zx, fp, 5.3)
+            + weight.z * wear_plane(p.xy, fp, 8.1);
+        change += dot(look.wear.xy * marks, vec2<f32>(0.95, 0.38));
+    }
+    return saturate(smoothness - change * (1.0 - smoothstep(0.02, 0.10, fp)));
+}
+
 // Lights a material sample: the physically based model, then the sheen and
 // the scattered light where the sample has them, all dimmed by `dim`, and
 // what the sample gives off on top.
 fn light_sample(s: Surface, m: MaterialSample) -> vec3<f32> {
-    var color = physically_shade(s, m.normal, m.albedo, m.metallic, m.smoothness, m.occlusion);
+    var polish = m.smoothness;
+    if (look.wear.w > 0.0) {
+        polish = worn_smoothness(s, polish);
+    }
+    var color = physically_shade(s, m.normal, m.albedo, m.metallic, polish, m.occlusion);
     var scatter_color = m.scatter_color;
     var scatter_wrap = m.scatter_wrap;
     var scatter_shadow = m.scatter_shadow;

@@ -130,6 +130,7 @@ pub fn shader_source_with(paint: Option<&str>) -> String {
     out.push_str(include_str!("shader.wgsl"));
     out.push_str(include_str!("sculpt_pbr.wgsl"));
     out.push_str(include_str!("path.wgsl"));
+    out.push_str(include_str!("path/caustics.wgsl"));
     // The fog's amounts along a line, for the mist (fog.rs).
     out.push_str(include_str!("fog.wgsl"));
     match paint {
@@ -458,6 +459,8 @@ pub struct Variant {
     pub mist: bool,
     pub ggx_floor: bool,
     pub sample_bounces: bool,
+    pub caustics: bool,
+    pub wear: bool,
 }
 
 impl Variant {
@@ -471,6 +474,8 @@ impl Variant {
             under: look.under[0] > 0.0,
             ggx_floor: look.under[3] > 0.5,
             sample_bounces: look.light_color[0][3] > 0.0,
+            caustics: look.caustics[0] > 0.0,
+            wear: look.wear[3] > 0.0,
             // The Look's glow is spread over the model, which it lights well
             // enough by bounces: aiming gives it only the floor's pool.
             lights: look.glow.v[2][0] > 0.5 && look.glow_light[0] > 0.0 && look.floor[0] > 0.5,
@@ -480,7 +485,13 @@ impl Variant {
     }
 }
 
+// Two RGB grids, one for the flux and one for the intermediate blur.
+const PHOTON_SIDE: u32 = 512;
+const PHOTON_BYTES: u64 = PHOTON_SIDE as u64 * PHOTON_SIDE as u64 * 6 * 4;
+type PhotonPasses = [wgpu::ComputePipeline; 3];
+
 struct Build {
+    photons: Option<PhotonPasses>,
     module: wgpu::ShaderModule,
     pipeline: wgpu::ComputePipeline,
     glow: Option<[wgpu::ComputePipeline; 2]>,
@@ -499,6 +510,9 @@ pub struct Path {
     /// For builds with the glow on, the two passes that make the glowing
     /// triangles' table (`cs_glow_power`, `cs_glow_blocks`).
     glow_pipelines: Vec<(Variant, [wgpu::ComputePipeline; 2])>,
+    photon_pipelines: Vec<(Variant, PhotonPasses)>,
+    photons: Option<wgpu::Buffer>,
+    photon_token: wgpu::Buffer,
     refused: Vec<Variant>,
     inputs: wgpu::BindGroupLayout,
     own: wgpu::BindGroupLayout,
@@ -668,6 +682,7 @@ impl Path {
                 buffer_entry(12, wgpu::BufferBindingType::Uniform),
                 buffer_entry(13, storage),
                 buffer_entry(15, storage),
+                buffer_entry(16, wgpu::BufferBindingType::Storage { read_only: false }),
                 wgpu::BindGroupLayoutEntry {
                     binding: 14,
                     visibility: compute,
@@ -792,6 +807,14 @@ impl Path {
             layout,
             pipelines: Vec::new(),
             glow_pipelines: Vec::new(),
+            photon_pipelines: Vec::new(),
+            photons: None,
+            photon_token: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("empty caustics"),
+                size: 16,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }),
             refused: Vec::new(),
             inputs,
             own,
@@ -902,6 +925,9 @@ impl Path {
             self.paint_modules.push((variant.paint, build.module));
         }
         self.pipelines.push((variant, build.pipeline));
+        if let Some(photons) = build.photons {
+            self.photon_pipelines.push((variant, photons));
+        }
         if let Some(glow) = build.glow {
             self.glow_pipelines.push((variant, glow));
         }
@@ -933,6 +959,8 @@ impl Path {
             ("PT_MIST", if variant.mist { 1.0 } else { 0.0 }),
             ("PT_GGX_FLOOR", if variant.ggx_floor { 1.0 } else { 0.0 }),
             ("PT_SAMPLE_BOUNCES", if variant.sample_bounces { 1.0 } else { 0.0 }),
+            ("PT_CAUSTICS", if variant.caustics { 1.0 } else { 0.0 }),
+            ("PT_WEAR", if variant.wear { 1.0 } else { 0.0 }),
         ];
         if variant.paint != 0 {
             // The Look's own finish under the paint, as the painted
@@ -955,6 +983,7 @@ impl Path {
             })
         };
         let pipeline = make("cs_path");
+        let photons = variant.caustics.then(|| [make("cs_photons"), make("cs_focus_x"), make("cs_focus_y")]);
         // The table's two passes, unless they were made ahead (path/reach.rs).
         let glow =
             lights.then(|| table.unwrap_or_else(|| [make("cs_glow_power"), make("cs_glow_blocks")]));
@@ -962,7 +991,7 @@ impl Path {
             log::warn!("the path tracing pass for {variant:?} could not be made: {e}");
             return None;
         }
-        Some(Build { module, pipeline, glow })
+        Some(Build { module, pipeline, glow, photons })
     }
 
     /// Copies the positions, normals, curvature and faces of every mesh
@@ -1266,6 +1295,18 @@ impl Path {
             layout: &self.inputs,
             entries: &shared,
         });
+        // Fixed lighting for the entire accumulation. A new scene, camera
+        // or look starts again at sample zero, including a new recording frame.
+        let focus = variant.caustics && (params.params[0] == 0.0 || self.photons.is_none());
+        if focus {
+            let map = self.photons.get_or_insert_with(|| device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("resin caustics"),
+                size: PHOTON_BYTES,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            encoder.clear_buffer(map, 0, None);
+        }
         let own = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("path"),
             layout: &self.own,
@@ -1301,8 +1342,25 @@ impl Path {
                 },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(inputs.env_pick) },
                 wgpu::BindGroupEntry { binding: 15, resource: areas.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: self.photons.as_ref().unwrap_or(&self.photon_token).as_entire_binding(),
+                },
             ],
         });
+        if focus {
+            let (_, passes) = self.photon_pipelines.iter().find(|(v, _)| *v == variant).unwrap();
+            for (pipeline, side) in passes.iter().zip([PHOTON_SIDE * 4, PHOTON_SIDE, PHOTON_SIDE]) {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("resin caustics"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &read, &[]);
+                pass.set_bind_group(1, &own, &[]);
+                pass.dispatch_workgroups(side / 8, side / 8, 1);
+            }
+        }
         if make_glow
             && let Some((_, [power, blocks])) = self.glow_pipelines.iter().find(|(v, _)| *v == variant)
         {
@@ -1481,6 +1539,7 @@ impl Path {
         self.out = None;
         self.sums = None;
         self.areas = None;
+        self.photons = None;
         self.denoise.release();
         if let Some(settle) = &mut self.settle {
             settle.release();
@@ -1648,6 +1707,22 @@ mod tests {
         if let Err(why) = validate(NOISE) {
             panic!("the noise measure: {why}");
         }
+    }
+
+    #[test]
+    fn optional_optics_have_distinct_pipelines_and_matching_grid_sizes() {
+        let mut look = crate::look::LookUniform::zeroed();
+        let plain = Variant::of(&look);
+        assert!(!plain.caustics && !plain.wear);
+        look.caustics[0] = 1.0;
+        let focus = Variant::of(&look);
+        assert!(focus.caustics && focus != plain);
+        look.wear[3] = 0.5;
+        assert_ne!(focus, Variant::of(&look));
+        let shader = include_str!("path/caustics.wgsl");
+        assert!(shader.contains(&format!("const PT_GRID: u32 = {PHOTON_SIDE}u;")));
+        assert_eq!(PHOTON_SIDE % 8, 0);
+        assert_eq!(PHOTON_BYTES, 6 * 1024 * 1024);
     }
 
     /// Glows are aimed at as lights only while there is a glow and its Cast
@@ -1924,7 +1999,7 @@ mod tests {
         // match then take these.
         for (finish, glow, paint) in [(3, false, 7), (0, true, 0)] {
             let started = std::time::Instant::now();
-            let variant = Variant { finish, glow, fog: false, paint, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false };
+            let variant = Variant { finish, glow, fog: false, paint, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false };
             assert!(path.glow_table(&device, variant, || part.clone()).is_some(), "the table for {variant:?} refused");
             println!("the table's passes for finish {finish}, glow {glow}, paint {paint}: made in {:.0?}", started.elapsed());
         }
@@ -1934,7 +2009,7 @@ mod tests {
                     let started = std::time::Instant::now();
                     // Glows are aimed at wherever there are any (the
                     // Look's, or the painted palette's).
-                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0, mist: false, ggx_floor: false, sample_bounces: false };
+                    let variant = Variant { finish, glow, fog, paint, burst: false, under: false, lights: glow || paint != 0, near: paint != 0, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false };
                     assert!(path.ready(&device, variant, || part.clone()), "{variant:?} refused");
                     println!("{variant:?}: made in {:.0?}", started.elapsed());
                 }
@@ -1943,20 +2018,20 @@ mod tests {
         // The builds that take several samples to a pass: each finish, and
         // one with everything else on as well.
         let plain =
-            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false });
-        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
+            (0..=6).map(|finish| Variant { finish, glow: false, fog: false, paint: 0, burst: true, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false });
+        let full = Variant { finish: 6, glow: true, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: true, sample_bounces: false, caustics: true, wear: true };
         // A glow that lights nothing (Cast Light at 0): shown, not aimed at.
-        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false });
+        let unlit = [0, 2, 6].map(|finish| Variant { finish, glow: true, fog: true, paint: 7, burst: false, under: false, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false });
         // The builds with light under the surface: each finish it goes on
         // (not resin), a sample to a pass and several, and one with
         // everything else on as well.
         let under = (0..=4).flat_map(|finish| {
-            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false })
+            [false, true].map(|burst| Variant { finish, glow: false, fog: false, paint: 0, burst, under: true, lights: false, near: false, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false })
         });
-        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
+        let under_full = Variant { finish: 3, glow: true, fog: true, paint: 7, burst: true, under: true, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false };
         // The fog laid low as a mist: alone, and with everything else on.
         let mist = [
-            Variant { finish: 3, glow: false, fog: true, paint: 0, burst: false, under: false, lights: false, near: false, mist: true, ggx_floor: true, sample_bounces: true },
+            Variant { finish: 3, glow: false, fog: true, paint: 0, burst: false, under: false, lights: false, near: false, mist: true, ggx_floor: true, sample_bounces: true, caustics: false, wear: true },
             Variant { mist: true, ..full },
         ];
         for variant in plain.chain([full]).chain(unlit).chain(under).chain([under_full]).chain(mist) {
@@ -1967,7 +2042,7 @@ mod tests {
         // A wide painted glow in the view goes on with the build that aims
         // while the one without is not made (path/reach.rs); a render takes
         // the one without, and once it is made the view does too.
-        let aims = Variant { finish: 3, glow: false, fog: false, paint: 7, burst: false, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false };
+        let aims = Variant { finish: 3, glow: false, fog: false, paint: 7, burst: false, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false };
         let bare = Variant { lights: false, near: false, ..aims };
         assert_eq!(path.build_for(GlowReach::Wide, aims, false, false), aims);
         assert_eq!(path.build_for(GlowReach::Wide, aims, false, true), bare);

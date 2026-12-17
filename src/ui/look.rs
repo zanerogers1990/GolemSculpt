@@ -188,6 +188,22 @@ pub fn material(ui: &mut egui::Ui, o: &mut Options, size: f32, actions: &mut Vec
         theme::slider(ui, "Scale", &mut o.look.normal_scale, 1.0..=300.0, |v| format!("{v:.0}"));
     }
 
+    theme::heading(ui, "Surface Imperfections");
+    tip(
+        theme::slider(ui, "Scratches", &mut o.look.scratches, 0.0..=1.0, percent),
+        tips,
+        "Fine scuffs that catch the light. Try 20% on polished metal.",
+    );
+    tip(
+        theme::slider(ui, "Fingerprints", &mut o.look.fingerprints, 0.0..=1.0, percent),
+        tips,
+        "Soft oily marks with curved ridges, most visible in broad reflections.",
+    );
+    theme::slider(ui, "Roughness Variation", &mut o.look.roughness_variation, 0.0..=1.0, percent);
+    if o.look.scratches > 0.0 || o.look.fingerprints > 0.0 || o.look.roughness_variation > 0.0 {
+        theme::slider(ui, "Pattern Size", &mut o.look.wear_scale, 0.25..=4.0, |v| format!("{v:.2}×"));
+    }
+
     // Resin is clear glass: neither means anything on it.
     if o.look.finish != Finish::Resin {
         theme::heading(ui, "Lacquer");
@@ -445,6 +461,14 @@ pub(super) fn resin(ui: &mut egui::Ui, look: &mut Look, tips: bool, size: f32) {
     );
     if look.volume_haze {
         theme::slider(ui, "Forward Scatter", &mut look.scatter_forward, 0.0..=0.75, two);
+    }
+    tip(
+        theme::slider(ui, "Caustics", &mut look.caustics, 0.0..=1.0, percent),
+        tips,
+        "Focus light through resin onto the floor in path tracing. Try a small, bright light and a closed, polished shape.",
+    );
+    if look.caustics > 0.0 && !look.floor.on {
+        theme::checkbox(ui, &mut look.floor.on, "Enable Floor for Caustics", ACCENT());
     }
 }
 

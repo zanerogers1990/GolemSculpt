@@ -439,6 +439,7 @@ impl Path {
                 },
                 wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(inputs.env_pick) },
                 wgpu::BindGroupEntry { binding: 15, resource: self.paint_token.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 16, resource: self.photon_token.as_entire_binding() },
             ],
         });
         // As `trace` lays the two passes out: a group a block of triangles,
@@ -486,7 +487,7 @@ mod tests {
     use super::*;
 
     fn plain() -> Variant {
-        Variant { finish: 3, glow: false, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false }
+        Variant { finish: 3, glow: false, fog: true, paint: 7, burst: true, under: false, lights: true, near: true, mist: false, ggx_floor: false, sample_bounces: false, caustics: false, wear: false }
     }
 
     #[test]

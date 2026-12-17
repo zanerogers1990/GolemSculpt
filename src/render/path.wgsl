@@ -171,6 +171,8 @@ override PT_PAINT: bool = false;
 override PT_UNDER: bool = false;
 override PT_GGX_FLOOR: bool = false;
 override PT_SAMPLE_BOUNCES: bool = false;
+override PT_WEAR: bool = false;
+override PT_CAUSTICS: bool = false;
 
 // ---- random numbers ---------------------------------------------------------
 
@@ -861,6 +863,15 @@ fn pt_material(s: Surface, finish: u32) -> MaterialSample {
 // The finish is resin (glass).
 const PT_RESIN: u32 = 6u;
 
+fn pt_resin_alpha(s: Surface) -> f32 {
+    var polish = look.finish.v[1].y;
+    if (PT_WEAR) {
+        polish = worn_smoothness(s, polish);
+    }
+    let rough = saturate(1.0 - polish);
+    return max(max(rough * rough, 0.0078125), 0.3 * saturate(look.finish.v[1].w));
+}
+
 // How much light glass of refractive index ratio `eta` reflects at the
 // cosine `c` to its microfacet; 1 past the critical angle.
 fn pt_fresnel_dielectric(c: f32, eta: f32) -> f32 {
@@ -1257,7 +1268,8 @@ fn pt_floor_light(at: vec3<f32>) -> vec3<f32> {
 // How dark the floor is at `at` (0..1, by how much of the lights and the
 // sky the model takes from it, as fs_floor has it), from one traced ray
 // toward each light and one toward the sky: in colour, for light through resin.
-fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f32>>) -> vec3<f32> {
+fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f32>>,
+                 focused: ptr<function, vec3<f32>>) -> vec3<f32> {
     let up = vec3<f32>(0.0, 1.0, 0.0);
     let start = at + up * pt_offset(at);
     var given = 0.0;
@@ -1295,7 +1307,14 @@ fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f3
                 continue;
             }
         }
-        let through = pt_visibility(start, l, far);
+        // Full caustics use only the unobstructed part here. The photon
+        // pass already did all the work inside the resin.
+        var through: vec3<f32>;
+        if (PT_CAUSTICS && !glows && look.caustics.x >= 1.0) {
+            through = vec3<f32>(select(0.0, 1.0, pt_clear(start, l, far)));
+        } else {
+            through = pt_visibility(start, l, far);
+        }
         if (glows) {
             var brings = glow.brings * through;
             if (PT_FOG) {
@@ -1303,8 +1322,18 @@ fn pt_floor_dark(at: vec3<f32>, glow: PtGlowAim, glow_lit: ptr<function, vec3<f3
             }
             *glow_lit = brings;
         } else {
-            reaching += w * through;
+            // An unobstructed ray returns exactly one. At a glass
+            // crossing replace the straight transmission by focused
+            // illumination, leaving direct light outside the shadow alone.
+            var fraction = 1.0;
+            if (PT_CAUSTICS && any(through < vec3<f32>(1.0))) {
+                fraction -= look.caustics.x;
+            }
+            reaching += w * through * fraction;
         }
+    }
+    if (PT_CAUSTICS && given > 0.0) {
+        *focused = pt_focus(at) * (look.caustics.x * look.floor.w / max(given, 0.05));
     }
     var lit = vec3<f32>(1.0);
     if (given > 0.0) {
@@ -2720,7 +2749,8 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
                 glow_aim = pt_glow_floor_aim(h.at, bounce * 4u + 3u);
             }
             var glow_lit = vec3<f32>(0.0);
-            let dark = pt_floor_dark(h.at, glow_aim, &glow_lit);
+            var focused = vec3<f32>(0.0);
+            let dark = pt_floor_dark(h.at, glow_aim, &glow_lit, &focused);
             var behind = vec3<f32>(0.0);
             if (!transparent) {
                 behind = select(backdrop(dir), pt_background(dir, ndc), bounce == 0u);
@@ -2750,13 +2780,18 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             }
             let start = h.at + up * pt_offset(h.at);
             var pool = 0.0;
+            if (PT_CAUSTICS) {
+                let lit = carried * focused * (PT_FLOOR_PALE * fade);
+                light += lit;
+                pool = saturate(pt_max3(lit));
+            }
             if (PT_GLOW_LIGHTS) {
                 var lit = carried * (glow_lit + pt_glow_gather(start)) * (PT_FLOOR_PALE * look.glow_light.x * fade);
                 if (clamp_indirect > 0.0 && bounce > 0u) {
                     lit *= min(1.0, clamp_indirect / max(luminance(lit), 1e-6));
                 }
                 light += lit;
-                pool = saturate(pt_max3(lit));
+                pool = saturate(pool + pt_max3(lit));
             }
             if (k > 0.0 && mirrored.y > 0.0 && !pt_clear(start, mirrored, reach)) {
                 // The model shows in it: the path carries on into it.
@@ -2801,9 +2836,7 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             guide = PtGuide(vec3<f32>(1.0), s.n, h.t);
         }
         if (resin && (look.under_tint.w > 0.0 || !(h.front && pt_random() < haze))) {
-            let frost = saturate(look.finish.v[1].w);
-            let rough = saturate(1.0 - look.finish.v[1].y);
-            let a = max(max(rough * rough, 0.0078125), 0.3 * frost);
+            let a = pt_resin_alpha(s);
             let n = s.n;
             let m = pt_visible_normal(n, v, a, pt_random2());
             let eta = select(1.5, 1.0 / 1.5, h.front);
@@ -2894,6 +2927,9 @@ fn pt_take(pixel: vec2<u32>, size: vec2<u32>, sample: u32, own_shift: bool) -> v
             m = pt_painted(s, h);
         } else {
             m = pt_material(s, finish);
+        }
+        if (PT_WEAR) {
+            m.smoothness = worn_smoothness(s, m.smoothness);
         }
         var dim = m.dim;
         var given_off = select(m.emission, vec3<f32>(0.0), resin);

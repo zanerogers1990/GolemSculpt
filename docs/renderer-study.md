@@ -90,7 +90,7 @@ The new image controls default to off, including when opening older files. Autom
 | Render Picture → Path Traced | While the card is open, viewport draws queue the single-sample shader followed by the multi-sample shader. The renderer reuses compiled pipelines and parsed paint modules in memory. | Automatic. Starting immediately or changing finishes can still incur compilation time. Painted emitters requiring a coverage measurement wait until render time. |
 | Floor → Reflection → GGX Reflection | Samples visible GGX microfacets and accounts for masking and grazing reflections. The floor stays a shadow catcher with adjustable reflection strength. Zero blur keeps the mirror path. | For a reflection that spreads out away from the contact point. Allow extra samples on rough floors. |
 | Translucency → Forward Scatter | Biases the subsurface random walk forward while preserving the transport length. Zero scatters evenly. | Start around 0.35 for skin or wax. |
-| Resin → Volume Haze | Scatters light inside the solid according to distance. Haze gives the scattering probability over one tint depth. Forward Scatter controls direction. | Use a closed mesh. Direct shadows use straight paths through the resin, so this does not simulate focused caustics. |
+| Resin → Volume Haze | Scatters light inside the solid according to distance. Haze gives the scattering probability over one tint depth. Forward Scatter controls direction. | Use a closed mesh. Direct shadows use straight paths through the resin by default. Enable Caustics to focus studio light onto the floor. |
 | Turntable → Path Traced → Temporal Denoise | Reprojects the previous frame, checks depth and normals, clamps to the local colour range and reduces history at edges or under motion. Works with either picture denoiser. | Requires Denoise. History starts empty on each recording and resets for mesh uploads, large camera jumps or projection switches. Skips fog and depth of field. Budget 32 extra bytes per pixel for history. |
 | Rendered View | Reuses per-mesh ray tracing structures across edits. A transform updates the instance structure. Position, topology and visibility changes invalidate the affected mesh. | Automatic while the ray tracing resources are resident. |
 
@@ -161,3 +161,29 @@ At 960 × 640 with a cap of 1,024, the final brushed gold test averaged about 93
 ### Choosing a sample count
 
 Render Picture now offers 128 between 64 and 256. The default stays at 256. For the knot, 112 raw samples on resin scored 7.62 RGB RMS and 25.01 edge RMS versus 7.72 and 26.55 at 128 before. Brushed gold at 120 scored 1.39 and 4.58 versus 1.42 and 4.78 at 128 before. Those intermediate counts are available through `--render-samples`. Actual export time also depends on shader preparation, denoising and saving the file.
+
+## Resin caustics and surface imperfections
+
+All four strengths start at zero, including when opening a look saved by an older build. Turn off Matcap to see the material.
+
+- **Material → Resin → Caustics** controls the fraction of direct transmission that follows refracted paths to the floor. Enable Floor and use Rendered View or a Path Traced picture. Start with a closed, polished shape, small lights and 70% caustics. Rotate the lights to move the concentrated highlights. Amber tints them, and haze or a rough surface makes them less distinct.
+- **Material → Surface Imperfections** changes reflected highlights by varying the local polish. Try 20% Scratches, 10% Fingerprints and 25% Roughness Variation under a strip light. Pattern Size appears when any of those sliders is active. The three projections blend in object space, so the marks follow the sculpt without UVs. The effect applies across the look, including painted finishes. It leaves the mesh and paint data intact.
+
+To reproduce the clear sphere lighting, use `--look "matcap=off,light=studio,gradient=off,backdrop=0.31,shadows=on,floor,finish=resin:clear,rotation=225,softboxes=off,softness=0.06,caustics=1"`. For worn metal try `--look "matcap=off,finish=metal:antique_gold,light=strip_studio,softboxes=on,scratches=0.2,fingerprints=0.1,roughnessvariation=0.25,wearscale=1"`.
+
+### Scope and cost
+
+The first sample traces 4,194,304 light paths through the global resin finish, with up to ten surface interactions. The paths account for refraction, Fresnel losses, total internal reflection, tint, haze attenuation and surface roughness. A filtered 512 × 512 RGB map captures the light hitting the floor. Its two buffers within one allocation use 6 MiB. The renderer reuses the result across camera samples, including with Stop When Clean. Increasing the sample cap cannot sharpen the map. Fine patterns can soften, especially with a large floor. This pass covers studio lights and the floor only. HDRI illumination, reflections from metals, individual painted patches and light landing on other objects are outside its scope.
+
+Warm median exporter times at 1280 × 800, 256 fixed samples, with softboxes and no denoising, came from four alternating pairs per scene with the first pair excluded.
+
+| Scene | Off | On | Change |
+| --- | ---: | ---: | ---: |
+| Clear sphere, Studio, 100% caustics | 0.95 s | 1.14 s | +0.19 s |
+| 442,368-triangle gold knot, Strip Studio, all three imperfections | 0.56 s | 0.57 s | +0.01 s |
+
+The knot used 80% scratches, 85% fingerprints, 60% roughness variation and 1.2× size. The 0.01 s difference is within run-to-run variation. These measurements cover one GPU and two scenes. A close-up with more shaded pixels can cost more.
+
+### Checks
+
+Run `python tools/check_render_optics.py target/debug/sculpt.exe target/optics-check` with Pillow, a ray tracing GPU and a new output directory. It checks for concentrated light beyond the silhouette, unchanged output without a floor, each wear control, painted finishes, and alpha coverage with adaptive sampling and denoising. With all effects disabled, five 960 × 640 raw renders at 128 samples matched the RGB pixels from `5c7878d` exactly. They covered clear and gold spheres, amber and gold knots, and the painted demo sphere.

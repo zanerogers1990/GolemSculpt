@@ -1687,6 +1687,17 @@ pub struct Look {
     /// Use a scattering distance inside resin in path traced pictures.
     #[serde(default)]
     pub volume_haze: bool,
+    /// Share of resin's transmitted studio lighting traced onto the floor.
+    #[serde(default)]
+    pub caustics: f32,
+    #[serde(default)]
+    pub scratches: f32,
+    #[serde(default)]
+    pub fingerprints: f32,
+    #[serde(default)]
+    pub roughness_variation: f32,
+    #[serde(default = "wear_scale")]
+    pub wear_scale: f32,
     pub metallic: f32,
     /// Procedural surface micro-bump: depth and scale.
     pub normal_strength: f32,
@@ -2074,6 +2085,10 @@ fn yes() -> bool {
     true
 }
 
+fn wear_scale() -> f32 {
+    1.0
+}
+
 impl Default for Look {
     fn default() -> Self {
         Self {
@@ -2203,6 +2218,11 @@ impl Default for Look {
             sample_bounces: false,
             scatter_forward: 0.0,
             volume_haze: false,
+            caustics: 0.0,
+            scratches: 0.0,
+            fingerprints: 0.0,
+            roughness_variation: 0.0,
+            wear_scale: wear_scale(),
             translucency: 0.0,
             translucency_depth: translucency_depth(),
             translucency_colour: translucency_colour(),
@@ -2392,6 +2412,10 @@ pub struct LookUniform {
     /// x how strongly glows light what is round them (`glow_cast`), in Path
     /// Traced pictures.
     pub glow_light: [f32; 4],
+    /// Scratch, print and roughness strengths, and inverse pattern size.
+    pub wear: [f32; 4],
+    /// Strength, scene centre height, enclosing radius and padding.
+    pub caustics: [f32; 4],
 }
 
 /// A finish's settings as its shader function reads them: sixteen groups of
@@ -2856,6 +2880,16 @@ impl Look {
         if self.sample_bounces {
             u.light_distribution();
         }
+        if self.scratches > 0.0 || self.fingerprints > 0.0 || self.roughness_variation > 0.0 {
+            let size = f.model_size.max(1e-5) * self.wear_scale.clamp(0.25, 4.0);
+            u.wear = [clamp01(self.scratches), clamp01(self.fingerprints), clamp01(self.roughness_variation), 1.0 / size];
+        }
+        if self.finish == Finish::Resin && self.caustics > 0.0 && u.floor[0] > 0.0 && u.light_params[0] > 0.0 {
+            let radius = (f.scene_max - f.scene_min).length() * 0.5;
+            if radius.is_finite() && radius > 1e-5 {
+                u.caustics = [clamp01(self.caustics), (f.scene_max.y + f.scene_min.y) * 0.5, radius, 0.0];
+            }
+        }
         let volume = self.finish == Finish::Resin && self.volume_haze && u.finish.v[1][0] > 0.0;
         if volume {
             // Scattering coefficient per world unit for the reference thickness.
@@ -3188,6 +3222,11 @@ pub fn apply_spec(opts: &mut crate::doc::Options, spec: &str, size: f32) -> Opti
             "floorreflect" => look.floor.reflection = number.unwrap_or(0.0),
             "floorggx" => look.floor.ggx = on,
             "samplebounces" => look.sample_bounces = on,
+            "caustics" => look.caustics = number.unwrap_or(if on { 1.0 } else { 0.0 }).clamp(0.0, 1.0),
+            "scratches" => look.scratches = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "fingerprints" => look.fingerprints = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "roughnessvariation" => look.roughness_variation = number.unwrap_or(0.0).clamp(0.0, 1.0),
+            "wearscale" => look.wear_scale = number.unwrap_or(1.0).clamp(0.25, 4.0),
             "volumehaze" => look.volume_haze = on,
             "resinhaze" => look.resin.haze = number.unwrap_or(1.0).clamp(0.0, 3.0),
             "scatterforward" => look.scatter_forward = number.unwrap_or(0.0).clamp(0.0, 0.75),
@@ -3370,6 +3409,41 @@ mod tests {
         assert_eq!(u.floor[1], -0.25, "under the lowest point");
         assert_eq!([u.floor_more[0], u.floor_more[1]], [1.0, 0.0], "centred under the scene");
         assert!(u.floor[2] >= 4.0 * 1.5, "reaching well past the scene before it fades out");
+    }
+
+    #[test]
+    fn resin_focus_needs_a_floor_and_wear_stays_in_model_space() {
+        let mut opts = crate::doc::Options::default();
+        let frame = Frame {
+            cam_right: Vec3::X,
+            cam_up: Vec3::Y,
+            cam_forward: Vec3::NEG_Z,
+            ortho_half_height: None,
+            eye_offset: 0.0,
+            orbit: 0.0,
+            scene_min: Vec3::new(-2.0, 0.0, -1.0),
+            scene_max: Vec3::new(2.0, 2.0, 1.0),
+            model_size: 4.0,
+            time: 0.0,
+            gradient_background: false,
+            smoothness: 0.4,
+            shadow_size: 2048,
+        };
+        let old: Look = crate::io::read_over(&Look::default(), &serde_json::json!({ "shadows": true })).unwrap();
+        assert_eq!(old.uniform(&frame).wear, [0.0; 4]);
+        assert_eq!(old.wear_scale, 1.0);
+        assert_eq!(old.caustics, 0.0);
+        apply_spec(&mut opts, "finish=resin:amber,caustics=0.8,scratches=2,fingerprints=0.4,roughnessvariation=0.2,wearscale=2", 4.0);
+        let look = &mut opts.look;
+        assert_eq!(look.uniform(&frame).caustics, [0.0; 4]);
+        look.floor.on = true;
+        let u = look.uniform(&frame);
+        assert_eq!(u.wear, [1.0, 0.4, 0.2, 0.125]);
+        assert_eq!(u.caustics, [0.8, 1.0, 6.0f32.sqrt(), 0.0]);
+        look.finish = Finish::Metal;
+        assert_eq!(look.uniform(&frame).caustics, [0.0; 4]);
+        assert_eq!(look.uniform(&frame).wear, u.wear);
+        assert_eq!(look.uniform(&Frame { model_size: 8.0, ..frame }).wear[3], 0.0625);
     }
 
     #[test]

@@ -229,6 +229,11 @@ impl Running {
             "oil_slick": look.oil_slick, "oil_colour": look.oil_colour, "oil_swirl": look.oil_swirl,
             "scatter_forward": look.scatter_forward,
             "volume_haze": look.volume_haze,
+            "caustics": look.caustics,
+            "scratches": look.scratches,
+            "fingerprints": look.fingerprints,
+            "roughness_variation": look.roughness_variation,
+            "wear_scale": look.wear_scale,
             "translucency": look.translucency, "translucency_depth": look.translucency_depth,
             "translucency_colour": rgb255(look.translucency_colour),
             // Whether it shows: not on metal or resin, whatever it is set to.
@@ -509,6 +514,21 @@ impl Running {
         }
         if let Some(v) = between(args, "translucency", 0.0, 1.0) {
             o.look.translucency = v;
+        }
+        if let Some(v) = between(args, "caustics", 0.0, 1.0) {
+            o.look.caustics = v;
+        }
+        if let Some(v) = between(args, "scratches", 0.0, 1.0) {
+            o.look.scratches = v;
+        }
+        if let Some(v) = between(args, "fingerprints", 0.0, 1.0) {
+            o.look.fingerprints = v;
+        }
+        if let Some(v) = between(args, "roughness_variation", 0.0, 1.0) {
+            o.look.roughness_variation = v;
+        }
+        if let Some(v) = between(args, "wear_scale", 0.25, 4.0) {
+            o.look.wear_scale = v;
         }
         if let Some(v) = flag(args, "volume_haze") {
             o.look.volume_haze = v;
